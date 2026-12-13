@@ -253,14 +253,42 @@ fn placeholder(ed: &Entity<Editor>, cx: &gpui::App) -> bool {
 }
 
 thread_local! {
-    /// Discard prompts open: `save_on_focus_lost` waits, as the dialog taking focus would
-    /// otherwise save the changes it asks about.
+    /// Discard prompts and file dialogs open: `save_on_focus_lost` waits, as the dialog taking
+    /// focus would otherwise save the changes it asks about, or Save As would first save into
+    /// the old file.
     static ASKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a discard prompt is open.
+/// Whether a discard prompt or file dialog is open.
 pub fn asking() -> bool {
     ASKING.get() > 0
+}
+
+/// Open a native dialog with `open`, holding `save_on_focus_lost` off until it answers (or
+/// is dropped unanswered): see `ASKING`.
+pub(crate) fn dialog<T: 'static>(
+    cx: &mut gpui::App,
+    open: impl FnOnce(&mut gpui::App) -> futures::channel::oneshot::Receiver<T>,
+) -> futures::channel::oneshot::Receiver<T> {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            ASKING.set(ASKING.get() - 1);
+        }
+    }
+    // Before the dialog: a native one may run its own message loop, blur included.
+    ASKING.set(ASKING.get() + 1);
+    let held = Held;
+    let rx = open(cx);
+    let (tx, out) = futures::channel::oneshot::channel();
+    cx.spawn(async move |_| {
+        let _held = held;
+        if let Ok(a) = rx.await {
+            tx.send(a).ok();
+        }
+    })
+    .detach();
+    out
 }
 
 /// `window.prompt` for a question that may discard unsaved changes; see `ASKING`.
@@ -271,19 +299,9 @@ fn ask(
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> futures::channel::oneshot::Receiver<usize> {
-    // Before the prompt: a native one may run its own message loop, blur included.
-    ASKING.set(ASKING.get() + 1);
-    let rx = window.prompt(PromptLevel::Warning, msg, detail, answers, cx);
-    let (tx, out) = futures::channel::oneshot::channel();
-    cx.spawn(async move |_| {
-        let answer = rx.await;
-        ASKING.set(ASKING.get() - 1);
-        if let Ok(a) = answer {
-            tx.send(a).ok();
-        }
+    dialog(cx, |cx| {
+        window.prompt(PromptLevel::Warning, msg, detail, answers, cx)
     })
-    .detach();
-    out
 }
 
 /// Ask to discard unsaved changes in `n` editors, if any. 0 from the receiver means "discard".
@@ -904,14 +922,15 @@ impl Workspace {
         .detach();
         // save_on_focus_lost: leaving the tab (another tab, a panel, another app) saves it.
         // Focus events arrive mid-draw, when a save's redraw would be dropped; defer.
+        // Kept on the editor, so it goes when the tab does.
         let ed = editor.downgrade();
-        cx.on_blur(&editor.focus_handle(cx), window, move |_, window, cx| {
+        let hook = cx.on_blur(&editor.focus_handle(cx), window, move |_, window, cx| {
             let ed = ed.clone();
             cx.defer_in(window, move |_, _, cx| {
                 ed.update(cx, |ed, cx| ed.save_on_blur(cx)).ok();
             })
-        })
-        .detach();
+        });
+        editor.update(cx, |ed, _| ed.blur_hook = Some(hook));
         // Starting a server spawns a process: not before the window has shown a frame.
         let (this, ed) = (cx.weak_entity(), editor.downgrade());
         window.on_next_frame(move |_, cx| {
@@ -1932,11 +1951,13 @@ impl Workspace {
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
+        let paths = dialog(cx, |cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -1952,11 +1973,13 @@ impl Workspace {
     }
 
     fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
+        let paths = dialog(cx, |cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: None,
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -3719,11 +3742,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // shortcut: gpui's file dialog has no type filter; the pick is checked afterwards.
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open Project".into()),
+        let paths = dialog(cx, |cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Open Project".into()),
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -3757,7 +3782,8 @@ impl Workspace {
             Some(n) if !n.is_empty() => n,
             _ => crate::project::folder_name(&self.root),
         };
-        let rx = cx.prompt_for_new_path(&dir, Some(&format!("{name}.sublime-project")));
+        let file = format!("{name}.sublime-project");
+        let rx = dialog(cx, |cx| cx.prompt_for_new_path(&dir, Some(&file)));
         let from = self.project.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut path))) = rx.await else {
@@ -3838,11 +3864,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add Folder".into()),
+        let paths = dialog(cx, |cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Add Folder".into()),
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {

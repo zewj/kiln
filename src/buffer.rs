@@ -835,6 +835,21 @@ impl Buffer {
         }
     }
 
+    /// `replace_keeping_selections`, also carrying `ranges` (char offsets, such as an IME
+    /// composition) through the edits: text inserted at either end stays outside them.
+    pub fn replace_keeping_ranges(
+        &mut self,
+        edits: Vec<(Range<usize>, String)>,
+        ranges: &mut [Range<usize>],
+    ) {
+        let sh = Shift::new(&edits);
+        for r in ranges.iter_mut() {
+            let start = sh.at(r.start, true);
+            *r = start..sh.at(r.end, false).max(start);
+        }
+        self.replace_keeping_selections(edits);
+    }
+
     /// `replace_many` (one undo step), with every selection carried through the edits instead
     /// of collapsing to one caret. `edits` must be ascending and disjoint.
     pub fn replace_keeping_selections(&mut self, edits: Vec<(Range<usize>, String)>) {
@@ -4659,5 +4674,32 @@ mod review5 {
         b.set_selection(Selection::caret(1));
         b.backspace();
         assert_eq!(b.text(), ")", "Backspace deletes only the opener");
+    }
+}
+
+#[cfg(test)]
+mod review10 {
+    use super::*;
+
+    /// save_on_focus_lost mid IME composition: `save_on_blur` runs `tidy_for_save`
+    /// (trim_trailing_white_space_on_save) straight on the buffer, not through `act`, so the
+    /// editor's `marked` range (char offsets) is not cleared or shifted. The IME's next
+    /// update then replaces `marked` at its old offsets. Here the composition is "に" at 5..6
+    /// after a line whose 3 trailing spaces get trimmed: 5..6 is now past the end, and the
+    /// replace panics inside ropey (the editor's `input_range` does not clamp `marked`).
+    #[test]
+    fn a_save_trim_mid_composition_moves_the_marked_text() {
+        let mut b = Buffer::from_str("a   \nに");
+        let mut marked = 5..6;
+        assert_eq!(b.rope().slice(marked.clone()).to_string(), "に");
+        let edits = crate::settings::save_edits(&b.rope().to_string(), true, true);
+        b.replace_keeping_ranges(edits, std::slice::from_mut(&mut marked));
+        // The IME commits "日" over what it believes is its composition.
+        b.replace(marked, "日");
+        assert_eq!(
+            b.rope().to_string(),
+            "a\n日\n",
+            "composition replaced at stale offsets"
+        );
     }
 }

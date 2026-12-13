@@ -565,9 +565,23 @@ fn scroll_max(rows: usize, lh: f32, view_h: f32, past_end: bool) -> f32 {
 }
 
 /// Whether `save_on_focus_lost` saves a tab that lost focus: it must be `enabled`, have a
-/// file that is still `on_disk`, and unsaved changes.
-pub(crate) fn saves_on_blur(enabled: bool, has_path: bool, dirty: bool, on_disk: bool) -> bool {
-    enabled && has_path && dirty && on_disk
+/// file that is still `on_disk` and `unchanged` there since kiln last read or wrote it, and
+/// unsaved changes. A file changed on disk waits for its warning or an explicit save.
+pub(crate) fn saves_on_blur(
+    enabled: bool,
+    has_path: bool,
+    dirty: bool,
+    on_disk: bool,
+    unchanged: bool,
+) -> bool {
+    enabled && has_path && dirty && on_disk && unchanged
+}
+
+/// Whether `path`'s modified time is still `recorded`, the one kiln last read or wrote. None
+/// recorded (a session from before kiln kept it) counts as changed.
+pub(crate) fn unchanged_on_disk(path: &Path, recorded: Option<std::time::SystemTime>) -> bool {
+    let disk = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    disk.is_some() && disk == recorded
 }
 
 /// The end of the last line not folded away: where a move past the last row stops.
@@ -780,6 +794,8 @@ pub struct Editor {
     /// Horizontal scroll; its `y` is the x offset in px.
     hscroll: Scroll,
     marked: Option<Range<usize>>,
+    /// The workspace's `save_on_focus_lost` hook on this editor: dropped with it.
+    pub(crate) blur_hook: Option<gpui::Subscription>,
     layout: Option<Layout>,
     autoscroll: Option<Reveal>,
     selecting: bool,
@@ -901,6 +917,7 @@ impl Editor {
             scroll: Scroll::default(),
             hscroll: Scroll::default(),
             marked: None,
+            blur_hook: None,
             layout: None,
             autoscroll: Some(Reveal::Keyboard),
             selecting: false,
@@ -2218,10 +2235,18 @@ impl Editor {
     pub(crate) fn save_on_blur(&mut self, cx: &mut Context<Self>) {
         let path = self.buffer.path.as_deref();
         let on_disk = path.is_some_and(Path::exists);
+        let unchanged = path.is_some_and(|p| unchanged_on_disk(p, self.buffer.disk_mtime));
         let enabled = crate::settings::get(cx).save_on_focus_lost;
-        // Not while a dialog asks whether to discard these changes: it took the focus.
-        let enabled = enabled && !crate::workspace::asking();
-        if saves_on_blur(enabled, path.is_some(), self.buffer.dirty, on_disk) {
+        // Not while a dialog took the focus (a discard question, a file dialog), nor mid IME
+        // composition.
+        let enabled = enabled && !crate::workspace::asking() && self.marked.is_none();
+        if saves_on_blur(
+            enabled,
+            path.is_some(),
+            self.buffer.dirty,
+            on_disk,
+            unchanged,
+        ) {
             self.tidy_for_save(cx);
             let result = self.buffer.save();
             self.report_save(result, cx);
@@ -2242,7 +2267,7 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let rx = cx.prompt_for_new_path(&dir, name.as_deref());
+        let rx = crate::workspace::dialog(cx, |cx| cx.prompt_for_new_path(&dir, name.as_deref()));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             // Two tabs on one file would silently overwrite each other's saves.
@@ -2284,7 +2309,10 @@ impl Editor {
             return;
         }
         // Also records the carried selections in the undo step, so redo keeps every cursor.
-        self.buffer.replace_keeping_selections(edits);
+        // An IME composition moves with its text.
+        let marked = self.marked.as_mut().map(std::slice::from_mut);
+        self.buffer
+            .replace_keeping_ranges(edits, marked.unwrap_or_default());
     }
 
     fn report_save(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) {
@@ -2792,8 +2820,7 @@ impl EntityInputHandler for Editor {
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let b = &self.buffer;
-        self.marked
-            .as_ref()
+        self.marked()
             .map(|r| b.char_to_utf16(r.start)..b.char_to_utf16(r.end))
     }
 
@@ -2919,8 +2946,15 @@ impl Editor {
         let b = &self.buffer;
         range_utf16
             .map(|r| b.utf16_to_char(r.start)..b.utf16_to_char(r.end))
-            .or(self.marked.clone())
+            .or(self.marked())
             .unwrap_or_else(|| b.sel.range())
+    }
+
+    /// The IME composition, kept inside the text should an edit have missed it.
+    fn marked(&self) -> Option<Range<usize>> {
+        let n = self.buffer.len_chars();
+        let r = self.marked.as_ref()?;
+        Some(r.start.min(n)..r.end.clamp(r.start.min(n), n))
     }
 }
 
@@ -4117,11 +4151,21 @@ mod tests {
 
     #[test]
     fn save_on_blur_only_saves_changed_files_on_disk() {
-        assert!(saves_on_blur(true, true, true, true));
-        assert!(!saves_on_blur(false, true, true, true), "setting off");
-        assert!(!saves_on_blur(true, false, true, false), "untitled");
-        assert!(!saves_on_blur(true, true, false, true), "nothing to save");
-        assert!(!saves_on_blur(true, true, true, false), "file deleted");
+        assert!(saves_on_blur(true, true, true, true, true));
+        assert!(!saves_on_blur(false, true, true, true, true), "setting off");
+        assert!(!saves_on_blur(true, false, true, false, false), "untitled");
+        assert!(
+            !saves_on_blur(true, true, false, true, true),
+            "nothing to save"
+        );
+        assert!(
+            !saves_on_blur(true, true, true, false, false),
+            "file deleted"
+        );
+        assert!(
+            !saves_on_blur(true, true, true, true, false),
+            "changed on disk"
+        );
     }
 
     #[test]
@@ -4434,5 +4478,33 @@ mod tests {
         let tail = t.elapsed();
         eprintln!("count all={all:?} after edit near end={tail:?} end={end:?}");
         assert_eq!(end, (110_000, 0));
+    }
+}
+
+#[cfg(test)]
+mod review10 {
+    use super::*;
+
+    /// save_on_focus_lost on a dirty tab whose file another program changed meanwhile (the
+    /// status bar said "changed on disk"): leaving the tab must not write over that change.
+    /// `save_on_blur` only asks `saves_on_blur(enabled, has_path, dirty, exists)`; the disk
+    /// mtime `check_disk` compares is never consulted. (This shows the decision has no
+    /// disk-change input; `Buffer::save` does not check the mtime either.)
+    #[test]
+    fn save_on_blur_does_not_overwrite_a_file_changed_on_disk() {
+        let dir = std::env::temp_dir().join(format!("kiln-review10-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "mine\n").unwrap();
+        let mut b = Buffer::open(&p).unwrap();
+        b.type_text("edit ");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&p, "theirs\n").unwrap();
+        let disk = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        assert_ne!(disk, b.disk_mtime, "precondition: changed on disk");
+        let unchanged = unchanged_on_disk(&p, b.disk_mtime);
+        let saves = saves_on_blur(true, b.path.is_some(), b.dirty, p.exists(), unchanged);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!saves, "blur would overwrite the external change unasked");
     }
 }
