@@ -936,6 +936,32 @@ impl Editor {
         self.act(cx, |_| {});
     }
 
+    /// Home/End: while wrapping, to the visual row's start/end first, then the line's.
+    fn home_end(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        self.sync_edits();
+        let Some(w) = self.wrap.as_mut().filter(|w| w.wraps) else {
+            return self.act(cx, |b| if end { b.end(extend) } else { b.home(extend) });
+        };
+        self.buffer.tracked(|b| {
+            b.vertical_with(extend, |b, head, _| {
+                let line = b.line_of(head);
+                let ls = b.line_start(line);
+                let wr = w.wrap(b, line);
+                let to = ls
+                    + match end {
+                        true => wr.end_from(head - ls, b.line_end(line) - ls),
+                        false => {
+                            let blank = line_chars(b, line).take_while(|c| c.is_whitespace());
+                            wr.home_from(head - ls, blank.count())
+                        }
+                    };
+                // The goal Up/Down keep after this, as after a plain Home/End.
+                (to, w.x_col(b, to))
+            })
+        });
+        self.act(cx, |_| {});
+    }
+
     /// Visual row at the top of the view and how far into it the view starts, in px.
     fn top_row(&mut self, lh: f32) -> ((usize, usize), f32) {
         self.sync_edits();
@@ -1564,6 +1590,10 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Down, _, cx| this.up_down(1, cx)))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(-1, true, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(1, true, cx)))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.home_end(false, false, cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.home_end(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.home_end(false, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.home_end(true, true, cx)))
             .on_action(cx.listener(|this, _: &ToggleWordWrap, _, cx| {
                 this.wrap_on = Some(!this.wrapping(cx));
                 cx.notify();
@@ -1617,8 +1647,6 @@ impl Render for Editor {
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
             WordLeft => |b| b.word_left(false), WordRight => |b| b.word_right(false),
             SelectWordLeft => |b| b.word_left(true), SelectWordRight => |b| b.word_right(true),
-            Home => |b| b.home(false), End => |b| b.end(false),
-            SelectHome => |b| b.home(true), SelectEnd => |b| b.end(true),
             DocStart => |b| b.doc_start(false), DocEnd => |b| b.doc_end(false),
             SelectDocStart => |b| b.doc_start(true), SelectDocEnd => |b| b.doc_end(true),
             DuplicateLine => |b| b.duplicate_lines(), DeleteLine => |b| b.delete_lines(),
