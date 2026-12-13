@@ -1750,6 +1750,9 @@ impl Editor {
                 this.tidy_for_save(cx);
                 let result = this.buffer.save_as(&path);
                 this.reset_highlighter(); // the new extension may mean a new language
+                if result.is_ok() {
+                    crate::recent::update(cx, |r| r.add_file(&path));
+                }
                 this.report_save(result, cx);
             })
             .ok();
