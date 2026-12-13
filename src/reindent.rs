@@ -16,19 +16,19 @@ pub fn c_like(ext: &str) -> Option<Syntax> {
         .then_some(syn)
 }
 
-/// Indent changes Reindent Lines makes to the lines of `text` that `want` picks: each is
+/// Indent changes Reindent Lines makes to the `lines` (without their breaks) `want` picks: each is
 /// (line, chars of old indent, new indent). Depth counts the lines holding an unclosed bracket,
 /// so `foo(function() {` indents its body once. Lines that start inside a string or comment
 /// and blank lines are left alone.
-pub fn reindent(
-    text: &str,
+pub fn reindent<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
     syn: &Syntax,
     unit: &str,
     want: impl Fn(usize) -> bool,
 ) -> Vec<(usize, usize, String)> {
     // The line each still-open bracket opened on, innermost last.
     let (mut open, mut st, mut out) = (Vec::<usize>::new(), St::Code, vec![]);
-    for (l, line) in text.split('\n').enumerate() {
+    for (l, line) in lines.into_iter().enumerate() {
         let ws = line.len() - line.trim_start_matches([' ', '\t']).len();
         if st == St::Code && ws < line.len() && want(l) {
             // Leading closers belong to the level they close.
@@ -59,34 +59,42 @@ pub fn run(ed: &mut Editor, cx: &mut Context<Editor>) {
         let msg = "Reindent Lines only handles C-like bracket languages".to_string();
         return ed.set_status(msg, cx);
     };
-    ed.act(cx, |b| {
-        // A selection ending at a line's start doesn't take that line.
-        let picked: Vec<Range<usize>> = (b.selections().iter())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                let (first, end) = (b.line_of(s.range().start), s.range().end);
-                let last = b.line_of(end);
-                let last = if last > first && end == b.line_start(last) {
-                    last - 1
-                } else {
-                    last
-                };
-                first..last + 1
-            })
-            .collect();
-        let unit = match b.indent_unit.as_str() {
-            "" => "    ".to_string(),
-            u => u.to_string(),
-        };
-        let text = b.rope().to_string();
-        let want = |l| picked.is_empty() || picked.iter().any(|r: &Range<usize>| r.contains(&l));
-        let edits: Vec<_> = (reindent(&text, &syn, &unit, want).into_iter())
-            .map(|(l, n, new)| (b.line_start(l)..b.line_start(l) + n, new))
-            .collect();
-        if !edits.is_empty() {
-            b.replace_keeping_selections(edits);
-        }
-    });
+    ed.act(cx, |b| reindent_buffer(b, &syn));
+}
+
+/// Reindent Lines on `b` (see `run`).
+pub fn reindent_buffer(b: &mut Buffer, syn: &Syntax) {
+    // A selection ending at a line's start doesn't take that line.
+    let picked: Vec<Range<usize>> = (b.selections().iter())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (first, end) = (b.line_of(s.range().start), s.range().end);
+            let last = b.line_of(end);
+            let last = if last > first && end == b.line_start(last) {
+                last - 1
+            } else {
+                last
+            };
+            first..last + 1
+        })
+        .collect();
+    let unit = match b.indent_unit.as_str() {
+        "" => "    ".to_string(),
+        u => u.to_string(),
+    };
+    // The rope's own lines, so line numbers agree with `line_start` whatever the breaks.
+    let breaks: &[char] = &[
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
+    let lines: Vec<String> = b.rope().lines().map(|l| l.to_string()).collect();
+    let lines = lines.iter().map(|l| l.trim_end_matches(breaks));
+    let want = |l| picked.is_empty() || picked.iter().any(|r: &Range<usize>| r.contains(&l));
+    let edits: Vec<_> = (reindent(lines, syn, &unit, want).into_iter())
+        .map(|(l, n, new)| (b.line_start(l)..b.line_start(l) + n, new))
+        .collect();
+    if !edits.is_empty() {
+        b.replace_keeping_selections(edits);
+    }
 }
 
 /// Paste and Indent's text for one caret: `text`'s lines moved so their least indent becomes
@@ -192,7 +200,7 @@ mod tests {
     fn run(text: &str, want: impl Fn(usize) -> bool) -> String {
         let syn = c_like("rs").unwrap();
         let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
-        for (l, n, new) in reindent(text, &syn, "    ", want) {
+        for (l, n, new) in reindent(text.split('\n'), &syn, "    ", want) {
             lines[l] = new + &lines[l][n..];
         }
         lines.join("\n")
@@ -267,7 +275,7 @@ mod tests {
     #[test]
     fn tabs_unit_and_unchanged_lines_make_no_edit() {
         let syn = c_like("c").unwrap();
-        let edits = reindent("{\n\tx;\n  y;\n}", &syn, "\t", |_| true);
+        let edits = reindent("{\n\tx;\n  y;\n}".split('\n'), &syn, "\t", |_| true);
         assert_eq!(edits, vec![(2, 2, "\t".to_string())]);
     }
 
@@ -361,4 +369,25 @@ mod tests {
         b.undo();
         assert_eq!(b.rope().to_string(), "{\n  \n}\n{\n        \n}");
     }
+
+    #[test]
+    fn reindent_buffer_follows_the_rope_lines_and_is_one_undo_step() {
+        // A form feed is a line break to the rope: line numbers must still match.
+        let src = "{\n\u{c}\n  x;\ny;\n}";
+        let mut b = Buffer::from_str(src);
+        let syn = c_like("c").unwrap();
+        reindent_buffer(&mut b, &syn);
+        assert_eq!(b.rope().to_string(), "{\n\u{c}\n    x;\n    y;\n}");
+        b.undo();
+        assert_eq!(b.rope().to_string(), src);
+        // Only the selected line: "y;" (line 4), selected to the start of the next line.
+        let at = src.find("y;").unwrap();
+        b.set_selection(crate::buffer::Selection {
+            anchor: at,
+            head: at + 3,
+        });
+        reindent_buffer(&mut b, &syn);
+        assert_eq!(b.rope().to_string(), "{\n\u{c}\n  x;\n    y;\n}");
+    }
+
 }
