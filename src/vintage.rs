@@ -251,8 +251,10 @@ fn quote_object(b: &Buffer, pos: usize, inner: bool, q: char) -> Option<Range<us
         .filter(|&i| at(b, i) == q && (i == 0 || at(b, i - 1) != '\\'))
         .collect();
     let (o, c) = qs
-        .chunks_exact(2)
-        .map(|p| (p[0], p[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[o, c]| (o, c))
         .find(|&(_, c)| c >= pos)?;
     Some(if inner { o + 1..c } else { o..c + 1 })
 }

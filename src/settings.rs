@@ -46,6 +46,10 @@ pub struct Settings {
     /// Language servers by syntax name; a user entry is merged over the default one.
     #[serde(deserialize_with = "lsp_servers")]
     pub lsp: BTreeMap<String, LspServer>,
+    /// vi key bindings (vintage.rs).
+    pub vintage: bool,
+    /// With `vintage`, new tabs start in command mode rather than insert mode.
+    pub vintage_start_in_command_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -113,6 +117,8 @@ impl Default for Settings {
             mini_diff: MiniDiff::Saved,
             build_systems: vec![],
             lsp: default_lsp(),
+            vintage: false,
+            vintage_start_in_command_mode: false,
         }
     }
 }
@@ -284,6 +290,10 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Gutter marks for changed lines, against the file as last saved. "auto": against the
     // git HEAD version when the file is in a git repository. false: off.
     "mini_diff": true,
+    // vi key bindings: Esc leaves insert mode for command mode. Off by default, as in Sublime.
+    "vintage": false,
+    // With "vintage", new tabs start in command mode instead of insert mode.
+    "vintage_start_in_command_mode": false,
     // Language servers by syntax name, started on the first file of that syntax. An entry here
     // is merged over the built-in one: "Rust" (rust-analyzer) is on; "Python" (pyright),
     // "TypeScript"/"JavaScript" (typescript-language-server), "C"/"C++" (clangd) are off.
