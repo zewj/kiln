@@ -773,6 +773,8 @@ pub struct Editor {
     snippet: Option<crate::snippets::Session>,
     /// Diagnostics and hover from the file's language server (lsp.rs).
     pub(crate) lsp: crate::lsp::View,
+    /// Set for an image file: the tab shows it instead of the (empty) buffer.
+    pub(crate) image: Option<crate::image_view::ImageView>,
     /// vi mode state (vintage.rs), and the keystroke hook that feeds it.
     vintage: crate::vintage::Vintage,
     _vintage_keys: gpui::Subscription,
@@ -823,7 +825,9 @@ impl Editor {
         ed
     }
 
-    pub fn with_buffer(buffer: Buffer, cx: &mut Context<Self>) -> Self {
+    pub fn with_buffer(mut buffer: Buffer, cx: &mut Context<Self>) -> Self {
+        // An image's path stays out of the buffer, so nothing can save text over the file.
+        let image = buffer.path.take_if(|p| crate::image_view::is_image(p));
         let mut ed = Self {
             highlighter: Highlighter::for_buffer_lazy(&buffer),
             buffer,
@@ -865,6 +869,7 @@ impl Editor {
             base_task: None,
             snippet: None,
             lsp: Default::default(),
+            image: None,
             vintage: crate::vintage::Vintage::new(
                 crate::settings::get(cx).vintage_start_in_command_mode,
             ),
@@ -875,12 +880,17 @@ impl Editor {
                     if crate::settings::get(cx).vintage
                         && let Some(ed) = me.upgrade()
                         && ed.read(cx).focus_handle.is_focused(window)
+                        && ed.read(cx).image.is_none()
                     {
                         ed.update(cx, |ed, cx| ed.vintage_key(&e.keystroke, window, cx));
                     }
                 })
             },
         };
+        if let Some(path) = image {
+            ed.image = Some(crate::image_view::ImageView::new(path, cx));
+            return ed;
+        }
         ed.index_words(false, cx);
         ed.load_diff_base(cx);
         ed
@@ -1532,7 +1542,7 @@ impl Editor {
     }
 
     pub fn path(&self) -> Option<&Path> {
-        self.buffer.path.as_deref()
+        (self.image.as_ref().map(|i| i.path.as_path())).or(self.buffer.path.as_deref())
     }
 
     /// Show `msg` in the status bar until the next edit.
@@ -1669,6 +1679,9 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+        if self.image.is_some() {
+            return;
+        }
         self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         self.buffer.tracked(f);
         self.sync_snippet();
@@ -2199,9 +2212,7 @@ impl Editor {
     }
 
     pub fn file_name(&self) -> String {
-        self.buffer
-            .path
-            .as_ref()
+        self.path()
             .and_then(|p| p.file_name())
             .map_or("untitled".into(), |n| n.to_string_lossy().into_owned())
     }
@@ -2221,7 +2232,10 @@ macro_rules! movement {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(view) = &self.image {
+            return crate::image_view::render(view, &self.focus_handle, self.bare, window, cx);
+        }
         // The theme setting changed: recolour (before the minimap reads the old spans).
         if !self.highlighter.theme_is_current() {
             self.reset_highlighter();
@@ -2612,6 +2626,7 @@ impl Render for Editor {
                 .child(status_left)
                 .child(status_right),
         )
+        .into_any_element()
     }
 }
 

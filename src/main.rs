@@ -22,6 +22,7 @@ mod fuzzy;
 mod git;
 mod highlight;
 mod hover;
+mod image_view;
 mod index;
 mod instance;
 mod jumps;

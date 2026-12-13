@@ -803,6 +803,9 @@ fn global(cx: &App) -> Option<Entity<Lsp>> {
 pub fn sync(editor: &Entity<Editor>, root: &Path, cx: &mut App) {
     let Some(lsp) = global(cx) else { return };
     let ed = editor.read(cx);
+    if ed.image.is_some() {
+        return;
+    }
     let b = ed.buffer();
     let snap = Snap {
         path: ed.path().map(Path::to_path_buf),

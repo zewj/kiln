@@ -352,6 +352,9 @@ impl Buffer {
 
     /// Open `path`, guessing its encoding, line ending and indentation.
     pub fn open(path: &Path) -> io::Result<Self> {
+        if crate::image_view::is_image(path) {
+            return crate::image_view::stub(path);
+        }
         Self::open_as(path, None)
     }
 
