@@ -5,6 +5,7 @@ mod bench;
 mod brackets;
 mod buffer;
 mod build;
+mod commands2;
 mod comment;
 mod completion;
 mod display;
