@@ -173,6 +173,51 @@ pub fn jump_forward(
         .or_else(|| find_forward(rope, re, 0, pos).map(|r| (r, true)))
 }
 
+/// Which match the find bar picks, relative to the primary selection.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Step {
+    /// First at/after its start (incremental search while typing).
+    Here,
+    Next,
+    Prev,
+}
+
+/// A find bar match, whether the search wrapped around to it, and (index, total) when every
+/// match was counted.
+pub type Found = (Range<usize>, bool, Option<(usize, usize)>);
+
+/// The match the find bar goes to from selection `sel` (see `Found`). Literal forward searches (`literal`, no
+/// `scopes`) jump with a scan from the caret and count nothing; the rest take one full pass of
+/// at most `limit` matches, kept to `scopes` when given.
+pub fn locate(
+    rope: &Rope,
+    re: &Regex,
+    sel: &Range<usize>,
+    step: Step,
+    literal: bool,
+    scopes: Option<&[Range<usize>]>,
+    limit: usize,
+) -> Option<Found> {
+    let (pos, forward) = match step {
+        Step::Here => (sel.start, true),
+        // Past the current match, so repeated Enter advances; a bare caret keeps its spot.
+        Step::Next => (sel.start + usize::from(!sel.is_empty()), true),
+        Step::Prev => (sel.start, false),
+    };
+    if forward && literal && scopes.is_none() {
+        let (r, wrapped) = jump_forward(rope, re, sel, step == Step::Next)?;
+        return Some((r, wrapped, None));
+    }
+    let mut matches = find_all(rope, re, limit);
+    if let Some(scopes) = scopes {
+        matches.retain(|m| in_scope(m, scopes));
+    }
+    let i = next_from(&matches, pos, forward)?;
+    let r = matches[i].clone();
+    let wrapped = (r.start < pos) == forward;
+    Some((r, wrapped, Some((i, matches.len()))))
+}
+
 /// Whether `m` lies entirely inside one of `scopes` (the find-in-selection ranges).
 pub fn in_scope(m: &Range<usize>, scopes: &[Range<usize>]) -> bool {
     scopes.iter().any(|s| s.start <= m.start && m.end <= s.end)
@@ -514,6 +559,47 @@ mod tests {
         assert_eq!(find_forward(&rope, &re, 0, usize::MAX), Some(5..6));
         assert_eq!(find_forward(&rope, &re, 6, usize::MAX), Some(7..8));
         assert_eq!(find_forward(&rope, &re, 8, usize::MAX), None);
+    }
+
+    #[test]
+    fn locate_jumps_for_literals_and_counts_otherwise() {
+        let rope = Rope::from_str("ab ab ab");
+        let lit = compile(&q("ab")).unwrap();
+        let re = compile(&rx("a.")).unwrap();
+        let (zz, zs) = (compile(&q("zz")).unwrap(), compile(&rx("z+")).unwrap());
+        let loc = |re, sel: Range<usize>, step, literal, scopes: Option<&[Range<usize>]>| {
+            locate(&rope, re, &sel, step, literal, scopes, usize::MAX)
+        };
+        assert_eq!(
+            loc(&lit, 1..1, Step::Here, true, None),
+            Some((3..5, false, None))
+        );
+        assert_eq!(
+            loc(&lit, 6..8, Step::Next, true, None),
+            Some((0..2, true, None))
+        );
+        assert_eq!(
+            loc(&re, 1..1, Step::Here, false, None),
+            Some((3..5, false, Some((1, 3))))
+        );
+        assert_eq!(
+            loc(&re, 3..5, Step::Next, false, None),
+            Some((6..8, false, Some((2, 3))))
+        );
+        assert_eq!(
+            loc(&re, 0..2, Step::Prev, false, None),
+            Some((6..8, true, Some((2, 3))))
+        );
+        // Literal backward searches and scoped ones count.
+        assert_eq!(
+            loc(&lit, 3..5, Step::Prev, true, None),
+            Some((0..2, false, Some((0, 3))))
+        );
+        let scopes = [0..1, 3..8];
+        let scoped = loc(&lit, 6..8, Step::Next, true, Some(&scopes));
+        assert_eq!(scoped, Some((3..5, true, Some((0, 2)))));
+        assert_eq!(loc(&zz, 0..0, Step::Here, true, None), None);
+        assert_eq!(loc(&zs, 0..0, Step::Here, false, None), None);
     }
 
     #[test]
