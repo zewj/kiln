@@ -871,6 +871,12 @@ mod tests {
         assert_eq!(loc(&end, 7, Step::Next), Some((1..2, true)));
         assert_eq!(loc(&span, 2, Step::Next), Some((1..4, true)));
         assert_eq!(loc(&span, 2, Step::Prev), Some((1..4, false)));
+        // Searched from the caret, `limit` no longer applies: past it the next match is
+        // found instead of wrapping to the first (literal Next already did this).
+        let rope = Rope::from_str("ab ab ab");
+        let re = compile(&rx("ab")).unwrap();
+        let found = locate(&rope, &re, &(4..4), Step::Next, false, None, 1);
+        assert_eq!(found, Some((6..8, false, None)));
     }
 
     /// `step` against `next_from` over `find_all`, from every position both ways, for queries

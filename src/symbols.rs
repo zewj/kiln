@@ -269,7 +269,10 @@ mod tests {
              pub(crate) static F: u8\nmacro_rules!g\n async  fn h\n type I = u8;\n",
         );
         for e in std::fs::read_dir(dir).unwrap() {
-            text += &std::fs::read_to_string(e.unwrap().path()).unwrap();
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|x| x == "rs") {
+                text += &std::fs::read_to_string(path).unwrap();
+            }
         }
         let mut found = 0;
         for line in text.lines() {

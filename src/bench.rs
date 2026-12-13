@@ -1171,6 +1171,7 @@ fn bench_big_find_step() {
         (r"let needle = \w+", true),
         (r"needle\s*=", true),
         ("item_0000005", false),
+        ("zzqx", false),
     ] {
         let re = search::compile(&search::Query {
             text: q.into(),
