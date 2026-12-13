@@ -70,9 +70,14 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Caret width in pixels beyond 1.
+    pub caret_extra_width: f32,
     /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
     /// Backspace between an empty pair deletes both.
     pub auto_match_enabled: bool,
+    /// Extra pixels above and below each line of text.
+    pub line_padding_top: f32,
+    pub line_padding_bottom: f32,
     /// Chars that end a word, besides white space: double-click, Ctrl+Left/Right, Ctrl+D,
     /// the word highlight and completion.
     pub word_separators: String,
@@ -168,7 +173,10 @@ impl Default for Settings {
             menu_visible: true,
             show_git_status: true,
             show_definitions: true,
+            caret_extra_width: 1.,
             auto_match_enabled: true,
+            line_padding_top: 0.,
+            line_padding_bottom: 0.,
             word_separators: WORD_SEPARATORS.into(),
         }
     }
@@ -209,6 +217,9 @@ impl Settings {
         self.font_size = num(self.font_size, 6., 72., 15.);
         self.line_height = num(self.line_height, self.font_size, 200., 22.);
         self.tab_size = self.tab_size.clamp(1, 16);
+        self.caret_extra_width = num(self.caret_extra_width, 0., 10., 1.);
+        self.line_padding_top = num(self.line_padding_top, 0., 50., 0.);
+        self.line_padding_bottom = num(self.line_padding_bottom, 0., 50., 0.);
         if self.font_family.trim().is_empty() {
             self.font_family = Settings::default().font_family;
         }
@@ -329,6 +340,11 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "font_family": "Consolas",
     "font_size": 15,
     "line_height": 22,
+    // Extra pixels above and below each line of text.
+    "line_padding_top": 0,
+    "line_padding_bottom": 0,
+    // Caret width in pixels beyond 1.
+    "caret_extra_width": 1,
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
@@ -1530,5 +1546,21 @@ mod tests {
             b.undo();
             assert_eq!(b.text(), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn padding_and_caret_width_are_kept_in_range() {
+        let s = parse_settings(
+            r#"{"line_padding_top": -3, "line_padding_bottom": 500, "caret_extra_width": 99}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.line_padding_top,
+                s.line_padding_bottom,
+                s.caret_extra_width
+            ),
+            (0., 50., 10.)
+        );
     }
 }

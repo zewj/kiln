@@ -2300,7 +2300,8 @@ impl Render for Editor {
             self.highlighter.syntax_name(),
         );
 
-        let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
+        let (family, size) = (font.font_family.clone(), font.font_size);
+        let lh = font.line_height + font.line_padding_top + font.line_padding_bottom;
         let el = div()
             .key_context("Editor")
             .relative()
@@ -2836,6 +2837,8 @@ struct Prepaint {
     /// Completion popup box and its rows, over everything else.
     popup: Vec<gpui::PaintQuad>,
     popup_lines: Vec<(Point<Pixels>, ShapedLine)>,
+    /// `line_padding_top` / `_bottom`: how far text sits below the middle of its row.
+    text_dy: Pixels,
 }
 
 fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
@@ -2960,8 +2963,12 @@ impl Element for TextArea {
             .width;
         // Line numbers, then the fold arrow column, then a gap.
         let gutter_w = digit_w + px(40.);
+        let prefs = crate::settings::get(cx);
         let text_x = bounds.left() + gutter_w;
         let fold_x = text_x - px(24.);
+        // Line padding: text sits `text_dy` below the middle of its taller row.
+        let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
+        let caret_w = px(1. + prefs.caret_extra_width);
         let space_w = digit_w / digits as f32;
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
@@ -3199,6 +3206,7 @@ impl Element for TextArea {
             carets: vec![],
             popup: vec![],
             popup_lines: vec![],
+            text_dy,
         };
         out.quads.extend(rulers);
         // Top-left of the primary caret's cell, for the completion popup.
@@ -3428,7 +3436,7 @@ impl Element for TextArea {
                 for &(_, col) in carets.iter().filter(|c| c.0 == line && on_row(ls + c.1)) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
                     let (w, caret) = (
-                        if block { px(cw) } else { px(2.) },
+                        if block { px(cw) } else { caret_w },
                         themed(|s| s.caret, CARET),
                     );
                     // A see-through block in vintage command mode, so the char shows.
@@ -3549,8 +3557,15 @@ impl Element for TextArea {
                 window.paint_quad(q);
             }
             for (origin, line) in p.gutter.drain(..) {
-                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
-                    .ok();
+                line.paint(
+                    origin + point(px(0.), p.text_dy),
+                    lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
             }
         });
         let text = gpui::ContentMask {
@@ -3561,8 +3576,15 @@ impl Element for TextArea {
                 window.paint_quad(q);
             }
             for (origin, line) in p.lines.drain(..) {
-                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
-                    .ok();
+                line.paint(
+                    origin + point(px(0.), p.text_dy),
+                    lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
             }
             for c in p.carets.drain(..) {
                 window.paint_quad(c);
