@@ -899,7 +899,7 @@ impl Element for TextArea {
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
         let spans: Vec<Vec<Span>> = self.editor.update(cx, |ed, _| {
             if let Some(line) = ed.buffer.take_edited_line() {
-                ed.highlighter.invalidate(line);
+                ed.highlighter.invalidate(line, &ed.buffer);
             }
             let lh_f = lh / px(1.);
             let max = lh_f * ed.buffer.len_lines().saturating_sub(1) as f32;
