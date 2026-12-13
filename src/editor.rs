@@ -1083,10 +1083,11 @@ impl Editor {
     }
 
     /// The minimap beside the text, sized from the last frame's layout (none before the first).
-    /// The scroll position as if nothing wrapped (what the minimap shows), from a visual one.
+    /// The scroll position as if nothing wrapped and folded lines were gone (what the minimap
+    /// shows), from a visual one.
     fn line_space_y(&mut self, lh: f32) -> f32 {
         let ((line, _), into) = self.top_row(lh);
-        line as f32 * lh + into.min(lh)
+        self.folds.visible_index(line) as f32 * lh + into.min(lh)
     }
 
     /// The minimap draws lines unwrapped: its scroll positions are in line heights.
@@ -1108,7 +1109,9 @@ impl Editor {
             return None;
         }
         let lh = l.line_height / px(1.);
-        let total = self.buffer.len_lines();
+        // Folded lines get no minimap row, as in the text.
+        let lines = self.buffer.len_lines();
+        let total = lines - self.folds.hidden_in(0..lines);
         let m = Minimap {
             total_lines: total,
             lh,
@@ -1118,9 +1121,12 @@ impl Editor {
         let y = self.line_space_y(lh);
         let lines = m.visible_lines(y);
         let fg = themed(|s| s.foreground, TEXT_FG);
+        let mut line = self.folds.nth_visible(lines.start);
         let rows = lines
             .clone()
-            .map(|i| {
+            .map(|_| {
+                let i = line;
+                line = self.folds.next_visible(line + 1);
                 let spans: Option<Vec<(usize, Hsla)>> = self.highlighter.cached(i).map(|sp| {
                     sp.iter()
                         .map(|(n, st)| (*n, to_hsla(st.foreground)))
@@ -1135,8 +1141,9 @@ impl Editor {
             })
             .collect();
         let jump = move |ed: &mut Self, to: f32, cx: &mut Context<Self>| {
-            let line = (to / lh).floor().max(0.);
-            let to = ed.y_for_row((line as usize, 0), to - line * lh, lh);
+            let k = (to / lh).floor().max(0.);
+            let line = (ed.folds.nth_visible(k as usize)).min(ed.buffer.len_lines() - 1);
+            let to = ed.y_for_row((line, 0), to - k * lh, lh);
             let max = lh * ed.total_rows().saturating_sub(1) as f32;
             ed.scroll.pixels(ed.scroll.y - to, max);
             cx.notify();

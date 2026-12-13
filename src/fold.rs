@@ -147,6 +147,8 @@ pub struct FoldSet {
     folds: Vec<Region>,
     /// Hidden lines: the folds' hidden ranges merged, sorted and disjoint.
     hidden: Vec<Range<usize>>,
+    /// Hidden lines before each range of `hidden`, then in all of them.
+    skipped: Vec<usize>,
     /// Lines in the document the folds are for.
     lines: usize,
 }
@@ -195,7 +197,7 @@ impl FoldSet {
 
     pub fn clear(&mut self) {
         self.folds.clear();
-        self.hidden.clear();
+        self.rebuild();
     }
 
     /// The outermost fold hiding `line`, by its header.
@@ -216,6 +218,13 @@ impl FoldSet {
                 _ => self.hidden.push(r),
             }
         }
+        self.skipped.clear();
+        let mut n = 0;
+        for h in &self.hidden {
+            self.skipped.push(n);
+            n += h.len();
+        }
+        self.skipped.push(n);
     }
 
     /// The fold headed by `line`.
@@ -248,6 +257,30 @@ impl FoldSet {
             Some(h) if h.start <= line => h.end,
             _ => line,
         }
+    }
+
+    /// Lines not hidden before `line`: its row with every line one row.
+    pub fn visible_index(&self, line: usize) -> usize {
+        let i = self.hidden.partition_point(|h| h.end <= line);
+        let inside = self
+            .hidden
+            .get(i)
+            .map_or(0, |h| line.saturating_sub(h.start));
+        line - self.skipped.get(i).copied().unwrap_or(0) - inside
+    }
+
+    /// The line `visible_index` gives `k` for.
+    pub fn nth_visible(&self, k: usize) -> usize {
+        // The ranges starting at or before visible line k, by binary search.
+        let (mut lo, mut hi) = (0, self.hidden.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.hidden[mid].start - self.skipped[mid] <= k {
+                true => lo = mid + 1,
+                false => hi = mid,
+            }
+        }
+        k + self.skipped.get(lo).copied().unwrap_or(0)
     }
 
     /// Hidden lines within `lines`.
@@ -459,6 +492,33 @@ mod tests {
         s.add_all([reg(3, 5, false), reg(0, 6, true)]);
         s.add_all([reg(3, 4, true)]);
         assert_eq!(s.folds(), &[reg(0, 6, true), reg(3, 4, true)]);
+    }
+
+    #[test]
+    fn visible_lines_count_past_folds() {
+        // Lines 2-4 and 7-8 hidden.
+        let s = set(&[reg(1, 4, true), reg(6, 8, true)], 12);
+        let shown = [0, 1, 5, 6, 9, 10, 11];
+        for (k, &l) in shown.iter().enumerate() {
+            assert_eq!(s.visible_index(l), k);
+            assert_eq!(s.nth_visible(k), l);
+        }
+        let none = set(&[], 3);
+        assert_eq!((none.visible_index(2), none.nth_visible(2)), (2, 2));
+    }
+
+    #[test]
+    fn visible_lines_are_cheap_on_110k_lines() {
+        let folds: Vec<Region> = (0..27_500).map(|i| reg(i * 4, i * 4 + 3, true)).collect();
+        let mut s = set(&[], 110_000);
+        s.add_all(folds);
+        let t = std::time::Instant::now();
+        let mut sum = 0;
+        for k in 0..10_000 {
+            sum += s.visible_index(s.nth_visible(k * 2));
+        }
+        assert!(sum > 0);
+        assert!(t.elapsed().as_millis() < 50, "{:?}", t.elapsed());
     }
 
     #[test]
