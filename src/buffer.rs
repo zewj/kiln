@@ -917,10 +917,7 @@ impl Buffer {
                 if !s.is_empty() {
                     return s;
                 }
-                let mut r = b.word_range(s.head);
-                if r.is_empty() && s.head > 0 {
-                    r = b.word_range(s.head - 1);
-                }
+                let r = b.word_at(s.head);
                 if r.is_empty() {
                     return s;
                 }
@@ -1108,6 +1105,16 @@ impl Buffer {
             e += 1;
         }
         s..e.max(s)
+    }
+
+    /// The word after a caret at `at`, else the word before it (empty if neither).
+    fn word_at(&self, at: usize) -> Range<usize> {
+        let r = self.word_range(at);
+        if r.is_empty() && at > 0 {
+            self.word_range(at - 1)
+        } else {
+            r
+        }
     }
 
     /// Select the word around `at`, collapsing to one cursor.
@@ -1543,11 +1550,17 @@ impl Buffer {
         });
     }
 
-    /// Ctrl+K Ctrl+Backspace: delete from the line start to the selection's end.
+    /// Ctrl+K Ctrl+Backspace: delete from the line start to the selection's end;
+    /// a caret already there eats the newline before it.
     pub fn delete_to_line_start(&mut self) {
         self.delete_each(|b, s| {
             let r = s.range();
-            b.line_start(b.line_of(r.start))..r.end
+            let start = b.line_start(b.line_of(r.start));
+            if s.is_empty() && r.start == start {
+                start.saturating_sub(1)..r.end
+            } else {
+                start..r.end
+            }
         });
     }
 
@@ -1558,7 +1571,7 @@ impl Buffer {
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for s in &all {
             let r = if s.is_empty() {
-                self.word_range(s.head)
+                self.word_at(s.head)
             } else {
                 s.range()
             };
@@ -1683,20 +1696,23 @@ impl Buffer {
             })
         };
         self.map(|b, s| {
-            let line = b.line_of(s.range().start);
-            let level = depth(b, line).unwrap_or(0);
+            let (first, last) = b.line_span(s);
+            let level = (first..=last)
+                .filter_map(|l| depth(b, l))
+                .min()
+                .unwrap_or(0);
             let inside = |l: usize| depth(b, l).is_none_or(|d| d >= level);
-            let (mut f, mut l) = (line, line);
+            let (mut f, mut l) = (first, last);
             while f > 0 && inside(f - 1) {
                 f -= 1;
             }
             while l + 1 < b.len_lines() && inside(l + 1) {
                 l += 1;
             }
-            while f < line && depth(b, f).is_none() {
+            while f < first && depth(b, f).is_none() {
                 f += 1;
             }
-            while l > line && depth(b, l).is_none() {
+            while l > last && depth(b, l).is_none() {
                 l -= 1;
             }
             Selection {
@@ -1709,7 +1725,7 @@ impl Buffer {
     /// Alt+F3: select every match of the primary selection, or of the word at the caret.
     pub fn select_all_occurrences(&mut self) {
         let r = if self.sel.is_empty() {
-            self.word_range(self.sel.head)
+            self.word_at(self.sel.head)
         } else {
             self.sel.range()
         };
@@ -2881,7 +2897,10 @@ mod tests {
         assert_eq!(b.text(), "abcdef");
         let b = one_step(buf("abc\ndef", 6), Buffer::delete_to_line_start);
         assert_eq!((b.text(), b.sel), ("abc\nf".into(), c(4)));
-        no_op(buf("abc\ndef", 4), Buffer::delete_to_line_start);
+        // At the line start it eats the newline before.
+        let b = one_step(buf("abc\ndef", 4), Buffer::delete_to_line_start);
+        assert_eq!((b.text(), b.sel), ("abcdef".into(), c(3)));
+        no_op(buf("abc", 0), Buffer::delete_to_line_start);
         no_op(buf("abc", 3), Buffer::delete_to_line_end);
         let b = one_step(
             multi("ab\ncd", &[c(1), c(4)], 1),
@@ -2939,6 +2958,9 @@ mod tests {
         assert_eq!(b.text(), "abc");
         no_op(buf("abc", 1), Buffer::lower_case);
         no_op(buf("a  b", 2), Buffer::upper_case);
+        // A caret just after a word takes that word.
+        let b = one_step(buf("foo bar", 3), Buffer::upper_case);
+        assert_eq!((b.text(), b.sel), ("FOO bar".into(), c(3)));
         // A word that grows keeps an end caret at its end.
         let b = one_step(buf("straße", 6), Buffer::upper_case);
         assert_eq!((b.text(), b.sel), ("STRASSE".into(), c(7)));
@@ -2998,6 +3020,10 @@ mod tests {
         let mut b = buf("a\n\n  b\n\nc", 5);
         b.expand_to_indent();
         assert_eq!(b.selected_text(), "  b");
+        // A selection starting on a deeper line keeps its shallower lines.
+        let mut b = multi(text, &[s(20, 30)], 20);
+        b.expand_to_indent();
+        assert_eq!(b.selected_text(), "    x;\n\n        y;\n    z;");
     }
 
     #[test]
@@ -3012,6 +3038,9 @@ mod tests {
         let mut b = buf("a  b", 2);
         b.select_all_occurrences();
         assert_eq!(b.selections(), vec![c(2)]);
+        let mut b = buf("ab x ab", 2);
+        b.select_all_occurrences();
+        assert_eq!(b.selections(), vec![s(0, 2), s(5, 7)]);
     }
 
     #[test]
