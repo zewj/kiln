@@ -15,6 +15,7 @@ mod palette;
 mod panes;
 mod scroll;
 mod search;
+mod settings;
 mod sidebar;
 mod symbols;
 mod tabbar;
@@ -31,10 +32,7 @@ fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
-        cx.bind_keys(editor::key_bindings());
-        cx.bind_keys(workspace::key_bindings());
-        cx.bind_keys(sidebar::key_bindings());
-        cx.bind_keys(findbar::key_bindings());
+        let config_errors = settings::reload(settings::config_dir(), cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
@@ -45,6 +43,9 @@ fn main() {
             },
             move |window, cx| {
                 let ws = cx.new(|cx| Workspace::new(path, window, cx));
+                if let Some(msg) = config_errors {
+                    ws.update(cx, |ws, cx| ws.set_status(msg, cx));
+                }
 
                 // Ask before closing with unsaved changes.
                 let confirmed = Rc::new(Cell::new(false));
