@@ -1652,7 +1652,8 @@ impl Editor {
 
     /// Highlight as the syntax called `name` until the path changes; false if there is none.
     pub fn set_syntax(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
-        let Some(h) = Highlighter::forced(&self.buffer, name) else {
+        let lazy = self.highlighter.is_lazy(); // a restored tab not shown yet
+        let Some(h) = Highlighter::forced_as(&self.buffer, name, lazy) else {
             return false;
         };
         self.highlighter = h;

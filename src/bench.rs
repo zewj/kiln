@@ -236,6 +236,7 @@ fn bench_startup_cold() {
 #[test]
 #[ignore]
 fn bench_startup_warm() {
+    crate::timings::start(); // KILN_TIMINGS=<file> logs the warm thread's marks there
     let t0 = Instant::now();
     let warm = highlight::warm(vec![editor_rs()]).unwrap();
     warm.join().unwrap();

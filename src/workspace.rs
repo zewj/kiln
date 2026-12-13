@@ -3134,7 +3134,13 @@ impl Render for Workspace {
         static RENDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !RENDERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::timings::mark("first render");
-            window.on_next_frame(|_, _| crate::timings::mark("first frame (next frame begins)"));
+            // The first draw is built now; next-frame callbacks run before a frame's present.
+            window.on_next_frame(|window, _| {
+                crate::timings::mark("first platform frame begins");
+                window.on_next_frame(|_, _| {
+                    crate::timings::mark("first frame presented (second frame begins)")
+                });
+            });
         }
         let ed = self.active_editor().read(cx);
         let project = match self.project.as_ref().map(Project::name) {

@@ -509,10 +509,15 @@ impl Highlighter {
     /// Highlight `b` as the syntax called `name` (one of `syntax_names`), until `rebuild` sees
     /// the buffer under another path. None for an unknown name, or a file too big to highlight.
     pub fn forced(b: &Buffer, name: &str) -> Option<Self> {
+        Self::forced_as(b, name, false)
+    }
+
+    /// `forced`, its background parser waiting for the first `line_within` if `lazy`.
+    pub fn forced_as(b: &Buffer, name: &str, lazy: bool) -> Option<Self> {
         if b.len_chars() > MAX_FILE_CHARS {
             return None;
         }
-        let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?), false);
+        let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?), lazy);
         h.forced = Some(b.path.clone());
         Some(h)
     }
@@ -530,6 +535,11 @@ impl Highlighter {
     /// Set Syntax's choice, if one is in force.
     pub fn forced_syntax(&self) -> Option<&'static str> {
         self.forced.as_ref().map(|_| self.syntax_name())
+    }
+
+    /// Whether the background parser is still waiting for the first `line_within`.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
     }
 
     /// Name of the syntax this highlights as, e.g. "Rust" or "Plain Text".
