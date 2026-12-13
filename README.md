@@ -49,8 +49,12 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+B / Ctrl+Shift+B | Build / Build With... |
 | F4 / Shift+F4 | Next / previous build error |
 | Ctrl+K Ctrl+B | Toggle sidebar |
-| Alt+Shift+2 / Alt+Shift+1 | Split right / single column |
-| Ctrl+1..4 | Focus pane |
+| Alt+Shift+1 / 2 / 3 / 4 | Layout: single / 2, 3, 4 columns |
+| Alt+Shift+8 / 9 / 5 | Layout: 2 rows / 3 rows / grid of 4 |
+| Ctrl+K Ctrl+Up | Split right |
+| Ctrl+1..4 / Ctrl+Shift+1..4 | Focus group / move tab to group (adds groups if needed) |
+| Ctrl+K Ctrl+Left / Right | Focus previous / next group |
+| Ctrl+Shift+PageUp / PageDown | Move tab left / right |
 | Ctrl+D / Alt+F3 / Ctrl+K Ctrl+D | Add next occurrence / all occurrences / skip |
 | Ctrl+Alt+Up/Down, Ctrl+click, Alt+drag | Add cursor above/below, at click, column selection |
 | Ctrl+L / Ctrl+Shift+L | Select line / split selection into lines |

@@ -12,7 +12,7 @@ use crate::findinfiles::{self, Generation, Hit};
 use crate::index::{self, Entry, Index};
 use crate::jumps::Jumps;
 use crate::palette::{Picker, humanize, parse_goto};
-use crate::panes::Panes;
+use crate::panes::{Layout, Panes};
 use crate::project::{Excludes, Project, Roots};
 use crate::search::{self, Query, Step};
 use crate::session::{self, Session};
@@ -22,9 +22,9 @@ use crate::tabbar::{TabInfo, tab_bar};
 use crate::tabs::Tabs;
 use gpui::{
     Action, Bounds, Context, ElementInputHandler, Entity, EntityId, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, HighlightStyle, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel, SharedString, StyledText,
-    UTF16Selection, Window, actions, canvas, div, prelude::*, px, rgb,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, MouseButton, MouseMoveEvent,
+    PathPromptOptions, Pixels, Point, PromptLevel, SharedString, StyledText, UTF16Selection,
+    Window, actions, canvas, div, prelude::*, px, rgb,
 };
 use regex::Regex;
 use std::{
@@ -60,6 +60,20 @@ actions!(
         FocusPane2,
         FocusPane3,
         FocusPane4,
+        LayoutColumns2,
+        LayoutColumns3,
+        LayoutColumns4,
+        LayoutRows2,
+        LayoutRows3,
+        LayoutGrid4,
+        MoveToGroup1,
+        MoveToGroup2,
+        MoveToGroup3,
+        MoveToGroup4,
+        FocusGroupLeft,
+        FocusGroupRight,
+        MoveTabLeft,
+        MoveTabRight,
         Find,
         Replace,
         FindNextMatch,
@@ -225,6 +239,12 @@ const BACKGROUND_FIND_BYTES: usize = 1 << 20;
 /// Gap between split panes, also the divider's grab area.
 const DIVIDER: f32 = 4.;
 
+/// An untitled tab never typed in: what an otherwise empty group shows.
+fn placeholder(ed: &Entity<Editor>, cx: &gpui::App) -> bool {
+    let ed = ed.read(cx);
+    ed.path().is_none() && !ed.is_dirty() && ed.buffer().len_chars() == 0
+}
+
 /// Ask to discard unsaved changes in `n` editors, if any. 0 from the receiver means "discard".
 pub fn ask_discard(
     n: usize,
@@ -276,15 +296,37 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-shift-tab", PrevTab, c),
         K::new("ctrl-pageup", PrevTab, c),
         K::new("ctrl-k ctrl-up", SplitRight, c),
-        K::new("alt-shift-2", SplitRight, c),
+        // Windows reports shift+digit as the shifted symbol on US layouts: bind both.
         K::new("alt-shift-1", SingleColumn, c),
-        // Windows reports shift+digit as the shifted symbol on US layouts.
-        K::new("alt-@", SplitRight, c),
         K::new("alt-!", SingleColumn, c),
+        K::new("alt-shift-2", LayoutColumns2, c),
+        K::new("alt-@", LayoutColumns2, c),
+        K::new("alt-shift-3", LayoutColumns3, c),
+        K::new("alt-#", LayoutColumns3, c),
+        K::new("alt-shift-4", LayoutColumns4, c),
+        K::new("alt-$", LayoutColumns4, c),
+        K::new("alt-shift-8", LayoutRows2, c),
+        K::new("alt-*", LayoutRows2, c),
+        K::new("alt-shift-9", LayoutRows3, c),
+        K::new("alt-(", LayoutRows3, c),
+        K::new("alt-shift-5", LayoutGrid4, c),
+        K::new("alt-%", LayoutGrid4, c),
         K::new("ctrl-1", FocusPane1, c),
         K::new("ctrl-2", FocusPane2, c),
         K::new("ctrl-3", FocusPane3, c),
         K::new("ctrl-4", FocusPane4, c),
+        K::new("ctrl-shift-1", MoveToGroup1, c),
+        K::new("ctrl-!", MoveToGroup1, c),
+        K::new("ctrl-shift-2", MoveToGroup2, c),
+        K::new("ctrl-@", MoveToGroup2, c),
+        K::new("ctrl-shift-3", MoveToGroup3, c),
+        K::new("ctrl-#", MoveToGroup3, c),
+        K::new("ctrl-shift-4", MoveToGroup4, c),
+        K::new("ctrl-$", MoveToGroup4, c),
+        K::new("ctrl-k ctrl-left", FocusGroupLeft, c),
+        K::new("ctrl-k ctrl-right", FocusGroupRight, c),
+        K::new("ctrl-shift-pageup", MoveTabLeft, c),
+        K::new("ctrl-shift-pagedown", MoveTabRight, c),
         K::new("ctrl-f", Find, c),
         K::new("ctrl-h", Replace, c),
         K::new("f3", FindNextMatch, c),
@@ -357,11 +399,15 @@ impl Palette {
 pub struct Workspace {
     /// Goto Anything, Find in Files and the sidebar work under this folder; Open Folder changes it.
     root: PathBuf,
-    /// Side-by-side panes, each with its own tabs. No pane is ever empty: closing a pane's last
-    /// tab closes the pane, or opens an untitled tab if it is the only one.
+    /// Editor groups in a Sublime layout, each with its own tabs. No group is ever empty: one
+    /// that loses its last tab gets an untitled one, as the group stays until the layout changes.
     panes: Panes<Tabs<Entity<Editor>>>,
-    /// (divider index, last pointer x) while a divider is being dragged.
-    divider_drag: Option<(usize, f32)>,
+    /// The splitter being dragged: (vertical, its boundary index in the layout's cols or rows).
+    divider_drag: Option<(bool, usize)>,
+    /// Where the groups were last drawn, to turn a splitter drag into a layout fraction.
+    pane_area: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The open tab context menu's position; its entries act on the active tab.
+    tab_menu: Option<Point<Pixels>>,
     sidebar: Entity<Sidebar>,
     show_sidebar: bool,
     palette: Option<Palette>,
@@ -509,6 +555,8 @@ impl Workspace {
             root,
             panes: Panes::new(Tabs::default()),
             divider_drag: None,
+            pane_area: Default::default(),
+            tab_menu: None,
             palette: None,
             palette_focus,
             title: String::new(),
@@ -557,42 +605,62 @@ impl Workspace {
         ws
     }
 
-    /// Reopen a session's panes and tabs into a fresh workspace. Tabs that fail to open are
-    /// skipped, and so are panes left with none.
+    /// Reopen a session's layout, groups and tabs into a fresh workspace. Tabs that fail to open
+    /// are skipped. Groups left with none get an untitled tab, or go in a session from before
+    /// layouts were stored (side-by-side columns then).
     fn restore(&mut self, s: Session, window: &mut Window, cx: &mut Context<Self>) {
-        let mut focus = None;
-        for (pi, pane) in s.panes.into_iter().enumerate() {
-            let eds: Vec<(bool, Entity<Editor>)> = pane
-                .tabs
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, t)| Some((i == pane.active, restore_tab(t, cx)?)))
-                .collect();
-            if eds.is_empty() {
-                continue;
+        let mut groups: Vec<Vec<(bool, Entity<Editor>)>> = (s.panes.into_iter())
+            .map(|pane| {
+                (pane.tabs.into_iter().enumerate())
+                    .filter_map(|(i, t)| Some((i == pane.active, restore_tab(t, cx)?)))
+                    .collect()
+            })
+            .collect();
+        if groups.iter().all(Vec::is_empty) {
+            return;
+        }
+        let mut focused = s.focused;
+        let layout = match s
+            .layout
+            .filter(|l| l.is_valid() && l.cells.len() == groups.len())
+        {
+            Some(l) => l,
+            None => {
+                focused = (groups.iter().take(focused + 1))
+                    .filter(|g| !g.is_empty())
+                    .count()
+                    .saturating_sub(1);
+                groups.retain(|g| !g.is_empty());
+                let extra: Vec<_> = groups.split_off(groups.len().min(crate::panes::MAX_PANES));
+                if let Some(g) = groups.last_mut() {
+                    g.extend(extra.into_iter().flatten());
+                }
+                Layout::columns(groups.len())
             }
-            if !self.tabs().items().is_empty() {
-                // No width limit: a narrow window must not merge the saved panes.
-                self.panes.split(Tabs::default(), f32::INFINITY);
-            }
+        };
+        self.panes.set_layout(layout, Tabs::default);
+        for (p, eds) in groups.into_iter().enumerate() {
+            let Some(tabs) = self.panes.get_mut(p) else {
+                break;
+            };
             // `open` activates each tab it adds, so pick the active one after the loop.
             let mut active_tab = None;
             for (active, ed) in eds {
-                self.watch(&ed, window, cx);
-                let i = self.panes.focused_item_mut().open(ed, |_| false);
+                let i = tabs.open(ed.clone(), |_| false);
                 active_tab = active_tab.or(active.then_some(i));
             }
             if let Some(i) = active_tab {
-                self.panes.focused_item_mut().set_active(i);
-            }
-            if pi <= s.focused {
-                focus = Some(self.panes.focused());
+                tabs.set_active(i);
             }
         }
-        if self.tabs().items().is_empty() {
-            return;
+        let eds: Vec<_> = (self.panes.items().iter())
+            .flat_map(|t| t.items().to_vec())
+            .collect();
+        for ed in eds {
+            self.watch(&ed, window, cx);
         }
-        self.panes.focus(focus.unwrap_or(0));
+        self.fill_empty(window, cx);
+        self.panes.focus(focused);
         let i = self.tabs().active().unwrap_or(0);
         self.activate(i, window, cx);
     }
@@ -642,6 +710,7 @@ impl Workspace {
             sidebar: self.show_sidebar,
             panes: panes.collect(),
             focused: self.panes.focused(),
+            layout: Some(self.panes.layout().clone()),
             bounds: Some(self.placement),
             project: self.project_path().map(Path::to_path_buf),
         };
@@ -915,15 +984,19 @@ impl Workspace {
         }
         self.panes.focus(p);
         self.panes.focused_item_mut().close(i);
-        if let Some(i) = self.tabs().active() {
-            return self.activate(i, window, cx);
-        }
-        if self.panes.close(p).is_some() {
-            let i = self.tabs().active().unwrap_or(0);
-            self.activate(i, window, cx);
-        } else {
-            let fresh = cx.new(|cx| Editor::new(None, cx));
-            self.add(fresh, window, cx);
+        self.fill_empty(window, cx);
+        let i = self.tabs().active().unwrap_or(0);
+        self.activate(i, window, cx);
+    }
+
+    /// Give every empty group an untitled tab (groups are never empty); focus stays.
+    fn fill_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for p in 0..self.panes.len() {
+            if self.panes.get(p).is_some_and(|t| t.items().is_empty()) {
+                let fresh = cx.new(|cx| Editor::new(None, cx));
+                self.watch(&fresh, window, cx);
+                self.panes.get_mut(p).map(|t| t.open(fresh, |_| false));
+            }
         }
     }
 
@@ -1002,20 +1075,81 @@ impl Workspace {
         }
     }
 
-    /// Move every tab into the first pane and drop the others.
-    fn single_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Switch to `layout`, as Sublime does: tabs of the groups it drops move, in order, to the
+    /// end of its last group (an empty group's untitled tab is dropped instead), and new groups
+    /// get an untitled tab. The active tab stays active.
+    fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor().clone();
-        while self.panes.len() > 1 {
-            let Some(tabs) = self.panes.close(1) else {
-                break;
-            };
+        let gone = self.panes.set_layout(layout, Tabs::default);
+        let last = self.panes.len() - 1;
+        for tabs in gone {
+            if let [ed] = tabs.items()
+                && placeholder(ed, cx)
+            {
+                continue;
+            }
             for ed in tabs.items() {
-                self.panes.get_mut(0).map(|t| t.open(ed.clone(), |_| false));
+                self.panes
+                    .get_mut(last)
+                    .map(|t| t.insert(usize::MAX, ed.clone()));
             }
         }
-        self.panes.focus(0);
-        if let Some(i) = self.tabs().position(|e| *e == active) {
-            self.activate(i, window, cx);
+        self.fill_empty(window, cx);
+        match self.find(|e| *e == active) {
+            Some((p, i)) => self.activate_in(p, i, window, cx),
+            None => self.focus_pane(last, window, cx), // it was a dropped untitled tab
+        }
+    }
+
+    /// Move tab `i` of group `from` to index `at` of group `to` (its end when None) and show it.
+    /// An untitled tab that only held an empty group's place goes.
+    fn move_tab(
+        &mut self,
+        (from, i): (usize, usize),
+        to: usize,
+        at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stale = match self.panes.get(to).map(|t| t.items()) {
+            Some([ed]) if from != to && placeholder(ed, cx) => Some(ed.clone()),
+            _ => None,
+        };
+        if !self.panes.move_tab(from, i, to, at) {
+            return;
+        }
+        if let Some(stale) = stale
+            && let Some(j) = self.tabs().position(|e| *e == stale)
+        {
+            self.panes.focused_item_mut().close(j);
+        }
+        self.fill_empty(window, cx);
+        let i = self.tabs().active().unwrap_or(0);
+        self.activate(i, window, cx);
+    }
+
+    /// Ctrl+Shift+N: move the active tab to group `n`, adding groups first if there are fewer.
+    fn move_to_group(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(l) = self.panes.layout().grown(n) {
+            self.set_layout(l, window, cx);
+        }
+        let p = self.panes.focused();
+        if let Some(i) = self
+            .tabs()
+            .active()
+            .filter(|_| p != n && n < self.panes.len())
+        {
+            self.move_tab((p, i), n, None, window, cx);
+        }
+    }
+
+    /// Ctrl+Shift+PageUp/PageDown: move the active tab one place left or right in its group.
+    fn shift_tab(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (p, Some(i)) = (self.panes.focused(), self.tabs().active()) else {
+            return;
+        };
+        if let Some(to) = if right { Some(i + 1) } else { i.checked_sub(1) } {
+            self.move_tab((p, i), p, Some(to), window, cx);
         }
     }
 
@@ -1344,41 +1478,29 @@ impl Workspace {
         self.set_find_status(format!("Replaced {n}"), cx);
     }
 
-    /// Each pane (tab bar over its active editor) with a draggable divider between panes.
+    /// The groups (tab bar over the active editor) where the layout puts them, with a draggable
+    /// splitter on each inner boundary.
     fn render_panes(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let sidebar = if self.sidebar_shown() {
-            crate::sidebar::WIDTH
-        } else {
-            0.
-        };
-        let total = (window.viewport_size().width / px(1.) - sidebar).max(0.);
+        let l = self.panes.layout();
+        let half = px(DIVIDER / 2.);
+        let (last_col, last_row) = (l.cols.len() - 1, l.rows.len() - 1);
         let mut out = vec![];
-        for (p, (_, w)) in self.panes.layout(total, DIVIDER).into_iter().enumerate() {
-            if p > 0 {
-                let d = p - 1;
-                out.push(
-                    div()
-                        .w(px(DIVIDER))
-                        .h_full()
-                        .flex_none()
-                        .bg(rgb(STATUS_BG))
-                        .cursor(gpui::CursorStyle::ResizeLeftRight)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                this.divider_drag = Some((d, ev.position.x / px(1.)));
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .into_any_element(),
-                );
-            }
+        // Unit size: the rects are fractions of the area, the dividers are padding.
+        for (p, [x, y, w, h]) in l.rects(1., 1., 0.).into_iter().enumerate() {
+            let [c0, r0, c1, r1] = l.cells[p];
             let editor = self.panes.get(p).and_then(|t| t.active_item()).cloned();
             out.push(
                 div()
-                    .w(px(w))
-                    .flex_none()
-                    .h_full()
+                    .absolute()
+                    .left(gpui::relative(x))
+                    .top(gpui::relative(y))
+                    .w(gpui::relative(w))
+                    .h(gpui::relative(h))
+                    .bg(rgb(STATUS_BG))
+                    .when(c0 > 0, |d| d.pl(half))
+                    .when(c1 < last_col, |d| d.pr(half))
+                    .when(r0 > 0, |d| d.pt(half))
+                    .when(r1 < last_row, |d| d.pb(half))
                     .flex()
                     .flex_col()
                     .when(!self.distraction_free, |d| d.child(self.render_tabs(p, cx)))
@@ -1401,6 +1523,26 @@ impl Workspace {
                     .into_any_element(),
             );
         }
+        for (vertical, fracs) in [(true, &l.cols), (false, &l.rows)] {
+            for (i, &f) in fracs.iter().enumerate().take(fracs.len() - 1).skip(1) {
+                let bar = div().absolute().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.divider_drag = Some((vertical, i));
+                        cx.stop_propagation();
+                    }),
+                );
+                let bar = if vertical {
+                    let bar = bar.left(gpui::relative(f)).ml(-half).top_0().h_full();
+                    bar.w(px(DIVIDER))
+                        .cursor(gpui::CursorStyle::ResizeLeftRight)
+                } else {
+                    let bar = bar.top(gpui::relative(f)).mt(-half).left_0().w_full();
+                    bar.h(px(DIVIDER)).cursor(gpui::CursorStyle::ResizeUpDown)
+                };
+                out.push(bar.into_any_element());
+            }
+        }
         out
     }
 
@@ -1419,8 +1561,9 @@ impl Workspace {
             })
             .collect();
         let (sel, close) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (drop, menu) = (cx.entity().downgrade(), cx.entity().downgrade());
         tab_bar(
-            ("tabs", pane),
+            pane,
             infos,
             tabs.active(),
             move |i, window, cx| {
@@ -1432,7 +1575,61 @@ impl Workspace {
                     .update(cx, |this, cx| this.close_tab(pane, i, window, cx))
                     .ok();
             },
+            move |from, at, window, cx| {
+                drop.update(cx, |this, cx| this.move_tab(from, pane, at, window, cx))
+                    .ok();
+            },
+            move |i, at, window, cx| {
+                menu.update(cx, |this, cx| {
+                    this.activate_in(pane, i, window, cx);
+                    this.tab_menu = Some(at);
+                    cx.notify();
+                })
+                .ok();
+            },
         )
+    }
+
+    /// The tab context menu; its entries run their actions on the active tab.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let entries: [(&str, Box<dyn Action>); 5] = [
+            ("Close", Box::new(CloseTab)),
+            ("Close Others", Box::new(CloseOtherTabs)),
+            ("Close Tabs to the Right", Box::new(CloseTabsToTheRight)),
+            ("Copy File Path", Box::new(CopyFilePath)),
+            ("Reveal in Side Bar", Box::new(RevealInSideBar)),
+        ];
+        let rows = entries.map(|(label, action)| {
+            div()
+                .px_2()
+                .hover(|s| s.bg(themed(|s| s.selection, SELECTION)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.tab_menu = None;
+                        window.dispatch_action(action.boxed_clone(), cx);
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        });
+        let menu = div()
+            .occlude()
+            .min_w(px(200.))
+            .py_1()
+            .bg(rgb(STATUS_BG))
+            .border_1()
+            .border_color(rgb(GUTTER_FG))
+            .rounded_md()
+            .shadow_lg()
+            .text_color(rgb(TEXT_FG))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_menu = None;
+                cx.notify();
+            }))
+            .children(rows);
+        let at = self.tab_menu?;
+        Some((gpui::anchored().position(at).snap_to_window().child(menu)).into_any_element())
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
@@ -2442,9 +2639,40 @@ impl Render for Workspace {
                 this.activate(this.tabs().active().unwrap_or(0), window, cx);
             }))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| this.split(window, cx)))
+            .on_action(cx.listener(|this, _: &SingleColumn, w, cx| {
+                this.set_layout(Layout::columns(1), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LayoutColumns2, w, cx| {
+                this.set_layout(Layout::columns(2), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LayoutColumns3, w, cx| {
+                this.set_layout(Layout::columns(3), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LayoutColumns4, w, cx| {
+                this.set_layout(Layout::columns(4), w, cx)
+            }))
             .on_action(
-                cx.listener(|this, _: &SingleColumn, window, cx| this.single_column(window, cx)),
+                cx.listener(|this, _: &LayoutRows2, w, cx| this.set_layout(Layout::rows(2), w, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &LayoutRows3, w, cx| this.set_layout(Layout::rows(3), w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &LayoutGrid4, w, cx| this.set_layout(Layout::grid(), w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveToGroup1, w, cx| this.move_to_group(0, w, cx)))
+            .on_action(cx.listener(|this, _: &MoveToGroup2, w, cx| this.move_to_group(1, w, cx)))
+            .on_action(cx.listener(|this, _: &MoveToGroup3, w, cx| this.move_to_group(2, w, cx)))
+            .on_action(cx.listener(|this, _: &MoveToGroup4, w, cx| this.move_to_group(3, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusGroupLeft, w, cx| {
+                let n = this.panes.len();
+                this.focus_pane((this.panes.focused() + n - 1) % n, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusGroupRight, w, cx| {
+                this.focus_pane((this.panes.focused() + 1) % this.panes.len(), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabLeft, w, cx| this.shift_tab(false, w, cx)))
+            .on_action(cx.listener(|this, _: &MoveTabRight, w, cx| this.shift_tab(true, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.focus_pane(0, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.focus_pane(1, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.focus_pane(2, w, cx)))
@@ -2465,19 +2693,23 @@ impl Render for Workspace {
                 });
                 this.goto_match(&q, Step::Prev, cx)
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let Some((d, last)) = this.divider_drag else {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some((vertical, i)) = this.divider_drag else {
                     return;
                 };
                 if ev.pressed_button != Some(MouseButton::Left) {
                     this.divider_drag = None;
                     return;
                 }
-                let x = ev.position.x / px(1.);
-                let width = this.usable_width(window);
-                this.panes.drag_divider(d, x - last, width);
-                this.divider_drag = Some((d, x));
-                cx.notify();
+                let (b, at) = (this.pane_area.get(), ev.position);
+                let (pos, size) = match vertical {
+                    true => (at.x - b.origin.x, b.size.width),
+                    false => (at.y - b.origin.y, b.size.height),
+                };
+                if size > px(0.) {
+                    this.panes.drag(vertical, i, pos / size, size / px(1.));
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2491,18 +2723,25 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
+                    .child({
+                        let area = self.pane_area.clone();
                         div()
                             .flex_1()
                             .min_h_0()
-                            .flex()
-                            .children(self.render_panes(window, cx)),
-                    )
+                            .relative()
+                            .child(
+                                canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .children(self.render_panes(window, cx))
+                    })
                     .when(self.show_build, |d| d.child(self.build.clone()))
                     .when(self.show_find, |d| d.child(self.find.clone())),
             )
             .children(self.render_palette(cx))
             .children(self.render_file_palette(cx))
+            .children(self.render_tab_menu(cx))
     }
 }
 

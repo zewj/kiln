@@ -40,6 +40,8 @@ pub struct Session {
     pub bounds: Option<Placement>,
     /// The open `.sublime-project`; None without one, and in files from before it was stored.
     pub project: Option<PathBuf>,
+    /// The groups' layout, one cell per pane; None in files from before it was stored.
+    pub layout: Option<crate::panes::Layout>,
 }
 
 /// A window's place on screen, in logical pixels: its normal size when maximized.
@@ -217,6 +219,9 @@ impl Session {
             .filter(|t| t.text.is_some())
             .count();
         let mut clean_left = MAX_TABS.saturating_sub(unsaved);
+        // A stored layout keeps empty groups in their cells; without one they go.
+        let layout =
+            (self.layout.clone()).filter(|l| l.is_valid() && l.cells.len() == self.panes.len());
         let mut seen = std::collections::HashSet::new();
         let mut panes = vec![];
         let mut focused = 0;
@@ -256,7 +261,7 @@ impl Session {
                 }
                 tabs.push(t);
             }
-            if tabs.is_empty() {
+            if tabs.is_empty() && layout.is_none() {
                 continue;
             }
             if pi <= self.focused {
@@ -265,6 +270,7 @@ impl Session {
             panes.push(Pane { tabs, active });
         }
         Session {
+            layout: layout.filter(|_| panes.iter().any(|p| !p.tabs.is_empty())),
             panes,
             focused,
             ..self
@@ -376,6 +382,10 @@ mod tests {
             focused: 1,
             bounds: None,
             project: None,
+            layout: Some(crate::panes::Layout {
+                cols: vec![0.0, 0.3, 1.0],
+                ..crate::panes::Layout::columns(2)
+            }),
         };
         save(&d, &s.clone().into()).unwrap();
         assert_eq!(load(&d), Some(s.into()));
@@ -399,6 +409,48 @@ mod tests {
         assert_eq!(s.panes[0].tabs[0].wrap, None);
         assert_eq!(s.panes[0].tabs[0].top, None);
         assert_eq!(s.panes[0].tabs[0].encoding, crate::encoding::Encoding::Utf8);
+        assert_eq!(s.layout, None);
+    }
+
+    fn grouped(layout: Option<crate::panes::Layout>) -> Session {
+        let tab = |t: &str| Pane {
+            tabs: vec![unsaved(None, t)],
+            active: 0,
+        };
+        Session {
+            panes: vec![tab("a"), Pane::default(), tab("c")],
+            focused: 2,
+            layout,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_stored_layout_keeps_its_empty_groups() {
+        let rows = crate::panes::Layout::rows(3);
+        let s = grouped(Some(rows.clone())).sanitized();
+        assert_eq!(s.layout, Some(rows));
+        assert_eq!(s.panes.len(), 3);
+        assert!(s.panes[1].tabs.is_empty());
+        assert_eq!(s.focused, 2);
+    }
+
+    #[test]
+    fn a_bad_or_mismatched_layout_is_dropped_with_the_empty_groups() {
+        let mut bad = crate::panes::Layout::rows(3);
+        bad.rows[1] = f32::NAN;
+        for layout in [None, Some(bad), Some(crate::panes::Layout::grid())] {
+            let s = grouped(layout).sanitized();
+            assert_eq!(s.layout, None);
+            assert_eq!(s.panes.len(), 2);
+            assert_eq!(s.focused, 1);
+        }
+        let empty = Session {
+            panes: vec![Pane::default(), Pane::default()],
+            layout: Some(crate::panes::Layout::columns(2)),
+            ..Default::default()
+        };
+        assert_eq!(empty.sanitized().layout, None);
     }
 
     fn snapshot(version: u64, caret: usize) -> Snapshot {

@@ -1,6 +1,9 @@
 //! Stateless tab strip: one row of tabs with close buttons and dirty dots.
 
-use gpui::{App, Context, ElementId, MouseButton, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    App, Context, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div,
+    prelude::*, px, rgb,
+};
 use std::rc::Rc;
 
 const ACTIVE_BG: u32 = 0x1e1f22; // editor BG
@@ -19,6 +22,13 @@ pub struct TabInfo {
 
 struct Tip(SharedString);
 
+/// A tab being dragged: its group and index.
+struct DraggedTab {
+    pane: usize,
+    index: usize,
+    title: SharedString,
+}
+
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -33,19 +43,26 @@ impl Render for Tip {
     }
 }
 
-/// A horizontal, scrollable row of tabs. Left press selects, the close button or a middle
-/// click closes. A dirty tab shows a dot in place of the close button until it is hovered.
+/// Group `pane`'s horizontal, scrollable row of tabs. Left press selects, the close button or a
+/// middle click closes, a right click asks for the context menu at the pointer. A dirty tab shows
+/// a dot in place of the close button until it is hovered. A tab dragged onto a tab or the bar's
+/// empty end calls `on_drop` with its (group, index) and the index dropped on (None: the end).
 pub fn tab_bar(
-    id: impl Into<ElementId>,
+    pane: usize,
     tabs: Vec<TabInfo>,
     active: Option<usize>,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_close: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_drop: impl Fn((usize, usize), Option<usize>, &mut Window, &mut App) + 'static,
+    on_menu: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let on_select = Rc::new(on_select);
     let on_close = Rc::new(on_close);
+    let on_drop = Rc::new(on_drop);
+    let on_menu = Rc::new(on_menu);
+    let drop_end = on_drop.clone();
     div()
-        .id(id)
+        .id(("tabs", pane))
         .flex()
         .flex_row()
         .flex_none()
@@ -53,6 +70,8 @@ pub fn tab_bar(
         .h(px(30.))
         .bg(rgb(BAR_BG))
         .overflow_x_scroll()
+        .drag_over::<DraggedTab>(|s, _, _, _| s.bg(rgb(HOVER_BG)))
+        .on_drop(move |d: &DraggedTab, w, cx| drop_end((d.pane, d.index), None, w, cx))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let is_active = active == Some(i);
             let group = SharedString::from(format!("kiln-tab-close-{i}"));
@@ -96,6 +115,13 @@ pub fn tab_bar(
             };
             let on_select = on_select.clone();
             let on_close = on_close.clone();
+            let on_drop = on_drop.clone();
+            let on_menu = on_menu.clone();
+            let dragged = DraggedTab {
+                pane,
+                index: i,
+                title: tab.title.clone(),
+            };
             div()
                 .id(("tab", i))
                 .flex()
@@ -119,6 +145,13 @@ pub fn tab_bar(
                     cx.stop_propagation();
                     on_close(i, window, cx)
                 })
+                .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_menu(i, e.position, window, cx)
+                })
+                .on_drag(dragged, |d, _, _, cx| cx.new(|_| Tip(d.title.clone())))
+                .drag_over::<DraggedTab>(|s, _, _, _| s.bg(rgb(CLOSE_HOVER_BG)))
+                .on_drop(move |d: &DraggedTab, w, cx| on_drop((d.pane, d.index), Some(i), w, cx))
                 .when_some(tab.tooltip.clone(), |d, tip| {
                     d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
                 })

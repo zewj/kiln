@@ -75,7 +75,6 @@ impl<T> Tabs<T> {
     }
 
     /// Moves tab `from` to index `to`; the same item stays active. Out-of-range indices are ignored.
-    #[allow(dead_code)] // shortcut: drag-to-reorder tabs is not wired into the tab bar yet
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let len = self.items.len();
         if from >= len || to >= len {
@@ -89,6 +88,14 @@ impl<T> Tabs<T> {
             _ if to <= a && a < from => a + 1,
             _ => a,
         });
+    }
+
+    /// Inserts `item` at index `i` (the end if past it) and makes it active.
+    pub fn insert(&mut self, i: usize, item: T) -> usize {
+        let i = i.min(self.items.len());
+        self.items.insert(i, item);
+        self.active = Some(i);
+        i
     }
 
     pub fn items(&self) -> &[T] {
@@ -121,6 +128,16 @@ mod tests {
         }
         t.set_active(active);
         t
+    }
+
+    #[test]
+    fn insert_clamps_and_activates() {
+        let mut t = tabs(&["a", "b"], 0);
+        assert_eq!(t.insert(1, "x"), 1);
+        assert_eq!(t.items(), &["a", "x", "b"]);
+        assert_eq!(t.active(), Some(1));
+        assert_eq!(t.insert(9, "y"), 3);
+        assert_eq!(t.active_item(), Some(&"y"));
     }
 
     #[test]
