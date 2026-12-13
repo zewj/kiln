@@ -836,7 +836,7 @@ impl Editor {
 
     pub fn with_buffer(buffer: Buffer, cx: &mut Context<Self>) -> Self {
         let mut ed = Self {
-            highlighter: Highlighter::for_buffer(&buffer),
+            highlighter: Highlighter::for_buffer_lazy(&buffer),
             buffer,
             focus_handle: cx.focus_handle(),
             scroll: Scroll::default(),

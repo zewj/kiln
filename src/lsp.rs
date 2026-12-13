@@ -936,6 +936,7 @@ impl Lsp {
         let client = Client::spawn(&key.0, &key.1, move |v| {
             let _ = tx.unbounded_send(v);
         });
+        crate::timings::mark(&format!("LSP spawned: {name}"));
         let status = match &client {
             Ok(_) => "starting".to_string(),
             Err(e) => format!("could not start ({e})"),

@@ -44,6 +44,7 @@ mod symbols;
 mod tabbar;
 mod tabs;
 mod tags;
+mod timings;
 mod tree;
 mod vintage;
 mod workspace;
@@ -76,12 +77,15 @@ pub(crate) fn all_workspaces(cx: &App) -> Vec<gpui::Entity<Workspace>> {
 }
 
 fn main() {
+    timings::start();
+    highlight::preload();
     let path = std::env::args_os()
         .nth(1)
         .filter(|a| !a.is_empty())
         .map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
+        timings::mark("gpui platform up");
         let config_errors = settings::reload(settings::config_dir(), cx);
         let plugin_errors = plugin_glue::load(cx);
         cx.set_global(Open::default());

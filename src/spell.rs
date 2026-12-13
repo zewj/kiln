@@ -493,6 +493,7 @@ mod win {
         let Some(sp) = init_com().then(Speller::for_user).flatten() else {
             return;
         };
+        crate::timings::mark("spell checker ready (COM)");
         for req in rx {
             match req {
                 Req::Check(words, done) => {

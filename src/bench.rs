@@ -244,6 +244,82 @@ fn bench_startup_warm() {
     startup(Instant::now(), &editor_rs());
 }
 
+/// Every `src/*.rs` as a restored session's tabs, `src/editor.rs` active (bundled data loaded
+/// first). Reading the files one by one (before) and on several threads (now); every tab's
+/// highlighter parsing at once (before) and only the shown one's (now, `for_buffer_lazy`): the
+/// active tab's first frame and its whole-file background parse.
+#[test]
+#[ignore]
+fn bench_startup_session() {
+    let _s = serial();
+    highlight::warm(vec![editor_rs()]).unwrap().join().unwrap();
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+    let mut paths: Vec<PathBuf> = (std::fs::read_dir(dir).unwrap())
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    paths.sort();
+    let active = paths.iter().position(|p| p.ends_with("editor.rs")).unwrap();
+    println!("\n== session restore: {} tabs", paths.len());
+    let open = |p: &mut PathBuf| Buffer::open(p).unwrap();
+    black_box(paths.iter_mut().map(open).collect::<Vec<_>>()); // file cache warm for both
+    report("read every tab, one by one", 5, || {
+        timed(|| black_box(paths.iter_mut().map(open).collect::<Vec<_>>())).1
+    });
+    report("read every tab, workspace::par_map", 5, || {
+        timed(|| black_box(crate::workspace::par_map(&mut paths, open))).1
+    });
+    let bufs: Vec<Buffer> = paths.iter_mut().map(open).collect();
+    for (name, make) in [
+        (
+            "every tab parses",
+            Highlighter::for_buffer as fn(&Buffer) -> Highlighter,
+        ),
+        ("shown tab parses", Highlighter::for_buffer_lazy),
+    ] {
+        println!("  -- {name}");
+        let t0 = Instant::now();
+        let (mut hs, d) = timed(|| bufs.iter().map(make).collect::<Vec<_>>());
+        println!("  {:<46} {:>8.3} ms", "a highlighter per tab", ms(d));
+        let (h, b) = (&mut hs[active], &bufs[active]);
+        let mut budget = highlight::FRAME_BUDGET;
+        let (shown, d) = timed(|| {
+            (0..SCREEN)
+                .filter(|&l| h.line_within(b, l, &mut budget).is_some())
+                .count()
+        });
+        println!(
+            "  {:<46} {:>8.3} ms",
+            format!("first frame: {shown}/{SCREEN} lines"),
+            ms(d)
+        );
+        println!(
+            "  {:<46} {:>8.3} ms",
+            "rest of the first screen",
+            ms(screen(h, b, 0))
+        );
+        wait_done(h);
+        println!(
+            "  {:<46} {:>8.3} ms",
+            "active tab fully parsed (background)",
+            ms(t0.elapsed())
+        );
+        drop(hs);
+        std::thread::sleep(Duration::from_millis(500)); // the other parsers stop
+    }
+}
+
+/// A restored tab holding a ~50 MB file: what reading it costs the UI thread.
+#[test]
+#[ignore]
+fn bench_startup_big_tab() {
+    let _s = serial();
+    let file = TempFile::new("kiln-bench-50mb.rs", &huge_text_part(45_000));
+    report("Buffer::open, ~50 MB", 3, || {
+        timed(|| black_box(Buffer::open(&file.0).unwrap())).1
+    });
+}
+
 /// Run alone: costs of syntect's bundled data, each in a cold process state where it matters.
 #[test]
 #[ignore]

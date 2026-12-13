@@ -299,7 +299,9 @@ pub fn save(dir: &Path, session: &Windows) -> io::Result<()> {
 /// before several windows (one bare `Session`) loads as one window.
 pub fn load(dir: &Path) -> Option<Windows> {
     let file = dir.join(SESSION_FILE);
-    let bytes = std::fs::read(&file).ok()?;
+    let bytes = std::fs::read(&file);
+    crate::timings::mark("session file read");
+    let bytes = bytes.ok()?;
     let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
         .and_then(|v| {

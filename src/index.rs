@@ -46,6 +46,7 @@ impl Index {
     /// Index the project files under `roots` (paths as `Roots` labels); `None` once
     /// generation `n` is superseded.
     pub fn build(roots: &Roots, generation: &Generation, n: u64) -> Option<Index> {
+        crate::timings::mark("symbol index: scan started");
         let mut entries = vec![];
         for rel in roots.list(MAX_FILES, false) {
             if !generation.is_current(n) {
@@ -69,6 +70,7 @@ impl Index {
                 break;
             }
         }
+        crate::timings::mark(&format!("symbol index: {} entries", entries.len()));
         Some(Index { entries })
     }
 
