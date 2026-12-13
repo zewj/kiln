@@ -272,6 +272,7 @@ pub struct Diag {
 
 impl Diag {
     /// Its char range in `rope`, clamped.
+    #[cfg(test)]
     pub fn range(&self, rope: &Rope) -> Range<usize> {
         self.range_in(&LspLines::new(rope))
     }
@@ -639,12 +640,27 @@ pub struct View {
     pub diags: Vec<Diag>,
     /// Hover text with the caret and buffer version it was asked at; it shows while they hold.
     pub hover: Option<(String, usize, u64)>,
-    /// The last `lines` scan: (buffer version, first chunk's address, chars) of its text, the
-    /// text (held, so no other text can reuse that address), and its line starts.
-    lines: RefCell<Option<((u64, usize, usize), Rope, Option<Arc<Vec<usize>>>)>>,
+    lines: RefCell<Option<LinesCache>>,
+}
+
+/// The last `View::lines` scan.
+struct LinesCache {
+    /// Buffer version, first chunk's address and chars of its text.
+    key: (u64, usize, usize),
+    /// The text, held so that no other text can reuse that address.
+    _text: Rope,
+    starts: Option<Arc<Vec<usize>>>,
 }
 
 impl View {
+    /// New diagnostics; with none, the text held for `lines` goes too.
+    pub fn set_diags(&mut self, diags: Vec<Diag>) {
+        if diags.is_empty() {
+            *self.lines.get_mut() = None;
+        }
+        self.diags = diags;
+    }
+
     /// `LspLines::new(rope)` for the buffer's text at `version`; the whole-text scan reruns only
     /// once the text changes, not every frame.
     pub fn lines<'a>(&self, rope: &'a Rope, version: u64) -> LspLines<'a> {
@@ -652,10 +668,14 @@ impl View {
         let key = (version, first, rope.len_chars());
         let mut cache = self.lines.borrow_mut();
         let starts = match &*cache {
-            Some((k, _, starts)) if *k == key => starts.clone(),
+            Some(c) if c.key == key => c.starts.clone(),
             _ => {
                 let starts = LspLines::new(rope).starts;
-                *cache = Some((key, rope.clone(), starts.clone()));
+                *cache = Some(LinesCache {
+                    key,
+                    _text: rope.clone(),
+                    starts: starts.clone(),
+                });
                 starts
             }
         };
@@ -866,7 +886,7 @@ impl Lsp {
         );
         if !known.is_empty() {
             editor.update(cx, |ed, cx| {
-                ed.lsp.diags = known;
+                ed.lsp.set_diags(known);
                 cx.notify();
             });
         }
@@ -1023,7 +1043,7 @@ impl Lsp {
                         let diags = diags.clone();
                         d.editor
                             .update(cx, |ed, cx| {
-                                ed.lsp.diags = diags;
+                                ed.lsp.set_diags(diags);
                                 cx.notify();
                             })
                             .ok();
