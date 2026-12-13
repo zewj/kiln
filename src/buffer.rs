@@ -1158,6 +1158,29 @@ impl Buffer {
         self.can_merge = false;
     }
 
+    /// `vertical` with the layout left to `f(buffer, head, stored goal)`, which gives where a
+    /// cursor lands and the goal to keep (word wrap moves by visual rows).
+    pub fn vertical_with(
+        &mut self,
+        extend: bool,
+        mut f: impl FnMut(&Self, usize, Option<usize>) -> (usize, usize),
+    ) {
+        let all = self.all();
+        let kept = self.goals.len() == all.len();
+        let (v, goals): (Vec<Selection>, Vec<usize>) = all
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (to, goal) = f(self, s.head, kept.then(|| self.goals[i]));
+                (moved(*s, to.min(self.len_chars()), extend), goal)
+            })
+            .unzip();
+        let pi = self.primary_index(&all);
+        self.goals = goals;
+        self.set_all(v, pi);
+        self.can_merge = false;
+    }
+
     /// Home: jump to first non-blank, or to column 0 if already there.
     pub fn home(&mut self, extend: bool) {
         self.map(|b, s| {
@@ -2547,6 +2570,21 @@ mod tests {
         b.replace(0..1, "X");
         assert_eq!(b.text(), "Xbcd");
         assert_eq!(b.selections(), vec![c(1)]);
+    }
+
+    #[test]
+    fn vertical_with_keeps_goals_per_cursor() {
+        // Each step moves a caret 3 chars on; the goal starts at its head and then is kept.
+        let mut b = multi("0123456789", &[c(1), c(5)], 5);
+        let step = |_: &Buffer, head: usize, goal: Option<usize>| (head + 3, goal.unwrap_or(head));
+        b.vertical_with(false, step);
+        assert_eq!(b.selections(), [c(4), c(8)]);
+        let mut seen = vec![];
+        b.vertical_with(true, |_, head, goal| {
+            seen.push(goal);
+            (head, goal.unwrap())
+        });
+        assert_eq!(seen, [Some(1), Some(5)]);
     }
 
     #[test]

@@ -26,7 +26,6 @@ pub struct Settings {
     pub theme: String,
     pub minimap: bool,
     pub sidebar: bool,
-    #[allow(dead_code)]
     pub word_wrap: bool,
     pub auto_complete: bool,
     pub trim_trailing_white_space_on_save: bool,
@@ -190,8 +189,7 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "hot_exit": true,
     // Suggest words from the file while typing; Ctrl+Space asks for them any time.
     "auto_complete": true,
-
-    // Not applied yet:
+    // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
     "word_wrap": false,
 }
 "#;
