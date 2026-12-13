@@ -2,8 +2,10 @@
 
 mod buffer;
 mod editor;
+mod files;
 mod fuzzy;
 mod highlight;
+mod palette;
 mod scroll;
 
 use editor::Editor;

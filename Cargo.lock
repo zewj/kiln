@@ -2435,6 +2435,7 @@ dependencies = [
  "gpui_platform",
  "ropey",
  "syntect",
+ "walkdir",
 ]
 
 [[package]]

@@ -9,3 +9,4 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 ropey = "1.6.1"
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+walkdir = "2.5"
