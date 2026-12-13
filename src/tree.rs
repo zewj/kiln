@@ -74,6 +74,15 @@ impl FileTree {
         }
     }
 
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    /// Current row index of `path` (exact match), so a stale index is never trusted.
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|r| r.path == path)
+    }
+
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
@@ -87,30 +96,51 @@ impl FileTree {
         self.select(self.selected.map_or(0, |i| i.saturating_sub(1)));
     }
 
-    /// Expands the ancestors of `path` (under root) and selects it. If part of the way is
-    /// not listed (skipped or hidden dir), selects the deepest row on the way, or nothing.
-    /// A path outside root leaves everything as it was.
-    pub fn reveal(&mut self, path: &Path) {
+    /// Selects the row of `path`. A row already listed is selected without reading the disk.
+    /// `expand`: open collapsed ancestors, re-reading the disk once if a row is missing (new
+    /// file); if part of the way is not listed (skipped or hidden dir), selects the deepest
+    /// row on the way. Without `expand`, a path not visible now just clears the selection.
+    /// A path outside root clears the selection and leaves the rows as they were.
+    pub fn reveal(&mut self, path: &Path, expand: bool) {
+        self.selected = self.index_of(path);
+        if self.selected.is_some() {
+            return; // same form as the row's path: no canonicalize, no read_dir
+        }
         let Some(parts) = rel_parts(&self.root, path) else {
             return;
         };
-        self.rebuild(); // the file may be newer than the rows
+        let mut fresh = false; // rows re-read from disk during this call
         let mut dir = self.root.clone();
-        for (k, part) in parts.iter().enumerate() {
-            let Some(row) = self
+        let mut k = 0;
+        while k < parts.len() {
+            let found = self
                 .rows
                 .iter()
-                .find(|r| r.path.parent() == Some(dir.as_path()) && same_name(&r.name, part))
-            else {
-                break;
+                .find(|r| r.path.parent() == Some(dir.as_path()) && same_name(&r.name, &parts[k]))
+                .map(|r| (r.path.clone(), r.is_dir && !r.expanded));
+            let Some((row, collapsed)) = found else {
+                if !expand {
+                    return;
+                }
+                if fresh {
+                    break;
+                }
+                self.rebuild(); // the file may be newer than the rows
+                fresh = true;
+                continue;
             };
-            dir = row.path.clone();
-            if k + 1 < parts.len() && row.is_dir && !row.expanded {
+            dir = row;
+            k += 1;
+            if k < parts.len() && collapsed {
+                if !expand {
+                    return;
+                }
                 self.expanded.insert(dir.clone());
                 self.rebuild();
+                fresh = true;
             }
         }
-        self.selected = self.rows.iter().position(|r| r.path == dir);
+        self.selected = self.index_of(&dir);
     }
 
     /// Regenerates visible rows from disk, keeping the selection on the same path.
@@ -369,7 +399,7 @@ mod tests {
     fn collapse_selects_nearest_visible_ancestor() {
         let d = tmp("collapse", &["src/a/b.rs", "z.txt"]);
         let mut t = FileTree::new(&d.0);
-        t.reveal(&d.0.join("src/a/b.rs"));
+        t.reveal(&d.0.join("src/a/b.rs"), true);
         assert_eq!(t.selected(), Some(2));
         t.toggle(1); // collapse a
         assert_eq!(t.rows()[t.selected().unwrap()].name, "a");
@@ -426,7 +456,7 @@ mod tests {
         let d = tmp("forms", &["src/a/b.rs", "z.txt"]);
         // canonical root (\\?\ prefix on Windows), raw path
         let mut t = FileTree::new(fs::canonicalize(&d.0).unwrap());
-        t.reveal(&d.0.join("src/a/b.rs"));
+        t.reveal(&d.0.join("src/a/b.rs"), true);
         assert_eq!(
             t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
             Some("b.rs")
@@ -436,7 +466,7 @@ mod tests {
         let p = d.0.join("src/a/../a/b.rs");
         #[cfg(windows)]
         let p = PathBuf::from(p.to_string_lossy().to_uppercase());
-        t.reveal(&p);
+        t.reveal(&p, true);
         assert_eq!(
             t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
             Some("b.rs")
@@ -449,14 +479,14 @@ mod tests {
         let d = tmp("late", &["src/a.rs", "z.txt"]);
         let mut t = FileTree::new(&d.0);
         fs::write(d.0.join("new.txt"), "").unwrap();
-        t.reveal(&d.0.join("new.txt"));
+        t.reveal(&d.0.join("new.txt"), true);
         assert_eq!(
             t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
             Some("new.txt")
         );
         t.toggle(0);
         fs::write(d.0.join("src/b.rs"), "").unwrap();
-        t.reveal(&d.0.join("src/b.rs"));
+        t.reveal(&d.0.join("src/b.rs"), true);
         assert_eq!(
             t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
             Some("b.rs")
@@ -467,7 +497,10 @@ mod tests {
     fn reveal_with_relative_root() {
         // cargo runs tests from the package root
         let mut t = FileTree::new("src");
-        t.reveal(&std::env::current_dir().unwrap().join("src").join("tree.rs"));
+        t.reveal(
+            &std::env::current_dir().unwrap().join("src").join("tree.rs"),
+            true,
+        );
         assert_eq!(
             t.rows()
                 .get(t.selected().unwrap_or(usize::MAX))
@@ -489,12 +522,12 @@ mod tests {
         );
         let mut t = FileTree::new(&d.0);
         t.select(index(&t, "z.txt"));
-        t.reveal(&d.0.join("src/.cache/x.rs"));
+        t.reveal(&d.0.join("src/.cache/x.rs"), true);
         assert_eq!(t.rows()[t.selected().unwrap()].name, "src");
         assert!(t.rows()[0].expanded);
-        t.reveal(&d.0.join("target/debug/y.rs"));
+        t.reveal(&d.0.join("target/debug/y.rs"), true);
         assert_eq!(t.selected(), None);
-        t.reveal(&d.0.join(".git/config"));
+        t.reveal(&d.0.join(".git/config"), true);
         assert_eq!(t.selected(), None);
         assert!(!t.expanded.iter().any(|p| p.ends_with("target")
             || p.ends_with("debug")
@@ -506,10 +539,75 @@ mod tests {
     fn reveal_expands_ancestors_and_selects() {
         let d = tmp("reveal", &["src/a/b.rs", "src/main.rs", "z.txt"]);
         let mut t = FileTree::new(&d.0);
-        t.reveal(&d.0.join("src/a/b.rs"));
+        t.reveal(&d.0.join("src/a/b.rs"), true);
         assert_eq!(names(&t), ["src", "  a", "    b.rs", "  main.rs", "z.txt"]);
         assert_eq!(t.selected(), Some(2));
-        t.reveal(Path::new("/elsewhere/x.rs"));
-        assert_eq!(t.selected(), Some(2));
+        // outside root: rows untouched, but the old highlight must not stay
+        t.reveal(Path::new("/elsewhere/x.rs"), true);
+        assert_eq!(names(&t), ["src", "  a", "    b.rs", "  main.rs", "z.txt"]);
+        assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn reveal_of_visible_row_does_not_rebuild() {
+        let d = tmp("cheap", &["src/a/b.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.reveal(&d.0.join("src/a/b.rs"), true);
+        fs::remove_file(d.0.join("z.txt")).unwrap();
+        fs::remove_file(d.0.join("src/a/b.rs")).unwrap();
+        // both rows still listed: neither reveal re-read the disk
+        t.reveal(&d.0.join("z.txt"), false);
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "z.txt");
+        t.reveal(&d.0.join("src/a/b.rs"), true);
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "b.rs");
+        assert_eq!(names(&t), ["src", "  a", "    b.rs", "z.txt"]);
+        t.refresh();
+        assert_eq!(names(&t), ["src", "  a"]);
+        assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn reveal_without_expand_respects_collapsed_folders() {
+        let d = tmp("noexpand", &["src/a/b.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.reveal(&d.0.join("src/a/b.rs"), true);
+        t.toggle(0); // user collapses src
+        t.select(index(&t, "z.txt"));
+        t.reveal(&d.0.join("src/a/b.rs"), false);
+        assert_eq!(names(&t), ["src", "z.txt"]);
+        assert_eq!(t.selected(), None);
+        // expanded parent but row not listed yet: still no disk access
+        t.toggle(0);
+        fs::write(d.0.join("src/new.rs"), "").unwrap();
+        t.select(0);
+        t.reveal(&d.0.join("src/new.rs"), false);
+        assert_eq!(names(&t), ["src", "  a", "    b.rs", "z.txt"]);
+        assert_eq!(t.selected(), None);
+        // expand=true re-expands and finds it
+        t.toggle(0);
+        t.reveal(&d.0.join("src/a/b.rs"), true);
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "b.rs");
+    }
+
+    #[test]
+    fn index_of_follows_rows() {
+        let d = tmp("indexof", &["src/main.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        let z = d.0.join("z.txt");
+        assert_eq!(t.index_of(&z), Some(1));
+        t.toggle(0);
+        assert_eq!(t.index_of(&z), Some(2));
+        assert_eq!(t.index_of(&d.0.join("src/main.rs")), Some(1));
+        assert_eq!(t.index_of(&d.0.join("nope")), None);
+    }
+
+    #[test]
+    fn clear_selection_drops_highlight() {
+        let d = tmp("clear", &["z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.select(0);
+        t.clear_selection();
+        assert_eq!(t.selected(), None);
+        assert_eq!(names(&t), ["z.txt"]);
     }
 }
