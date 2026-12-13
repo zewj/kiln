@@ -23,6 +23,7 @@ use regex::Regex;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 actions!(
@@ -41,6 +42,8 @@ actions!(
         ToggleSidebar,
         NewFile,
         CloseTab,
+        CloseAllTabs,
+        ReopenClosedTab,
         NextTab,
         PrevTab,
         SplitRight,
@@ -84,6 +87,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-k ctrl-b", ToggleSidebar, c),
         K::new("ctrl-n", NewFile, c),
         K::new("ctrl-w", CloseTab, c),
+        K::new("ctrl-k ctrl-w", CloseAllTabs, c),
+        K::new("ctrl-shift-t", ReopenClosedTab, c),
         K::new("ctrl-tab", NextTab, c),
         K::new("ctrl-pagedown", NextTab, c),
         K::new("ctrl-shift-tab", PrevTab, c),
@@ -160,7 +165,12 @@ pub struct Workspace {
     /// Find/replace panel; it searches the active editor's buffer.
     find: Entity<FindBar>,
     show_find: bool,
+    /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
+    closed: Vec<(PathBuf, ViewState)>,
 }
+
+/// Most closed tabs ctrl-shift-t remembers.
+const CLOSED_LIMIT: usize = 50;
 
 impl Workspace {
     pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -191,6 +201,8 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sidebar.update(cx, |s, cx| s.refresh(cx));
+                // Activation can arrive mid-draw; defer so the reload's redraw isn't dropped.
+                cx.defer_in(window, |this, _, cx| this.check_disk(cx));
             }
         })
         .detach();
@@ -211,6 +223,7 @@ impl Workspace {
             palette_focus,
             title: String::new(),
             files_request: 0,
+            closed: Vec::new(),
         };
         let editor = cx.new(|cx| Editor::new(path, cx));
         ws.add(editor, window, cx);
@@ -361,27 +374,116 @@ impl Workspace {
             {
                 return;
             }
-            this.update_in(cx, |this, window, cx| {
-                // Look it up again: tabs and panes may have moved while the prompt was open.
-                let Some((p, i)) = this.find(|e| *e == ed) else {
-                    return;
-                };
-                this.panes.focus(p);
-                this.panes.focused_item_mut().close(i);
-                if let Some(i) = this.tabs().active() {
-                    return this.activate(i, window, cx);
-                }
-                if this.panes.close(p).is_some() {
-                    let i = this.tabs().active().unwrap_or(0);
-                    this.activate(i, window, cx);
-                } else {
-                    let fresh = cx.new(|cx| Editor::new(None, cx));
-                    this.add(fresh, window, cx);
-                }
-            })
-            .ok();
+            this.update_in(cx, |this, window, cx| this.remove(&ed, window, cx))
+                .ok();
         })
         .detach();
+    }
+
+    /// Close every tab of the focused pane, asking about each unsaved one in turn; Cancel
+    /// keeps that tab and the ones after it.
+    fn close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A snapshot: closing the last tab adds a fresh untitled one, which must stay.
+        let eds = self.tabs().items().to_vec();
+        cx.spawn_in(window, async move |this, cx| {
+            for ed in eds {
+                let confirm = this.update_in(cx, |_, window, cx| {
+                    let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
+                    dirty.then(|| {
+                        let msg = format!("Discard unsaved changes in {name}?");
+                        window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+                    })
+                });
+                let Ok(confirm) = confirm else { return };
+                if let Some(confirm) = confirm
+                    && confirm.await != Ok(0)
+                {
+                    return;
+                }
+                if this
+                    .update_in(cx, |this, window, cx| this.remove(&ed, window, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Drop `ed`'s tab now (no prompt), remembering its file for ctrl-shift-t. An emptied pane
+    /// closes, or gets an untitled tab if it is the only pane.
+    fn remove(&mut self, ed: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        // Look it up again: tabs and panes may have moved while a prompt was open.
+        let Some((p, i)) = self.find(|e| e == ed) else {
+            return;
+        };
+        if let Some(path) = ed.read(cx).path() {
+            if self.closed.len() == CLOSED_LIMIT {
+                self.closed.remove(0);
+            }
+            self.closed
+                .push((path.to_path_buf(), ed.read(cx).view_state()));
+        }
+        self.panes.focus(p);
+        self.panes.focused_item_mut().close(i);
+        if let Some(i) = self.tabs().active() {
+            return self.activate(i, window, cx);
+        }
+        if self.panes.close(p).is_some() {
+            let i = self.tabs().active().unwrap_or(0);
+            self.activate(i, window, cx);
+        } else {
+            let fresh = cx.new(|cx| Editor::new(None, cx));
+            self.add(fresh, window, cx);
+        }
+    }
+
+    /// Reopen the most recently closed file into the focused pane, with its caret and scroll.
+    fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, view)) = self.closed.pop() else {
+            return;
+        };
+        let want = canonical(&path);
+        let open = |e: &Entity<Editor>, cx: &gpui::App| {
+            e.read(cx).path().is_some_and(|p| canonical(p) == want)
+        };
+        // Already open again: just show it, its caret is newer than the saved one.
+        let was_open = self.find(|e| open(e, cx)).is_some();
+        self.open_path(path, window, cx);
+        // open_path only reports a failure (e.g. the file was deleted) in the status bar.
+        let ed = self.active_editor().clone();
+        if !was_open && open(&ed, cx) {
+            ed.update(cx, |ed, cx| ed.restore_view(&view, cx));
+        }
+    }
+
+    /// Reload files changed outside kiln since they were opened or saved; warn instead for
+    /// ones with unsaved edits. Deleted files are left as they are.
+    fn check_disk(&mut self, cx: &mut Context<Self>) {
+        let eds: Vec<Entity<Editor>> = (0..self.panes.len())
+            .filter_map(|p| self.panes.get(p))
+            .flat_map(|t| t.items().iter().cloned())
+            .collect();
+        for ed in eds {
+            ed.update(cx, |ed, cx| {
+                let Some(path) = ed.path() else { return };
+                let disk = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                match disk_change(ed.buffer().disk_mtime, disk, ed.is_dirty()) {
+                    DiskChange::Unchanged => {}
+                    DiskChange::Warn => {
+                        let msg = format!("{} changed on disk", ed.file_name());
+                        ed.set_status(msg, cx);
+                    }
+                    DiskChange::Reload => {
+                        if let Err(e) = ed.reload(cx) {
+                            let msg = format!("Could not reload {}: {e}", ed.file_name());
+                            ed.set_status(msg, cx);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// Split the focused pane: the current file moves to a new pane on the right (it can't be
@@ -1082,6 +1184,8 @@ impl Render for Workspace {
                     this.close_tab(this.panes.focused(), i, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &CloseAllTabs, w, cx| this.close_all(w, cx)))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, w, cx| this.reopen_closed(w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.panes.focused_item_mut().next();
                 this.activate(this.tabs().active().unwrap_or(0), window, cx);
@@ -1228,4 +1332,39 @@ impl EntityInputHandler for Workspace {
 /// Same file, whatever spelling the path was opened with.
 fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+#[derive(Debug, PartialEq)]
+enum DiskChange {
+    Unchanged,
+    Reload,
+    /// Changed on disk but the buffer has unsaved edits: leave it alone.
+    Warn,
+}
+
+/// What to do with an open file whose modified time was `recorded` at open/save and is now
+/// `disk` (`None` when it is gone or unreadable).
+fn disk_change(recorded: Option<SystemTime>, disk: Option<SystemTime>, dirty: bool) -> DiskChange {
+    match (recorded, disk) {
+        (Some(r), Some(d)) if r != d && dirty => DiskChange::Warn,
+        (Some(r), Some(d)) if r != d => DiskChange::Reload,
+        _ => DiskChange::Unchanged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn disk_change_reloads_clean_warns_dirty_ignores_missing() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let later = Some(t + Duration::from_secs(1));
+        assert_eq!(disk_change(Some(t), Some(t), false), DiskChange::Unchanged);
+        assert_eq!(disk_change(Some(t), later, false), DiskChange::Reload);
+        assert_eq!(disk_change(Some(t), later, true), DiskChange::Warn);
+        assert_eq!(disk_change(Some(t), None, false), DiskChange::Unchanged);
+        assert_eq!(disk_change(None, later, false), DiskChange::Unchanged);
+    }
 }
