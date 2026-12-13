@@ -716,6 +716,35 @@ pub struct MenuBar {
     /// `menu_visible`, flipped by View > Toggle Menu. Full screen and distraction-free mode hide
     /// the bar anyway; Alt and F10 still bring it up.
     shown: bool,
+    alt_click: AltClick,
+}
+
+/// Whether a lone Alt release follows a click made with Alt held (Alt+click, Alt+drag column
+/// select): gpui still sends it as the key "alt", which must not focus the bar.
+#[derive(Default)]
+pub struct AltClick {
+    clicked: bool,
+    /// Alt is down: another modifier changing meanwhile (Ctrl+Alt+click) is no new press.
+    held: bool,
+}
+
+impl AltClick {
+    pub fn mouse_down(&mut self, alt: bool) {
+        self.clicked |= alt;
+    }
+
+    /// A new Alt press starts over.
+    pub fn modifiers_changed(&mut self, alt: bool) {
+        if alt && !self.held {
+            self.clicked = false;
+        }
+        self.held = alt;
+    }
+
+    /// Whether an Alt tap should toggle the bar; it clears the click.
+    pub fn take_tap(&mut self) -> bool {
+        !std::mem::take(&mut self.clicked)
+    }
 }
 
 impl MenuBar {
@@ -738,6 +767,7 @@ impl MenuBar {
             back: None,
             menus: vec![],
             shown: crate::settings::get(cx).menu_visible,
+            alt_click: AltClick::default(),
         }
     }
 }
@@ -769,17 +799,28 @@ fn hint(a: &dyn Action, target: &FocusHandle, window: &Window) -> String {
 
 /// The bar's listeners on the workspace root: Alt / F10, Alt+letter, Toggle Menu, About.
 pub fn listen(d: gpui::Div, cx: &mut Context<Workspace>) -> gpui::Div {
-    d.on_action(cx.listener(|ws, _: &FocusMenuBar, w, cx| ws.menu_toggle(w, cx)))
-        .on_action(cx.listener(|ws, a: &OpenMenu, w, cx| ws.menu_open(a.0, true, w, cx)))
-        .on_action(cx.listener(|ws, _: &ToggleMenu, _, cx| {
-            ws.menubar.shown = !ws.menubar.shown;
-            cx.notify();
-        }))
-        .on_action(cx.listener(|_, _: &About, w, cx| {
-            let v = format!("kiln {}", env!("CARGO_PKG_VERSION"));
-            let detail = Some("A Sublime Text style editor");
-            drop(w.prompt(PromptLevel::Info, &v, detail, &["OK"], cx));
-        }))
+    d.capture_any_mouse_down(cx.listener(|ws, ev: &gpui::MouseDownEvent, _, _| {
+        ws.menubar.alt_click.mouse_down(ev.modifiers.alt)
+    }))
+    .on_modifiers_changed(cx.listener(|ws, ev: &gpui::ModifiersChangedEvent, _, _| {
+        ws.menubar.alt_click.modifiers_changed(ev.modifiers.alt)
+    }))
+    .on_action(cx.listener(|ws, _: &FocusMenuBar, w, cx| {
+        // Releasing Alt after an Alt+click is not a tap.
+        if ws.menubar.alt_click.take_tap() {
+            ws.menu_toggle(w, cx)
+        }
+    }))
+    .on_action(cx.listener(|ws, a: &OpenMenu, w, cx| ws.menu_open(a.0, true, w, cx)))
+    .on_action(cx.listener(|ws, _: &ToggleMenu, _, cx| {
+        ws.menubar.shown = !ws.menubar.shown;
+        cx.notify();
+    }))
+    .on_action(cx.listener(|_, _: &About, w, cx| {
+        let v = format!("kiln {}", env!("CARGO_PKG_VERSION"));
+        let detail = Some("A Sublime Text style editor");
+        drop(w.prompt(PromptLevel::Info, &v, detail, &["OK"], cx));
+    }))
 }
 
 impl Workspace {
@@ -1048,6 +1089,29 @@ fn menu_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 8: releasing Alt after an Alt+click or Alt+drag column select is no tap; the next
+    /// Alt press is one again.
+    #[test]
+    fn alt_release_after_alt_click_is_no_tap() {
+        let mut a = AltClick::default();
+        assert!(a.take_tap());
+        a.modifiers_changed(true);
+        a.mouse_down(true);
+        assert!(!a.take_tap());
+        assert!(a.take_tap());
+        // A plain click doesn't count; a held Alt pressed again clears a click.
+        a.mouse_down(false);
+        assert!(a.take_tap());
+        a.mouse_down(true);
+        a.modifiers_changed(false);
+        a.modifiers_changed(true);
+        assert!(a.take_tap());
+        // Ctrl+Alt+click, Ctrl let go first: Alt is still held, so still no tap.
+        a.mouse_down(true);
+        a.modifiers_changed(true);
+        assert!(!a.take_tap());
+    }
 
     fn sample() -> Vec<Menu> {
         let data = Data {

@@ -64,6 +64,7 @@ const TOO_LONG: &str = "plugin ran too long (over 10M instructions)";
 /// this; the worker then stops at its next instruction.
 const WAIT: Duration = Duration::from_secs(2);
 const TOO_SLOW: &str = "plugin ran too long (over 2 s)";
+const CRASHED: &str = "plugin crashed";
 const BUSY: &str = "Lua is still busy with a call that ran too long";
 
 pub struct Plugins {
@@ -394,10 +395,14 @@ impl Plugins {
             drop(done);
             tx.send(out).ok();
         });
-        rx.recv_timeout(WAIT).map_err(|_| {
-            // Out of budget, so the worker errors at its next instruction.
-            self.ticks.store(MAX_TICKS * 2, SeqCst);
-            TOO_SLOW.to_string()
+        rx.recv_timeout(WAIT).map_err(|e| match e {
+            // The worker panicked before sending.
+            mpsc::RecvTimeoutError::Disconnected => CRASHED.to_string(),
+            mpsc::RecvTimeoutError::Timeout => {
+                // Out of budget, so the worker errors at its next instruction.
+                self.ticks.store(MAX_TICKS * 2, SeqCst);
+                TOO_SLOW.to_string()
+            }
         })
     }
 }
@@ -700,6 +705,16 @@ mod tests {
         );
         let out = p.run_command("Insert Date", &fake("", &[(0, 0)])).unwrap();
         assert_eq!(out.edits[0].1.len(), 10);
+    }
+
+    /// Review 8: a worker that panics is reported as a crash, not as running too long, and
+    /// leaves Lua free for the next call.
+    #[test]
+    fn panicking_worker_is_a_crash() {
+        let p = Plugins::new();
+        let err = p.off_thread(|_| -> u8 { panic!("boom") }).unwrap_err();
+        assert_eq!(err, CRASHED);
+        assert_eq!(p.off_thread(|_| 7).unwrap(), 7);
     }
 
     #[test]

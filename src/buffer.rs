@@ -4364,4 +4364,119 @@ mod review5 {
             "convert_case on {n} selections took {el:?}"
         );
     }
+
+    /// Review 8: random edits (multi-cursor, odd and CR breaks, `\r\n` built from two splices,
+    /// undo/redo, reload) with a fixed seed. The incremental odd-breaks flag must equal a full
+    /// scan after every edit, and `group_undo`'s span shortcut must give the full-scan ends
+    /// (its `debug_assert`), with one undo/redo going back to the marked text and forward again.
+    #[test]
+    fn review8_random_edits_keep_odd_breaks_and_undo_groups_exact() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rnd = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        let pieces = [
+            "a",
+            "\u{e9}",
+            "\n",
+            "\r",
+            "\r\n",
+            "\u{b}",
+            "\u{c}",
+            "\u{85}",
+            "\u{2028}",
+            "\u{2029}",
+            "xy",
+            "\u{1f600}",
+            "",
+            "q\u{2028}r",
+        ];
+        let path =
+            std::env::temp_dir().join(format!("kiln-review8-odd-{}.txt", std::process::id()));
+        fs::write(&path, "one\ntwo\u{2028}three\r\nfour\u{c}\n").unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        let check = |b: &Buffer, what: &str| {
+            let want = crate::lsp::odd_breaks(b.rope().slice(..));
+            assert_eq!(
+                b.odd_breaks.get().unwrap_or(want),
+                want,
+                "stale flag after {what}"
+            );
+            assert_eq!(b.odd_breaks(), want, "after {what}");
+        };
+        let mut reloads = 0;
+        for round in 0..1500 {
+            if round % 50 == 25 {
+                // Odd breaks only from disk; the flag must start over.
+                fs::write(
+                    &path,
+                    b.rope().to_string().replace(['\u{2028}', '\u{c}'], "\n") + "\u{2029}",
+                )
+                .unwrap();
+                b.reload().unwrap();
+                reloads += 1;
+                check(&b, "reload");
+            }
+            let grouped = rnd(3) == 0;
+            let mark = grouped.then(|| (b.undo_mark(), b.rope().to_string()));
+            let mut history = false;
+            for _ in 0..if grouped { 1 + rnd(6) } else { 1 } {
+                let len = b.len_chars();
+                // Sorted, disjoint ranges: 1 to 3 cursors.
+                let mut pts: Vec<usize> = (0..2 * (1 + rnd(3))).map(|_| rnd(len + 1)).collect();
+                pts.sort();
+                pts.dedup();
+                let ranges: Vec<Range<usize>> =
+                    pts.chunks(2).map(|c| c[0]..*c.last().unwrap()).collect();
+                let what = match rnd(10) {
+                    0 => {
+                        history = true;
+                        b.undo();
+                        "undo"
+                    }
+                    1 => {
+                        history = true;
+                        b.redo();
+                        "redo"
+                    }
+                    2 => {
+                        b.select_ranges(&ranges);
+                        b.backspace();
+                        "backspace"
+                    }
+                    3 => {
+                        b.select_ranges(&ranges);
+                        b.delete_forward();
+                        "delete"
+                    }
+                    _ => {
+                        b.select_ranges(&ranges);
+                        b.type_text(pieces[rnd(pieces.len())]);
+                        "type"
+                    }
+                };
+                check(&b, what);
+            }
+            if let Some((mark, before)) = mark {
+                let after = b.rope().to_string();
+                let steps = b.undo.len();
+                b.group_undo(mark);
+                assert_eq!(b.rope().to_string(), after);
+                check(&b, "group_undo");
+                if !history && before != after && steps > b.undo.len() {
+                    b.undo();
+                    assert_eq!(b.rope().to_string(), before, "round {round}: group undo");
+                    check(&b, "group undo");
+                    b.redo();
+                    assert_eq!(b.rope().to_string(), after, "round {round}: group redo");
+                    check(&b, "group redo");
+                }
+            }
+        }
+        fs::remove_file(&path).ok();
+        assert!(reloads > 0);
+    }
 }

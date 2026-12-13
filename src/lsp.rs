@@ -685,6 +685,8 @@ impl View {
     pub fn lines<'a>(&self, b: &'a crate::buffer::Buffer) -> LspLines<'a> {
         let (rope, version) = (b.rope(), b.version());
         if !b.odd_breaks() {
+            // Nor keep an older text alive for the cache.
+            self.lines.replace(None);
             return LspLines { rope, starts: None };
         }
         let first = rope.chunks().next().map_or(0, |c| c.as_ptr() as usize);
@@ -1767,5 +1769,80 @@ while True:
         assert_eq!(to_lsp(&rope, 4), (1, 0));
         let rope = Rope::from_str("a\u{2028}b\nerr\n");
         assert_eq!(from_lsp(&rope, (1, 0)), 4);
+    }
+
+    /// Review 8: `View::lines` keyed by (version, first chunk address, length) must never hand
+    /// back another text's line starts: random edits, undo/redo back to equal texts, and a
+    /// reload (its version restarts at 0) of the same length, against a fresh scan each time.
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one selection
+    fn review8_view_lines_cache_never_stale() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        let path =
+            std::env::temp_dir().join(format!("kiln-review8-lines-{}.txt", std::process::id()));
+        let body = "ab\u{2028}cd\nef\u{c}gh\n".repeat(400);
+        std::fs::write(&path, &body).unwrap();
+        let mut b = crate::buffer::Buffer::open(&path).unwrap();
+        let mut v = View::default();
+        v.set_diags(vec![diag((0, 0), (0, 1), 1)]);
+        let pieces = ["\u{2028}", "x", "\n", "\u{b}", ""];
+        let mut reloads = 0;
+        for round in 0..600 {
+            if round % 40 == 20 {
+                // Same length, breaks moved; the version restarts at 0.
+                let t = b
+                    .rope()
+                    .to_string()
+                    .replacen('\u{2028}', "\n", 1)
+                    .replacen('\n', "\u{2028}", 2);
+                std::fs::write(&path, t).unwrap();
+                b.reload().unwrap();
+                reloads += 1;
+            }
+            match rnd(8) {
+                0 => b.undo(),
+                1 => b.redo(),
+                _ => {
+                    let len = b.len_chars();
+                    let a = rnd(len + 1);
+                    let e = (a + rnd(3)).min(len);
+                    b.select_ranges(&[a..e]);
+                    b.type_text(pieces[rnd(pieces.len())]);
+                }
+            }
+            let got = v.lines(&b).starts.clone();
+            let want = LspLines::new(b.rope()).starts;
+            assert_eq!(got.as_deref(), want.as_deref(), "round {round}");
+        }
+        assert!(reloads > 0);
+        // Directed: a table cached at version v, then a reload of a same-length text and v
+        // edits that net to no change in length, which brings the version back to v.
+        std::fs::write(&path, "a\u{2028}b\nc\n").unwrap();
+        b.reload().unwrap();
+        for _ in 0..3 {
+            b.select_ranges(&[0..0]);
+            b.type_text("z");
+        }
+        let v3 = b.version();
+        let first = v.lines(&b).starts.clone();
+        assert_eq!(first.as_deref(), LspLines::new(b.rope()).starts.as_deref());
+        std::fs::write(&path, "a\nb\u{2028}c\n").unwrap();
+        b.reload().unwrap();
+        b.select_ranges(&[0..0]);
+        b.type_text("zz");
+        b.select_ranges(&[0..1]);
+        b.type_text("");
+        b.select_ranges(&[0..0]);
+        b.type_text("q");
+        assert_eq!(b.version(), v3);
+        let got = v.lines(&b).starts.clone();
+        assert_eq!(got.as_deref(), LspLines::new(b.rope()).starts.as_deref());
+        std::fs::remove_file(&path).ok();
     }
 }
