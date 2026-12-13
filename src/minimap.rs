@@ -49,13 +49,12 @@ impl Minimap {
         lines.min(self.mini_h - self.thumb_h()).max(0.)
     }
 
-    /// How far the minimap content is scrolled up when it is taller than the minimap.
+    /// How far the minimap content is scrolled up. Chosen so the thumb top (frac * travel)
+    /// always equals the minimap y of the top visible line minus this offset.
     pub fn offset(&self, scroll_y: f32) -> f32 {
-        let content_h = self.total_lines as f32 * MINI_LH;
-        if content_h <= self.mini_h {
-            return 0.;
-        }
-        (content_h - self.mini_h) * self.frac(scroll_y)
+        let full = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
+        let room = (self.mini_h - self.thumb_h()).max(0.);
+        (self.frac(scroll_y) * (full - room)).max(0.)
     }
 
     pub fn visible_lines(&self, scroll_y: f32) -> Range<usize> {
@@ -160,17 +159,19 @@ mod tests {
     fn huge_file_offset_scrolls_proportionally() {
         let m = map(100_000);
         assert_eq!(m.offset(0.), 0.);
-        let content = 100_000. * MINI_LH;
-        assert!(close(m.offset(m.max_scroll()), content - 400.));
+        // last line top minus the thumb's room (400 - 60): the thumb ends on the last line
+        let span = 99_999. * MINI_LH - 340.;
+        assert!(close(m.offset(m.max_scroll()), span));
         let half = m.offset(m.max_scroll() / 2.);
-        assert!(close(half, (content - 400.) / 2.), "half {half}");
+        assert!(close(half, span / 2.), "half {half}");
     }
 
     #[test]
     fn huge_file_visible_lines_fill_minimap() {
         let m = map(100_000);
         assert_eq!(m.visible_lines(0.), 0..200);
-        assert_eq!(m.visible_lines(m.max_scroll()), 99_800..100_000);
+        // at max scroll the file ends inside the minimap, like the editor's overscroll
+        assert_eq!(m.visible_lines(m.max_scroll()), 99_829..100_000);
         let mid = m.visible_lines(m.max_scroll() / 2.);
         assert!(
             mid.end - mid.start >= 200 && mid.end - mid.start <= 201,
@@ -191,6 +192,41 @@ mod tests {
         }
         let (top, h) = m.thumb(m.max_scroll());
         assert!(close(top + h, m.mini_h), "bottom at max scroll: {top} {h}");
+    }
+
+    #[test]
+    fn thumb_sits_on_the_lines_it_marks() {
+        for (n, tol) in [(1000, 1e-3), (100_000, 0.1)] {
+            let m = map(n);
+            for i in 0..=200 {
+                let s = m.max_scroll() * i as f32 / 200.;
+                let (top, h) = m.thumb(s);
+                let line_y = s / LH * MINI_LH;
+                assert!(
+                    (top - (line_y - m.offset(s))).abs() < tol,
+                    "{n} lines, scroll {s}: top {top} vs {}",
+                    line_y - m.offset(s)
+                );
+                assert!(top >= 0. && top + h <= m.mini_h + 1e-3, "{n}: {top} {h}");
+                // dragging by dy moves the thumb top by dy
+                let dy = if top + 37. + h <= m.mini_h { 37. } else { -37. };
+                let (top2, _) = m.thumb(m.scroll_for_drag(s, dy));
+                assert!((top2 - top - dy).abs() < 0.05, "{n}: {top} -> {top2}");
+            }
+        }
+    }
+
+    #[test]
+    fn click_on_thumb_center_keeps_scroll() {
+        for n in [1000, 100_000] {
+            let m = map(n);
+            for i in 1..10 {
+                let s = m.max_scroll() * i as f32 / 10.;
+                let (top, h) = m.thumb(s);
+                let c = m.scroll_for_click(top + h / 2., s);
+                assert!((c - s).abs() < 2., "{n}: {s} -> {c}");
+            }
+        }
     }
 
     #[test]
@@ -221,11 +257,8 @@ mod tests {
         let t = map(10);
         assert_eq!(t.scroll_for_click(t.mini_h, 0.), t.max_scroll());
         let max = m.max_scroll();
-        // bottom edge centers the end of the file, which is short of max scroll (overscroll)
-        assert!(close(
-            m.scroll_for_click(m.mini_h, max),
-            100_000. * LH - 300.
-        ));
+        // bottom edge at max scroll lies past the end of the file
+        assert_eq!(m.scroll_for_click(m.mini_h, max), max);
         assert_eq!(m.scroll_for_click(1e9, max), max);
     }
 

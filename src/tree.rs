@@ -46,10 +46,20 @@ impl FileTree {
             return Some(row.path.clone());
         }
         let path = row.path.clone();
+        let sel = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.path.clone());
         if !self.expanded.remove(&path) {
             self.expanded.insert(path);
         }
         self.rebuild();
+        // Collapsing hid the selection: move it up to the nearest row still shown.
+        if let (None, Some(p)) = (self.selected, sel) {
+            self.selected = p
+                .ancestors()
+                .find_map(|a| self.rows.iter().position(|r| r.path == a));
+        }
         None
     }
 
@@ -77,21 +87,30 @@ impl FileTree {
         self.select(self.selected.map_or(0, |i| i.saturating_sub(1)));
     }
 
-    /// Expands the ancestors of `path` (under root) and selects it.
+    /// Expands the ancestors of `path` (under root) and selects it. If part of the way is
+    /// not listed (skipped or hidden dir), selects the deepest row on the way, or nothing.
+    /// A path outside root leaves everything as it was.
     pub fn reveal(&mut self, path: &Path) {
-        let Ok(rel) = path.strip_prefix(&self.root) else {
+        let Some(parts) = rel_parts(&self.root, path) else {
             return;
         };
+        self.rebuild(); // the file may be newer than the rows
         let mut dir = self.root.clone();
-        let parts: Vec<_> = rel.iter().collect();
-        for part in parts.iter().take(parts.len().saturating_sub(1)) {
-            dir.push(part);
-            self.expanded.insert(dir.clone());
+        for (k, part) in parts.iter().enumerate() {
+            let Some(row) = self
+                .rows
+                .iter()
+                .find(|r| r.path.parent() == Some(dir.as_path()) && same_name(&r.name, part))
+            else {
+                break;
+            };
+            dir = row.path.clone();
+            if k + 1 < parts.len() && row.is_dir && !row.expanded {
+                self.expanded.insert(dir.clone());
+                self.rebuild();
+            }
         }
-        self.rebuild();
-        if let Some(i) = self.rows.iter().position(|r| r.path == path) {
-            self.selected = Some(i);
-        }
+        self.selected = self.rows.iter().position(|r| r.path == dir);
     }
 
     /// Regenerates visible rows from disk, keeping the selection on the same path.
@@ -102,24 +121,38 @@ impl FileTree {
             .map(|r| r.path.clone());
         self.rows.clear();
         let root = self.root.clone();
-        self.push_children(&root, 0);
+        let mut seen = vec![fs::canonicalize(&root).unwrap_or_else(|_| root.clone())];
+        self.push_children(&root, 0, &mut seen);
         self.selected = sel.and_then(|p| self.rows.iter().position(|r| r.path == p));
     }
 
-    fn push_children(&mut self, dir: &Path, depth: usize) {
+    /// `seen`: canonical paths of `dir` and its ancestors, so a link back up is not expanded.
+    fn push_children(&mut self, dir: &Path, depth: usize, seen: &mut Vec<PathBuf>) {
         let mut kids: Vec<(bool, String, PathBuf)> = fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let is_dir = e.file_type().ok()?.is_dir();
+                let ft = e.file_type().ok()?;
+                // file_type does not follow symlinks / junctions; metadata does
+                let is_dir = if ft.is_symlink() {
+                    fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+                } else {
+                    ft.is_dir()
+                };
                 (!skip(&name, is_dir)).then(|| (is_dir, name, e.path()))
             })
             .collect();
         kids.sort_by_cached_key(|(is_dir, name, _)| (!is_dir, name.to_lowercase(), name.clone()));
         for (is_dir, name, path) in kids {
-            let expanded = is_dir && self.expanded.contains(&path);
+            let fresh = if is_dir && self.expanded.contains(&path) {
+                let c = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                (!seen.contains(&c)).then_some(c)
+            } else {
+                None
+            };
+            let expanded = fresh.is_some();
             self.rows.push(Row {
                 path: path.clone(),
                 name,
@@ -127,10 +160,47 @@ impl FileTree {
                 is_dir,
                 expanded,
             });
-            if expanded {
-                self.push_children(&path, depth + 1);
+            if let Some(c) = fresh {
+                seen.push(c);
+                self.push_children(&path, depth + 1, seen);
+                seen.pop();
             }
         }
+    }
+}
+
+/// Names of `path` below `root`, or None if it is not under it. Both are canonicalized
+/// (raw if that fails) and compared without the Windows `\\?\` prefix and case.
+fn rel_parts(root: &Path, path: &Path) -> Option<Vec<String>> {
+    let (root, path) = (norm(root), norm(path));
+    let mut rest = path.components();
+    for r in root.components() {
+        if !same_name(
+            &rest.next()?.as_os_str().to_string_lossy(),
+            &r.as_os_str().to_string_lossy(),
+        ) {
+            return None;
+        }
+    }
+    Some(
+        rest.map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+fn norm(p: &Path) -> PathBuf {
+    let p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if !s.starts_with(r"UNC\") => PathBuf::from(s),
+        _ => p,
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
     }
 }
 
@@ -289,10 +359,147 @@ mod tests {
         // expanding above the selection keeps it on the same row
         t.toggle(0);
         assert_eq!(t.rows()[t.selected().unwrap()].name, "b.txt");
-        // collapsing a dir that hides the selection drops it
+        // collapsing a dir that hides the selection moves it to that dir
         t.select(1);
         t.toggle(0);
+        assert_eq!(t.selected(), Some(0));
+    }
+
+    #[test]
+    fn collapse_selects_nearest_visible_ancestor() {
+        let d = tmp("collapse", &["src/a/b.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.reveal(&d.0.join("src/a/b.rs"));
+        assert_eq!(t.selected(), Some(2));
+        t.toggle(1); // collapse a
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "a");
+        t.toggle(1); // expand a again: selection stays on a
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "a");
+        t.select(2);
+        t.toggle(0); // collapse src while b.rs is selected
+        assert_eq!(t.selected(), Some(0));
+    }
+
+    /// Directory link at `link` pointing to `target`; false if the OS refuses.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+                || std::process::Command::new("cmd")
+                    .arg("/C")
+                    .arg("mklink")
+                    .arg("/J")
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn linked_dirs_are_dirs_and_cycles_do_not_expand() {
+        let d = tmp("link", &["real/inner.txt"]);
+        if !link_dir(&d.0.join("real"), &d.0.join("link"))
+            || !link_dir(&d.0, &d.0.join("real").join("loop"))
+        {
+            eprintln!("skipped: cannot create directory links here");
+            return;
+        }
+        let mut t = FileTree::new(&d.0);
+        assert_eq!(names(&t), ["link", "real"]);
+        assert!(t.rows()[0].is_dir, "link shows as a file");
+        t.toggle(0);
+        assert_eq!(names(&t), ["link", "  loop", "  inner.txt", "real"]);
+        let lp = index(&t, "loop");
+        assert!(t.rows()[lp].is_dir);
+        t.toggle(lp); // loop points back at the root: must not expand
+        assert_eq!(names(&t), ["link", "  loop", "  inner.txt", "real"]);
+        assert!(!t.rows()[lp].expanded);
+    }
+
+    #[test]
+    fn reveal_tolerates_root_and_path_in_other_forms() {
+        let d = tmp("forms", &["src/a/b.rs", "z.txt"]);
+        // canonical root (\\?\ prefix on Windows), raw path
+        let mut t = FileTree::new(fs::canonicalize(&d.0).unwrap());
+        t.reveal(&d.0.join("src/a/b.rs"));
+        assert_eq!(
+            t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
+            Some("b.rs")
+        );
+        // raw root, path through `..` and (on Windows) in another case
+        let mut t = FileTree::new(&d.0);
+        let p = d.0.join("src/a/../a/b.rs");
+        #[cfg(windows)]
+        let p = PathBuf::from(p.to_string_lossy().to_uppercase());
+        t.reveal(&p);
+        assert_eq!(
+            t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
+            Some("b.rs")
+        );
+        assert_eq!(t.rows()[t.selected().unwrap()].path, d.0.join("src/a/b.rs"));
+    }
+
+    #[test]
+    fn reveal_finds_files_created_since_last_rebuild() {
+        let d = tmp("late", &["src/a.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        fs::write(d.0.join("new.txt"), "").unwrap();
+        t.reveal(&d.0.join("new.txt"));
+        assert_eq!(
+            t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
+            Some("new.txt")
+        );
+        t.toggle(0);
+        fs::write(d.0.join("src/b.rs"), "").unwrap();
+        t.reveal(&d.0.join("src/b.rs"));
+        assert_eq!(
+            t.rows().get(t.selected().unwrap_or(99)).map(|r| &*r.name),
+            Some("b.rs")
+        );
+    }
+
+    #[test]
+    fn reveal_with_relative_root() {
+        // cargo runs tests from the package root
+        let mut t = FileTree::new("src");
+        t.reveal(&std::env::current_dir().unwrap().join("src").join("tree.rs"));
+        assert_eq!(
+            t.rows()
+                .get(t.selected().unwrap_or(usize::MAX))
+                .map(|r| &*r.name),
+            Some("tree.rs")
+        );
+    }
+
+    #[test]
+    fn reveal_under_skipped_dir_selects_visible_ancestor() {
+        let d = tmp(
+            "hidden",
+            &[
+                "src/.cache/x.rs",
+                "target/debug/y.rs",
+                ".git/config",
+                "z.txt",
+            ],
+        );
+        let mut t = FileTree::new(&d.0);
+        t.select(index(&t, "z.txt"));
+        t.reveal(&d.0.join("src/.cache/x.rs"));
+        assert_eq!(t.rows()[t.selected().unwrap()].name, "src");
+        assert!(t.rows()[0].expanded);
+        t.reveal(&d.0.join("target/debug/y.rs"));
         assert_eq!(t.selected(), None);
+        t.reveal(&d.0.join(".git/config"));
+        assert_eq!(t.selected(), None);
+        assert!(!t.expanded.iter().any(|p| p.ends_with("target")
+            || p.ends_with("debug")
+            || p.ends_with(".git")
+            || p.ends_with(".cache")));
     }
 
     #[test]

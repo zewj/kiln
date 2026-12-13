@@ -33,7 +33,7 @@ pub struct Sidebar {
     scroll: UniformListScrollHandle,
 }
 
-const WIDTH: f32 = 240.;
+pub const WIDTH: f32 = 240.;
 const ROW_H: f32 = 22.;
 const INDENT: f32 = 12.;
 
