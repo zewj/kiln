@@ -910,6 +910,9 @@ impl Workspace {
         let want = canonical(&path);
         if let Some((p, i)) = self.find(|e| e.read(cx).path().is_some_and(|p| canonical(p) == want))
         {
+            if let Some(t) = self.panes.get_mut(p) {
+                t.select_only(i);
+            }
             return self.activate_in(p, i, window, cx);
         }
         match Buffer::open(&path) {
@@ -1614,7 +1617,13 @@ impl Workspace {
         // Unit size: the rects are fractions of the area, the dividers are padding.
         for (p, [x, y, w, h]) in l.rects(1., 1., 0.).into_iter().enumerate() {
             let [c0, r0, c1, r1] = l.cells[p];
-            let editor = self.panes.get(p).and_then(|t| t.active_item()).cloned();
+            // Several selected tabs show side by side as temporary columns of this group.
+            let tabs = self.panes.get(p);
+            let shown = tabs.map(|t| t.shown()).unwrap_or_default();
+            let editors: Vec<_> = (shown.iter())
+                .filter_map(|&i| tabs?.items().get(i).cloned())
+                .collect();
+            let multi = editors.len() > 1;
             out.push(
                 div()
                     .absolute()
@@ -1637,14 +1646,19 @@ impl Workspace {
                             .flex()
                             .justify_center()
                             .bg(themed(|s| s.background, BG))
-                            .child(
+                            .children(editors.into_iter().enumerate().map(|(k, ed)| {
                                 div()
                                     .h_full()
                                     .flex_1()
                                     .min_w_0()
-                                    .when_some(self.text_column(window, cx), |d, w| d.max_w(px(w)))
-                                    .children(editor),
-                            ),
+                                    .when(k > 0, |d| d.border_l_1().border_color(ui(|u| u.border)))
+                                    .when(!multi, |d| {
+                                        d.when_some(self.text_column(window, cx), |d, w| {
+                                            d.max_w(px(w))
+                                        })
+                                    })
+                                    .child(ed)
+                            })),
                     )
                     .into_any_element(),
             );
@@ -1674,15 +1688,14 @@ impl Workspace {
 
     fn render_tabs(&self, pane: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.panes.get(pane).expect("pane index from layout");
-        let infos: Vec<TabInfo> = tabs
-            .items()
-            .iter()
-            .map(|e| {
+        let infos: Vec<TabInfo> = (tabs.items().iter().enumerate())
+            .map(|(i, e)| {
                 let e = e.read(cx);
                 TabInfo {
                     title: e.file_name().into(),
                     dirty: e.is_dirty(),
                     tooltip: e.path().map(|p| p.display().to_string().into()),
+                    selected: tabs.is_selected(i),
                 }
             })
             .collect();
@@ -1692,8 +1705,8 @@ impl Workspace {
             pane,
             infos,
             tabs.active(),
-            move |i, window, cx| {
-                sel.update(cx, |this, cx| this.activate_in(pane, i, window, cx))
+            move |i, m, window, cx| {
+                sel.update(cx, |this, cx| this.click_tab(pane, i, m, window, cx))
                     .ok();
             },
             move |i, window, cx| {
@@ -1716,6 +1729,36 @@ impl Workspace {
         )
     }
 
+    /// A left press on tab `i` of `pane`: Ctrl adds or removes it from the selected tabs, Shift
+    /// selects the range from the focused tab, a plain press shows it alone.
+    fn click_tab(
+        &mut self,
+        pane: usize,
+        i: usize,
+        m: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panes.focus(pane);
+        let tabs = self.panes.focused_item_mut();
+        match (m.control, m.shift) {
+            (true, _) => tabs.toggle(i),
+            (_, true) => tabs.select_range(i),
+            _ => tabs.select_only(i),
+        }
+        let a = self.tabs().active().unwrap_or(0);
+        self.activate(a, window, cx);
+    }
+
+    /// Close the focused group's selected tabs, asking about each unsaved one.
+    fn close_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs();
+        let eds = (tabs.shown().into_iter())
+            .filter_map(|i| tabs.items().get(i).cloned())
+            .collect();
+        self.close_editors(eds, window, cx);
+    }
+
     /// The tab context menu; its entries run their actions on the active tab.
     fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let entries: [(&str, Box<dyn Action>); 5] = [
@@ -1733,7 +1776,12 @@ impl Workspace {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         this.tab_menu = None;
-                        window.dispatch_action(action.boxed_clone(), cx);
+                        // The menu's Close takes every selected tab; Ctrl+W only the focused one.
+                        if label == "Close" {
+                            this.close_selected(window, cx);
+                        } else {
+                            window.dispatch_action(action.boxed_clone(), cx);
+                        }
                         cx.notify();
                     }),
                 )
@@ -2225,6 +2273,10 @@ impl Workspace {
         let Some(t) = self.transient.take() else {
             return;
         };
+        let tabs = self.panes.focused_item_mut();
+        if let Some(a) = tabs.active() {
+            tabs.select_only(a);
+        }
         if let Some(ed) = t.opened {
             // The lone untitled stand-in it was opened beside gives way, as in `place`.
             let beside_stand_in = (self.find(|e| *e == ed))

@@ -2,7 +2,7 @@
 
 use crate::editor::ui;
 use gpui::{
-    App, Context, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div,
+    App, Context, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div,
     prelude::*, px,
 };
 use std::rc::Rc;
@@ -11,6 +11,8 @@ pub struct TabInfo {
     pub title: SharedString,
     pub dirty: bool,
     pub tooltip: Option<SharedString>,
+    /// One of the group's multi-selected tabs (the active one included).
+    pub selected: bool,
 }
 
 struct Tip(SharedString);
@@ -36,7 +38,8 @@ impl Render for Tip {
     }
 }
 
-/// Group `pane`'s horizontal, scrollable row of tabs. Left press selects, the close button or a
+/// Group `pane`'s horizontal, scrollable row of tabs. Left press selects (`on_select` gets the
+/// modifiers, for Ctrl and Shift multi-select), the close button or a
 /// middle click closes, a right click asks for the context menu at the pointer. A dirty tab shows
 /// a dot in place of the close button until it is hovered. A tab dragged onto a tab or the bar's
 /// empty end calls `on_drop` with its (group, index) and the index dropped on (None: the end).
@@ -44,7 +47,7 @@ pub fn tab_bar(
     pane: usize,
     tabs: Vec<TabInfo>,
     active: Option<usize>,
-    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_select: impl Fn(usize, Modifiers, &mut Window, &mut App) + 'static,
     on_close: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_drop: impl Fn((usize, usize), Option<usize>, &mut Window, &mut App) + 'static,
     on_menu: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static,
@@ -54,6 +57,7 @@ pub fn tab_bar(
     let on_drop = Rc::new(on_drop);
     let on_menu = Rc::new(on_menu);
     let drop_end = on_drop.clone();
+    let multi = tabs.iter().filter(|t| t.selected).count() > 1;
     div()
         .id(("tabs", pane))
         .flex()
@@ -67,6 +71,7 @@ pub fn tab_bar(
         .on_drop(move |d: &DraggedTab, w, cx| drop_end((d.pane, d.index), None, w, cx))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let is_active = active == Some(i);
+            let is_selected = tab.selected && !is_active;
             let group = SharedString::from(format!("kiln-tab-close-{i}"));
             let close_btn = {
                 let on_close = on_close.clone();
@@ -130,17 +135,26 @@ pub fn tab_bar(
                 .border_color(ui(|u| u.bar))
                 .bg(if is_active {
                     ui(|u| u.bg)
+                } else if is_selected {
+                    ui(|u| u.hover)
                 } else {
                     ui(|u| u.chrome)
                 })
-                .text_color(if is_active {
+                .text_color(if is_active || is_selected {
                     ui(|u| u.fg)
                 } else {
                     ui(|u| u.dim)
                 })
-                .when(!is_active, |d| d.hover(|s| s.bg(ui(|u| u.hover))))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    on_select(i, window, cx)
+                // Of several selected tabs, the focused one is marked along its top.
+                .when(multi && is_active, |d| {
+                    let mark = div().absolute().top_0().left_0().right_0().h(px(2.));
+                    d.relative().child(mark.bg(ui(|u| u.accent)))
+                })
+                .when(!is_active && !is_selected, |d| {
+                    d.hover(|s| s.bg(ui(|u| u.hover)))
+                })
+                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                    on_select(i, e.modifiers, window, cx)
                 })
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                     cx.stop_propagation();
