@@ -4,6 +4,7 @@ mod buffer;
 mod editor;
 mod fuzzy;
 mod highlight;
+mod scroll;
 
 use editor::Editor;
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};

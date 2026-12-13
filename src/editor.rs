@@ -2,6 +2,7 @@
 
 use crate::buffer::{Buffer, Selection};
 use crate::highlight::{Highlighter, Span, THEME};
+use crate::scroll::{Reveal, Scroll};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
@@ -164,22 +165,20 @@ struct Layout {
     first_line: usize,
     lines: Vec<ShapedLine>,
     viewport_lines: usize,
-    bounds: Bounds<Pixels>,
 }
 
 pub struct Editor {
     buffer: Buffer,
     focus_handle: FocusHandle,
-    scroll_y: Pixels,
+    scroll: Scroll,
     marked: Option<Range<usize>>,
     layout: Option<Layout>,
-    autoscroll: bool,
+    autoscroll: Option<Reveal>,
     selecting: bool,
     status: Option<SharedString>,
     title: String,
     highlighter: Highlighter,
-    scroll_target: Option<Pixels>,
-    last_frame: std::time::Instant,
+    epoch: std::time::Instant,
 }
 
 /// Byte offset of char `c` in `s`.
@@ -215,15 +214,14 @@ impl Editor {
             highlighter: Highlighter::for_buffer(&buffer),
             buffer,
             focus_handle: cx.focus_handle(),
-            scroll_y: px(0.),
+            scroll: Scroll::default(),
             marked: None,
             layout: None,
-            autoscroll: true,
+            autoscroll: Some(Reveal::Keyboard),
             selecting: false,
             status,
             title: String::new(),
-            scroll_target: None,
-            last_frame: std::time::Instant::now(),
+            epoch: std::time::Instant::now(),
         }
     }
 
@@ -239,7 +237,7 @@ impl Editor {
     fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.buffer);
         self.marked = None;
-        self.autoscroll = true;
+        self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
         cx.notify();
     }
@@ -294,13 +292,7 @@ impl Editor {
         if self.selecting {
             let at = self.index_for_point(ev.position);
             self.buffer.move_to(at, true);
-            // Inside the text area the caret is under the pointer, so only scroll when
-            // dragging past an edge; this lets a wheel glide finish during a drag.
-            let inside = self
-                .layout
-                .as_ref()
-                .is_some_and(|l| l.bounds.contains(&ev.position));
-            self.autoscroll = !inside;
+            self.autoscroll = Some(Reveal::Drag);
             cx.notify();
         }
     }
@@ -312,23 +304,14 @@ impl Editor {
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let lh = window.line_height();
         let dy = ev.delta.pixel_delta(lh).y;
-        let max = lh * self.buffer.len_lines().saturating_sub(1) as f32;
-        if dy == px(0.) {
-            return; // e.g. a touchpad gesture ending; must not cancel a glide
-        }
+        let max = (lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
         if ev.delta.precise() {
-            // Touchpads already send smooth pixel deltas.
-            self.scroll_y = (self.scroll_y - dy).clamp(px(0.), max);
-            self.scroll_target = None;
+            self.scroll.pixels(dy / px(1.), max);
         } else {
-            // Wheel notches: glide there over the next frames (see prepaint).
-            let from = self.scroll_target.unwrap_or_else(|| {
-                self.last_frame = std::time::Instant::now(); // only when a glide starts
-                self.scroll_y
-            });
-            self.scroll_target = Some((from - dy).clamp(px(0.), max));
+            let now = self.epoch.elapsed().as_secs_f32();
+            self.scroll.wheel(dy / px(1.), max, now);
         }
-        self.autoscroll = false;
+        self.autoscroll = None;
         cx.notify();
     }
 
@@ -394,7 +377,7 @@ impl Editor {
                     Ok(b) => {
                         this.buffer = b;
                         this.reset_highlighter();
-                        this.scroll_y = px(0.);
+                        this.scroll = Scroll::default();
                         this.marked = None;
                         this.status = None;
                     }
@@ -402,7 +385,7 @@ impl Editor {
                         this.status = Some(format!("Could not open {}: {e}", path.display()).into())
                     }
                 }
-                this.autoscroll = true;
+                this.autoscroll = Some(Reveal::Keyboard);
                 cx.notify();
             })
             .ok();
@@ -706,7 +689,7 @@ impl EntityInputHandler for Editor {
             let e = self.buffer.utf16_to_char(base + sel.end.min(ins16));
             self.buffer.set_selection(Selection { anchor: s, head: e });
         }
-        self.autoscroll = true;
+        self.autoscroll = Some(Reveal::Keyboard);
         cx.notify();
     }
 
@@ -770,29 +753,6 @@ struct Prepaint {
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     quads: Vec<gpui::PaintQuad>,
     caret: Option<gpui::PaintQuad>,
-}
-
-/// Scroll position that brings a caret line at `caret_y` into a view starting at `top`,
-/// or None if it is already visible.
-fn caret_fit(caret_y: f32, lh: f32, top: f32, height: f32) -> Option<f32> {
-    if caret_y < top {
-        Some(caret_y)
-    } else if caret_y + lh > top + height {
-        Some(caret_y + lh - height)
-    } else {
-        None
-    }
-}
-
-/// One frame of eased scrolling from `cur` toward `target`; `dt` in seconds.
-fn scroll_step(cur: f32, target: f32, dt: f32) -> f32 {
-    const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
-    let next = target - (target - cur) * (-dt / TAU).exp();
-    if (target - next).abs() < 0.5 {
-        target
-    } else {
-        next
-    }
 }
 
 fn visible_lines(
@@ -859,33 +819,19 @@ impl Element for TextArea {
             if let Some(line) = ed.buffer.take_edited_line() {
                 ed.highlighter.invalidate(line);
             }
-            let max = lh * ed.buffer.len_lines().saturating_sub(1) as f32;
-            if let Some(target) = ed.scroll_target.map(|t| t.clamp(px(0.), max)) {
-                let now = std::time::Instant::now();
-                let dt = now.duration_since(ed.last_frame).as_secs_f32();
-                ed.last_frame = now;
-                ed.scroll_y = px(scroll_step(ed.scroll_y / px(1.), target / px(1.), dt));
-                if ed.scroll_y == target {
-                    ed.scroll_target = None;
-                } else {
-                    let e = self.editor.clone();
-                    window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
-                }
+            let lh_f = lh / px(1.);
+            let max = lh_f * ed.buffer.len_lines().saturating_sub(1) as f32;
+            if ed.scroll.tick(ed.epoch.elapsed().as_secs_f32(), max) {
+                let e = self.editor.clone();
+                window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
-            if ed.autoscroll {
-                ed.autoscroll = false;
-                // Judge against where a wheel glide will end, so it can't carry the caret away.
-                let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * (lh / px(1.));
-                let dest = ed.scroll_target.unwrap_or(ed.scroll_y) / px(1.);
-                if let Some(y) = caret_fit(caret_y, lh / px(1.), dest, bounds.size.height / px(1.))
-                {
-                    ed.scroll_y = px(y); // caret moves scroll instantly
-                    ed.scroll_target = None;
-                }
+            if let Some(kind) = ed.autoscroll.take() {
+                let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * lh_f;
+                ed.scroll
+                    .reveal(caret_y, lh_f, bounds.size.height / px(1.), kind);
             }
-            ed.scroll_y = ed.scroll_y.clamp(px(0.), max);
             let (first, last) =
-                visible_lines(ed.scroll_y, lh, viewport_lines, ed.buffer.len_lines());
+                visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
             (first..last)
                 .map(|l| ed.highlighter.line(&ed.buffer, l).to_vec())
                 .collect()
@@ -894,8 +840,8 @@ impl Element for TextArea {
         let ed = self.editor.read(cx);
         let b = &ed.buffer;
         let total = b.len_lines();
-        let (first, last) = visible_lines(ed.scroll_y, lh, viewport_lines, total);
-        let offset_y = bounds.top() - (ed.scroll_y - lh * first as f32);
+        let (first, last) = visible_lines(px(ed.scroll.y), lh, viewport_lines, total);
+        let offset_y = bounds.top() - (px(ed.scroll.y) - lh * first as f32);
 
         let ts = window.text_system().clone();
         let digits = total.to_string().len().max(3);
@@ -1010,7 +956,6 @@ impl Element for TextArea {
                 first_line: first,
                 lines: shaped_lines,
                 viewport_lines,
-                bounds,
             });
         });
         out
@@ -1045,30 +990,5 @@ impl Element for TextArea {
                 window.paint_quad(c);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_scroll_step_moves_partway_without_overshoot() {
-        let y = scroll_step(0., 100., 0.016);
-        assert!(y > 0. && y < 100.);
-        assert!(scroll_step(100., 0., 0.016) < 100.);
-    }
-
-    #[test]
-    fn test_caret_fit_only_moves_when_caret_hidden() {
-        assert_eq!(caret_fit(100., 20., 50., 200.), None);
-        assert_eq!(caret_fit(30., 20., 50., 200.), Some(30.));
-        assert_eq!(caret_fit(300., 20., 50., 200.), Some(120.));
-    }
-
-    #[test]
-    fn test_scroll_step_snaps_when_close_or_slow_frame() {
-        assert_eq!(scroll_step(99.8, 100., 0.016), 100.);
-        assert_eq!(scroll_step(0., 100., 5.0), 100.);
     }
 }

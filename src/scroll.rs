@@ -1,0 +1,191 @@
+//! Vertical scroll position with eased wheel glides. Pixels as f32, time in seconds. No UI code.
+
+/// Why the caret should be brought into view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reveal {
+    /// Keyboard, typing, IME: the caret must be visible where any glide ends.
+    Keyboard,
+    /// Mouse drag: the caret is under the pointer, so only the current view matters.
+    Drag,
+}
+
+#[derive(Default)]
+pub struct Scroll {
+    pub y: f32,
+    target: Option<f32>,
+    last: f32,
+}
+
+impl Scroll {
+    /// A mouse-wheel notch: glide toward the accumulated target.
+    pub fn wheel(&mut self, dy: f32, max: f32, now: f32) {
+        if dy == 0. {
+            return;
+        }
+        let from = self.target.unwrap_or_else(|| {
+            self.last = now; // the frame clock starts with the glide
+            self.y
+        });
+        self.target = Some((from - dy).clamp(0., max));
+    }
+
+    /// Touchpad pixels: already smooth, apply at once. Zero (gesture end) changes nothing.
+    pub fn pixels(&mut self, dy: f32, max: f32) {
+        if dy == 0. {
+            return;
+        }
+        self.y = (self.y - dy).clamp(0., max);
+        self.target = None;
+    }
+
+    /// Advance a glide; returns true while it needs more frames.
+    pub fn tick(&mut self, now: f32, max: f32) -> bool {
+        self.y = self.y.clamp(0., max);
+        let Some(target) = self.target.map(|t| t.clamp(0., max)) else {
+            return false;
+        };
+        self.y = step(self.y, target, now - self.last);
+        self.last = now;
+        if self.y == target {
+            self.target = None;
+        }
+        self.target.is_some()
+    }
+
+    /// Bring a caret line at `caret_y` into a view `height` tall.
+    pub fn reveal(&mut self, caret_y: f32, lh: f32, height: f32, kind: Reveal) {
+        let top = match kind {
+            Reveal::Keyboard => self.target.unwrap_or(self.y),
+            Reveal::Drag => self.y,
+        };
+        if let Some(y) = fit(caret_y, lh, top, height) {
+            self.y = y;
+            self.target = None;
+        }
+    }
+}
+
+/// View top that shows a caret line at `caret_y`, or None if a view at `top` already does.
+fn fit(caret_y: f32, lh: f32, top: f32, height: f32) -> Option<f32> {
+    if caret_y < top {
+        Some(caret_y)
+    } else if caret_y + lh > top + height {
+        Some(caret_y + lh - height)
+    } else {
+        None
+    }
+}
+
+/// One frame of easing from `cur` toward `target`; `dt` in seconds.
+fn step(cur: f32, target: f32, dt: f32) -> f32 {
+    const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
+    let next = target - (target - cur) * (-dt / TAU).exp();
+    if (target - next).abs() < 0.5 {
+        target
+    } else {
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LH: f32 = 20.;
+    const H: f32 = 200.;
+    const MAX: f32 = 10_000.;
+
+    fn run(s: &mut Scroll, from: f32) -> f32 {
+        let mut t = from;
+        while s.tick(t, MAX) {
+            t += 0.016;
+            assert!(t < from + 5., "glide never ends");
+        }
+        t
+    }
+
+    fn visible(s: &Scroll, caret_y: f32) -> bool {
+        caret_y >= s.y && caret_y + LH <= s.y + H
+    }
+
+    #[test]
+    fn test_wheel_glide_reaches_target() {
+        let mut s = Scroll::default();
+        s.wheel(-60., MAX, 0.);
+        assert!(s.tick(0.016, MAX));
+        assert!(s.y > 0. && s.y < 60.);
+        run(&mut s, 0.032);
+        assert_eq!(s.y, 60.);
+    }
+
+    #[test]
+    fn test_wheel_events_between_frames_keep_normal_step() {
+        let mut a = Scroll::default();
+        a.wheel(-60., MAX, 0.);
+        a.tick(0.016, MAX);
+        let mut b = Scroll::default();
+        b.wheel(-30., MAX, 0.);
+        b.wheel(-30., MAX, 0.010);
+        b.tick(0.016, MAX);
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn test_drag_reveal_with_visible_caret_keeps_glide() {
+        let mut s = Scroll::default();
+        s.wheel(-300., MAX, 0.);
+        s.tick(0.016, MAX);
+        let caret = s.y + 40.; // under the pointer, on screen now
+        s.reveal(caret, LH, H, Reveal::Drag);
+        run(&mut s, 0.032);
+        assert_eq!(s.y, 300.);
+    }
+
+    #[test]
+    fn test_keyboard_reveal_mid_glide_keeps_caret_visible() {
+        let mut s = Scroll::default();
+        s.wheel(-300., MAX, 0.);
+        s.tick(0.016, MAX);
+        let caret = s.y + 20.; // visible now, but not where the glide ends
+        s.reveal(caret, LH, H, Reveal::Keyboard);
+        run(&mut s, 0.032);
+        assert!(visible(&s, caret), "caret {caret} off screen at {}", s.y);
+    }
+
+    #[test]
+    fn test_drag_reveal_clipped_bottom_row() {
+        let mut s = Scroll::default();
+        s.reveal(180., LH, 190., Reveal::Drag);
+        assert_eq!(s.y, 10.);
+    }
+
+    #[test]
+    fn test_zero_precise_delta_keeps_glide() {
+        let mut s = Scroll::default();
+        s.wheel(-100., MAX, 0.);
+        s.pixels(0., MAX);
+        run(&mut s, 0.016);
+        assert_eq!(s.y, 100.);
+    }
+
+    #[test]
+    fn test_precise_scroll_is_immediate_and_cancels_glide() {
+        let mut s = Scroll::default();
+        s.wheel(-100., MAX, 0.);
+        s.pixels(-10., MAX);
+        assert_eq!(s.y, 10.);
+        assert!(!s.tick(0.016, MAX));
+    }
+
+    #[test]
+    fn test_target_reclamped_when_file_shrinks() {
+        let mut s = Scroll::default();
+        s.wheel(-500., MAX, 0.);
+        let mut t = 0.016;
+        while s.tick(t, 100.) {
+            t += 0.016;
+            assert!(t < 5., "glide never ends");
+        }
+        assert_eq!(s.y, 100.);
+    }
+}
