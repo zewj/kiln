@@ -2,6 +2,7 @@
 
 mod buffer;
 mod editor;
+mod fuzzy;
 mod highlight;
 
 use editor::Editor;
