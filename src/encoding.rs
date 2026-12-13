@@ -37,38 +37,39 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Decode a file: a UTF-8 or UTF-16 BOM picks the encoding, else UTF-8, else Windows 1252.
-/// Errors for binary files (invalid UTF-8 holding a NUL) and broken UTF-16.
-pub fn decode(bytes: Vec<u8>) -> io::Result<(String, Encoding)> {
+/// Decode a file: a UTF-8 or UTF-16 BOM picks the encoding, else UTF-8. Bytes that aren't
+/// valid in it read as Windows 1252, which takes any bytes and saves them back unchanged.
+pub fn decode(bytes: Vec<u8>) -> (String, Encoding) {
     let enc = match bytes.as_slice() {
         [0xEF, 0xBB, 0xBF, ..] => Encoding::Utf8Bom,
         [0xFF, 0xFE, ..] => Encoding::Utf16Le,
         [0xFE, 0xFF, ..] => Encoding::Utf16Be,
+        // Skips decode_as's copy: this is every plain file's open.
         _ => match String::from_utf8(bytes) {
-            Ok(text) => return Ok((text, Encoding::Utf8)),
-            Err(e) if e.as_bytes().contains(&0) => {
-                return Err(invalid("binary file: not valid UTF-8".into()));
-            }
-            Err(e) => return Ok((decode_1252(e.as_bytes()), Encoding::Windows1252)),
+            Ok(text) => return (text, Encoding::Utf8),
+            Err(e) => return (decode_1252(e.as_bytes()), Encoding::Windows1252),
         },
     };
-    Ok((decode_as(bytes, enc)?, enc))
+    match decode_as(&bytes, enc) {
+        Ok(text) => (text, enc),
+        Err(_) => (decode_1252(&bytes), Encoding::Windows1252),
+    }
 }
 
 /// Decode as `enc`, skipping its BOM if there is one. Never replaces bad bytes: errors instead.
-pub fn decode_as(mut bytes: Vec<u8>, enc: Encoding) -> io::Result<String> {
+pub fn decode_as(bytes: &[u8], enc: Encoding) -> io::Result<String> {
     let bad = || invalid(format!("file is not valid {}", enc.name()));
     match enc {
         Encoding::Utf8 | Encoding::Utf8Bom => {
-            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                bytes.drain(..3);
-            }
-            String::from_utf8(bytes).map_err(|_| bad())
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            std::str::from_utf8(body)
+                .map(str::to_owned)
+                .map_err(|_| bad())
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
             let le = enc == Encoding::Utf16Le;
             let bom: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
-            let body = bytes.strip_prefix(&bom).unwrap_or(&bytes);
+            let body = bytes.strip_prefix(&bom).unwrap_or(bytes);
             if !body.len().is_multiple_of(2) {
                 return Err(bad());
             }
@@ -83,7 +84,7 @@ pub fn decode_as(mut bytes: Vec<u8>, enc: Encoding) -> io::Result<String> {
                 .collect::<Result<String, _>>()
                 .map_err(|_| bad())
         }
-        Encoding::Windows1252 => Ok(decode_1252(&bytes)),
+        Encoding::Windows1252 => Ok(decode_1252(bytes)),
     }
 }
 
@@ -150,12 +151,8 @@ mod tests {
         let text = "a\u{e9}\u{20ac}\nz";
         for enc in Encoding::ALL {
             let bytes = encode(text, enc).unwrap();
-            assert_eq!(
-                decode(bytes.clone()).unwrap(),
-                (text.into(), enc),
-                "{enc:?}"
-            );
-            assert_eq!(decode_as(bytes, enc).unwrap(), text, "{enc:?}");
+            assert_eq!(decode(bytes.clone()), (text.into(), enc), "{enc:?}");
+            assert_eq!(decode_as(&bytes, enc).unwrap(), text, "{enc:?}");
         }
     }
 
@@ -166,30 +163,28 @@ mod tests {
         assert_eq!(encode("a", Encoding::Utf16Be).unwrap(), b"\xFE\xFF\0a");
         assert_eq!(encode("a", Encoding::Utf8).unwrap(), b"a");
         assert_eq!(
-            decode(b"\xEF\xBB\xBFhi".to_vec()).unwrap(),
+            decode(b"\xEF\xBB\xBFhi".to_vec()),
             ("hi".into(), Encoding::Utf8Bom)
         );
     }
 
     #[test]
     fn invalid_utf8_falls_back_to_1252_losslessly() {
-        let all: Vec<u8> = (1..=255).collect();
-        let (text, enc) = decode(all.clone()).unwrap();
+        let all: Vec<u8> = (0..=255).collect();
+        let (text, enc) = decode(all.clone());
         assert_eq!(enc, Encoding::Windows1252);
-        assert!(text.starts_with('\u{1}') && text.contains('\u{20ac}'));
+        assert!(text.starts_with('\0') && text.contains('\u{20ac}'));
         assert_eq!(encode(&text, enc).unwrap(), all);
-        // 0x00 too, when asked for 1252 explicitly.
-        let with_nul: Vec<u8> = (0..=255).collect();
-        let text = decode_as(with_nul.clone(), Encoding::Windows1252).unwrap();
-        assert_eq!(encode(&text, Encoding::Windows1252).unwrap(), with_nul);
+        assert_eq!(decode_as(&all, Encoding::Windows1252).unwrap(), text);
     }
 
     #[test]
-    fn binary_and_broken_files_error() {
-        assert!(decode(vec![0xC3, 0x00, 0xFF]).is_err());
-        assert!(decode(vec![0xFF, 0xFE, 0x00]).is_err()); // odd-length UTF-16
-        assert!(decode_as(vec![0xFF], Encoding::Utf8).is_err());
-        assert!(decode_as(vec![0x00, 0xD8], Encoding::Utf16Le).is_err()); // lone surrogate
+    fn broken_utf16_falls_back_but_forced_decoding_errors() {
+        let odd = vec![0xFF, 0xFE, 0x41];
+        assert_eq!(decode(odd.clone()).1, Encoding::Windows1252);
+        assert!(decode_as(&odd, Encoding::Utf16Le).is_err());
+        assert!(decode_as(&[0xFF], Encoding::Utf8).is_err());
+        assert!(decode_as(&[0x00, 0xD8], Encoding::Utf16Le).is_err()); // lone surrogate
     }
 
     #[test]

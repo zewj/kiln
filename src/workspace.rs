@@ -1373,7 +1373,7 @@ impl Workspace {
                 if let Err(e) = crate::encoding::encode(&text, enc) {
                     return self.set_status(format!("Not saved: {e}"), cx);
                 }
-                act(cx, &|b| b.encoding = enc);
+                act(cx, &|b| (b.encoding, b.forced_encoding) = (enc, None));
                 // The palette is still dispatching: save once it has finished.
                 cx.defer_in(window, move |_, window, cx| {
                     ed.focus_handle(cx)

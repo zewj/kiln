@@ -3182,10 +3182,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_utf8() {
+    fn non_utf8_opens_as_windows_1252() {
         let p = std::env::temp_dir().join(format!("kiln-bin-{}", std::process::id()));
         fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
-        assert!(Buffer::open(&p).is_err());
+        let b = Buffer::open(&p).unwrap();
+        assert_eq!(b.encoding, crate::encoding::Encoding::Windows1252);
+        assert_eq!(b.text(), "\u{ff}\u{fe}\0");
         fs::remove_file(&p).ok();
     }
 

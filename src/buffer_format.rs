@@ -11,7 +11,12 @@ pub fn detect_indent(text: &str) -> Option<(bool, Option<usize>)> {
     let (mut tabs, mut spaces, mut prev) = (0, 0, 0);
     // How often the indent grows by 2..=8 spaces from one line to the next.
     let mut steps = [0usize; 9];
-    for line in text.lines().take(1000).filter(|l| !l.trim().is_empty()) {
+    // Splitting on both line ends covers CR files; CRLF's empty pieces are skipped as blank.
+    for line in text
+        .split(['\n', '\r'])
+        .take(2000)
+        .filter(|l| !l.trim().is_empty())
+    {
         if line.starts_with('\t') {
             tabs += 1;
             continue;
@@ -44,8 +49,8 @@ impl Buffer {
         let disk_mtime = mtime(path);
         let bytes = fs::read(path)?;
         let (text, enc) = match forced {
-            Some(e) => (encoding::decode_as(bytes, e)?, e),
-            None => encoding::decode(bytes)?,
+            Some(e) => (encoding::decode_as(&bytes, e)?, e),
+            None => encoding::decode(bytes),
         };
         let mut buf = Self::from_str(&text);
         buf.path = Some(path.to_path_buf());
@@ -231,6 +236,8 @@ mod tests {
         let mixed = "a\n\tb\n\tc\n    d\n\te\n";
         assert_eq!(detect_indent(mixed), Some((false, None)));
         assert_eq!(detect_indent("a\nb\n\nc\n"), None);
+        assert_eq!(detect_indent("a:\r  b\r"), Some((true, Some(2))));
+        assert_eq!(detect_indent("a:\r\n\tb\r\n"), Some((false, None)));
     }
 
     #[test]
