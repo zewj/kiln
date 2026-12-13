@@ -144,7 +144,7 @@ fn bench_open() {
     report("syntect ThemeSet::load_defaults", 3, || {
         timed(|| black_box(syntect::highlighting::ThemeSet::load_defaults())).1
     });
-    LazyLock::force(&THEME);
+    let _ = &*THEME; // load the bundled themes outside the timed runs
     report("fs::read", 7, || timed(|| black_box(std::fs::read(path))).1);
     report("Buffer::open (read + utf8 + rope)", 7, || {
         timed(|| black_box(Buffer::open(path).unwrap())).1
@@ -494,7 +494,7 @@ fn bench_frame() {
         timed(|| {
             for l in 0..SCREEN {
                 let sp = h.line_within(&b, l, &mut budget).unwrap().to_vec();
-                let dl = display::expand(&b.line_prefix(l, 1000));
+                let dl = display::expand(&b.line_prefix(l, 1000), 4);
                 black_box(dl.spans(&sp));
             }
         })
