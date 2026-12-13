@@ -3081,9 +3081,10 @@ impl Element for TextArea {
             .collect();
         let hunks = ed.hunks.clone();
         // LSP diagnostics as (chars, colour); an empty range still marks one char.
+        let lsp_lines = crate::lsp::LspLines::new(b.rope());
         let diag_marks: Vec<(Range<usize>, u32)> = (ed.lsp.diags.iter())
             .map(|d| {
-                let r = d.range(b.rope());
+                let r = d.range_in(&lsp_lines);
                 let c = crate::lsp::severity_color(d.severity);
                 (r.start..r.end.max(r.start + 1), c)
             })

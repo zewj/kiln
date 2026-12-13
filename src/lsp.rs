@@ -99,23 +99,6 @@ fn lsp_break(rope: &Rope, i: usize, c: char) -> bool {
     c == '\n' || (c == '\r' && rope.get_char(i + 1) != Some('\n'))
 }
 
-/// Char offset where LSP line `line` starts, if the text has that many lines.
-fn lsp_line_start(rope: &Rope, line: usize) -> Option<usize> {
-    if line == 0 {
-        return Some(0);
-    }
-    let mut seen = 0;
-    for (i, c) in rope.chars().enumerate() {
-        if lsp_break(rope, i, c) {
-            seen += 1;
-            if seen == line {
-                return Some(i + 1);
-            }
-        }
-    }
-    None
-}
-
 /// (line, UTF-16 column) of char offset `at`. Lines end at `\n`, `\r\n` or `\r` only.
 pub fn to_lsp(rope: &Rope, at: usize) -> (u32, u32) {
     let at = at.min(rope.len_chars());
@@ -136,39 +119,62 @@ pub fn to_lsp(rope: &Rope, at: usize) -> (u32, u32) {
 }
 
 /// Char offset of an LSP position, clamped into the text (answers can be for an older text).
-pub fn from_lsp(rope: &Rope, (line, col): (u32, u32)) -> usize {
-    let line = line as usize;
-    let len = rope.len_chars();
-    // Up to the end of ropey's line `line`: an odd break before then shifts the lines.
-    let upto = if line + 1 < rope.len_lines() {
-        rope.line_to_char(line + 1)
-    } else {
-        len
-    };
-    let (start, end) = if odd_breaks(rope.slice(..upto)) {
-        let Some(start) = lsp_line_start(rope, line) else {
-            return len;
+pub fn from_lsp(rope: &Rope, pos: (u32, u32)) -> usize {
+    LspLines::new(rope).char_of(pos)
+}
+
+/// A text's LSP lines, for converting many positions: the scan for line breaks LSP doesn't
+/// count runs once, and only a text that has some lists its line starts.
+pub struct LspLines<'a> {
+    rope: &'a Rope,
+    starts: Option<Vec<usize>>,
+}
+
+impl<'a> LspLines<'a> {
+    pub fn new(rope: &'a Rope) -> Self {
+        let starts = odd_breaks(rope.slice(..)).then(|| {
+            let mut starts = vec![0];
+            for (i, c) in rope.chars().enumerate() {
+                if lsp_break(rope, i, c) {
+                    starts.push(i + 1);
+                }
+            }
+            starts
+        });
+        Self { rope, starts }
+    }
+
+    /// Char offset of an LSP position, clamped into the text.
+    pub fn char_of(&self, (line, col): (u32, u32)) -> usize {
+        let (rope, line) = (self.rope, line as usize);
+        let len = rope.len_chars();
+        let (start, end) = match &self.starts {
+            Some(starts) => {
+                let Some(&start) = starts.get(line) else {
+                    return len;
+                };
+                let end = (start..len)
+                    .find(|&i| matches!(rope.char(i), '\n' | '\r'))
+                    .unwrap_or(len);
+                (start, end)
+            }
+            None => {
+                if line >= rope.len_lines() {
+                    return len;
+                }
+                let end = if line + 1 < rope.len_lines() {
+                    rope.line_to_char(line + 1) - 1 // before the newline
+                } else {
+                    len
+                };
+                (rope.line_to_char(line), end)
+            }
         };
-        let end = (start..len)
-            .find(|&i| matches!(rope.char(i), '\n' | '\r'))
-            .unwrap_or(len);
-        (start, end)
-    } else {
-        if line >= rope.len_lines() {
-            return len;
-        }
-        let start = rope.line_to_char(line);
-        let end = if line + 1 < rope.len_lines() {
-            rope.line_to_char(line + 1) - 1 // before the newline
-        } else {
-            len
-        };
-        (start, end)
-    };
-    let base = rope.char_to_utf16_cu(start);
-    let max = rope.char_to_utf16_cu(end) - base;
-    // utf16_cu_to_char rounds a position inside a surrogate pair down to its char.
-    rope.utf16_cu_to_char(base + (col as usize).min(max))
+        let base = rope.char_to_utf16_cu(start);
+        let max = rope.char_to_utf16_cu(end) - base;
+        // utf16_cu_to_char rounds a position inside a surrogate pair down to its char.
+        rope.utf16_cu_to_char(base + (col as usize).min(max))
+    }
 }
 
 // ---- URIs ----
@@ -265,8 +271,13 @@ pub struct Diag {
 impl Diag {
     /// Its char range in `rope`, clamped.
     pub fn range(&self, rope: &Rope) -> Range<usize> {
-        let s = from_lsp(rope, self.start);
-        s..from_lsp(rope, self.end).max(s)
+        self.range_in(&LspLines::new(rope))
+    }
+
+    /// Its char range in `lines`' text, clamped.
+    pub fn range_in(&self, lines: &LspLines) -> Range<usize> {
+        let s = lines.char_of(self.start);
+        s..lines.char_of(self.end).max(s)
     }
 }
 
