@@ -574,6 +574,12 @@ fn scroll_max(rows: usize, lh: f32, view_h: f32, past_end: bool) -> f32 {
     }
 }
 
+/// Whether `save_on_focus_lost` saves a tab that lost focus: it must be `enabled`, have a
+/// file that is still `on_disk`, and unsaved changes.
+pub(crate) fn saves_on_blur(enabled: bool, has_path: bool, dirty: bool, on_disk: bool) -> bool {
+    enabled && has_path && dirty && on_disk
+}
+
 /// The end of the last line not folded away: where a move past the last row stops.
 fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
     let last = b.len_lines() - 1;
@@ -2196,6 +2202,20 @@ impl Editor {
         self.tidy_for_save(cx);
         let result = self.buffer.save();
         self.report_save(result, cx);
+    }
+
+    /// `save_on_focus_lost`: save a changed file that is still on disk; never asks for a path.
+    pub(crate) fn save_on_blur(&mut self, cx: &mut Context<Self>) {
+        let path = self.buffer.path.as_deref();
+        let on_disk = path.is_some_and(Path::exists);
+        let enabled = crate::settings::get(cx).save_on_focus_lost;
+        // Not while a dialog asks whether to discard these changes: it took the focus.
+        let enabled = enabled && !crate::workspace::asking();
+        if saves_on_blur(enabled, path.is_some(), self.buffer.dirty, on_disk) {
+            self.tidy_for_save(cx);
+            let result = self.buffer.save();
+            self.report_save(result, cx);
+        }
     }
 
     fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
@@ -4038,6 +4058,15 @@ mod tests {
         // Shorter than the view: no scrolling without past_end.
         assert_eq!(scroll_max(5, 20., 400., false), 0.);
         assert_eq!(scroll_max(0, 20., 400., true), 0.);
+    }
+
+    #[test]
+    fn save_on_blur_only_saves_changed_files_on_disk() {
+        assert!(saves_on_blur(true, true, true, true));
+        assert!(!saves_on_blur(false, true, true, true), "setting off");
+        assert!(!saves_on_blur(true, false, true, false), "untitled");
+        assert!(!saves_on_blur(true, true, false, true), "nothing to save");
+        assert!(!saves_on_blur(true, true, true, false), "file deleted");
     }
 
     #[test]

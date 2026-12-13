@@ -85,6 +85,8 @@ pub struct Settings {
     pub word_separators: String,
     /// Dots for spaces and arrows for tabs.
     pub draw_white_space: DrawWhiteSpace,
+    /// Save a file when its tab or the window loses focus (not untitled or deleted files).
+    pub save_on_focus_lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -184,6 +186,7 @@ impl Default for Settings {
             line_padding_bottom: 0.,
             word_separators: WORD_SEPARATORS.into(),
             draw_white_space: DrawWhiteSpace::default(),
+            save_on_focus_lost: false,
         }
     }
 }
@@ -427,6 +430,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "detect_indentation": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
+    // Save a file when its tab or the window loses focus. Untitled and deleted files are skipped.
+    "save_on_focus_lost": false,
     // Typing a bracket or quote adds its closer, typing the closer steps over it, and Backspace
     // between an empty pair deletes both.
     "auto_match_enabled": true,

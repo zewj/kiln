@@ -251,6 +251,39 @@ fn placeholder(ed: &Entity<Editor>, cx: &gpui::App) -> bool {
     ed.path().is_none() && !ed.is_dirty() && ed.buffer().len_chars() == 0
 }
 
+thread_local! {
+    /// Discard prompts open: `save_on_focus_lost` waits, as the dialog taking focus would
+    /// otherwise save the changes it asks about.
+    static ASKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a discard prompt is open.
+pub fn asking() -> bool {
+    ASKING.get() > 0
+}
+
+/// `window.prompt` for a question about discarding unsaved changes; see `ASKING`.
+fn ask(
+    msg: &str,
+    answers: &[&str],
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> futures::channel::oneshot::Receiver<usize> {
+    // Before the prompt: a native one may run its own message loop, blur included.
+    ASKING.set(ASKING.get() + 1);
+    let rx = window.prompt(PromptLevel::Warning, msg, None, answers, cx);
+    let (tx, out) = futures::channel::oneshot::channel();
+    cx.spawn(async move |_| {
+        let answer = rx.await;
+        ASKING.set(ASKING.get() - 1);
+        if let Ok(a) = answer {
+            tx.send(a).ok();
+        }
+    })
+    .detach();
+    out
+}
+
 /// Ask to discard unsaved changes in `n` editors, if any. 0 from the receiver means "discard".
 pub fn ask_discard(
     n: usize,
@@ -262,7 +295,7 @@ pub fn ask_discard(
     } else {
         "Discard unsaved changes?".into()
     };
-    (n > 0).then(|| window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx))
+    (n > 0).then(|| ask(&msg, &["Discard", "Cancel"], window, cx))
 }
 
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
@@ -858,6 +891,16 @@ impl Workspace {
             cx.notify()
         })
         .detach();
+        // save_on_focus_lost: leaving the tab (another tab, a panel, another app) saves it.
+        // Focus events arrive mid-draw, when a save's redraw would be dropped; defer.
+        let ed = editor.downgrade();
+        cx.on_blur(&editor.focus_handle(cx), window, move |_, window, cx| {
+            let ed = ed.clone();
+            cx.defer_in(window, move |_, _, cx| {
+                ed.update(cx, |ed, cx| ed.save_on_blur(cx)).ok();
+            })
+        })
+        .detach();
         // Starting a server spawns a process: not before the window has shown a frame.
         let (this, ed) = (cx.weak_entity(), editor.downgrade());
         window.on_next_frame(move |_, cx| {
@@ -1020,7 +1063,7 @@ impl Workspace {
         let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
         let confirm = dirty.then(|| {
             let msg = format!("Discard unsaved changes in {name}?");
-            window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+            ask(&msg, &["Discard", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -1067,7 +1110,7 @@ impl Workspace {
                     let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
                     dirty.then(|| {
                         let msg = format!("Discard unsaved changes in {name}?");
-                        window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+                        ask(&msg, &["Discard", "Cancel"], window, cx)
                     })
                 });
                 let Ok(confirm) = confirm else { return };
@@ -2042,7 +2085,7 @@ impl Workspace {
                 "Discard unsaved changes in {name} and reopen it as {}?",
                 enc.name()
             );
-            window.prompt(PromptLevel::Warning, &msg, None, &["Reopen", "Cancel"], cx)
+            ask(&msg, &["Reopen", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
