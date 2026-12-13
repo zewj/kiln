@@ -174,6 +174,8 @@ pub struct Highlighter {
     worker: Option<JoinHandle<()>>,
     /// The last `line_within` call ran out of budget or waited on the background parser.
     ran_out: bool,
+    /// The syntax's display name, e.g. "Rust" or "Plain Text".
+    syntax_name: &'static str,
 }
 
 /// Longer lines are drawn as plain text (minified files).
@@ -229,6 +231,10 @@ impl Highlighter {
         Self::with_theme(path, first_line, &THEME)
     }
 
+    pub fn syntax_name(&self) -> &'static str {
+        self.syntax_name
+    }
+
     /// Whether this was built for the current theme; if not, build a new one to recolour.
     pub fn theme_is_current(&self) -> bool {
         std::ptr::eq(self.theme, &*THEME)
@@ -267,6 +273,7 @@ impl Highlighter {
             })),
             worker: None,
             ran_out: false,
+            syntax_name: &syntax.name,
         }
     }
 

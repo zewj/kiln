@@ -728,9 +728,19 @@ impl Render for Editor {
                 format!("Ln {}, Col {}", line + 1, col + 1).into()
             }
         });
-        let status_right = format!("{}   UTF-8", if self.buffer.crlf { "CRLF" } else { "LF" });
-
         let font = crate::settings::get(cx);
+        let status_right = format!(
+            "{}   UTF-8   {}: {}   {}",
+            if self.buffer.crlf { "CRLF" } else { "LF" },
+            if font.translate_tabs_to_spaces {
+                "Spaces"
+            } else {
+                "Tab Size"
+            },
+            font.tab_size,
+            self.highlighter.syntax_name(),
+        );
+
         let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
         let el = div()
             .key_context("Editor")
