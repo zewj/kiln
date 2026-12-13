@@ -365,13 +365,14 @@ impl RowMap {
             }
             left -= sum;
         }
-        match self.chunks.len().checked_sub(1) {
-            Some(i) => {
-                let last = self.lines - 1;
-                (last, *self.chunk(i, rows).1.last().unwrap() as usize - 1)
+        // The last row of the last line that has rows (folds can leave lines with none).
+        for i in (0..self.chunks.len()).rev() {
+            let per = &self.chunk(i, rows).1;
+            if let Some(j) = per.iter().rposition(|&r| r > 0) {
+                return (i * CHUNK + j, per[j] as usize - 1);
             }
-            None => (0, 0),
         }
+        (0, 0)
     }
 
     /// Rows in all: counted where known, `estimate(lines)` for chunks not counted yet.
@@ -725,5 +726,21 @@ mod tests {
         assert_eq!(m.row_of(CHUNK, &mut ones), known);
         assert_eq!(m.locate(usize::MAX, &mut ones), (2899, 0));
         assert_eq!(m.total(|_| unreachable!()), known + 2900 - CHUNK);
+    }
+
+    #[test]
+    fn row_map_skips_folded_lines_with_no_rows() {
+        // Wrapped lines of 1-3 rows; lines 1..1500 folded away under line 0.
+        let mut rows = per_line(|l| if (1..1500).contains(&l) { 0 } else { rows3(l) });
+        let mut m = RowMap::new(3000);
+        assert_eq!(m.row_of(1500, &mut rows), 1);
+        assert_eq!(m.locate(0, &mut rows), (0, 0));
+        assert_eq!(m.locate(1, &mut rows), (1500, 0));
+        assert_eq!(m.locate(3, &mut rows), (1501, 1));
+        // The last lines folded away: past the end is the last line that has rows.
+        let mut rows = per_line(|l| if l >= 1 { 0 } else { 2 });
+        let mut m = RowMap::new(3000);
+        assert_eq!(m.locate(1_000_000, &mut rows), (0, 1));
+        assert_eq!(m.total(|_| unreachable!()), 2);
     }
 }

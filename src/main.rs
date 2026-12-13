@@ -13,6 +13,7 @@ mod editor;
 mod files;
 mod findbar;
 mod findinfiles;
+mod fold;
 mod fuzzy;
 mod highlight;
 mod index;

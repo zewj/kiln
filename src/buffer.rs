@@ -122,6 +122,8 @@ pub struct Buffer {
     saved_lost: bool,
     /// Lowest line changed since the last `take_edited_line`.
     edited_from: Option<usize>,
+    /// Fewest trailing lines left untouched by the edits since the last `take_edited_tail`.
+    edited_tail: Option<usize>,
     /// The file's modified time at the last open, save or reload.
     pub disk_mtime: Option<std::time::SystemTime>,
     /// Bumped on every text change.
@@ -481,6 +483,7 @@ impl Buffer {
             });
 
         self.mark_edited(stored[0].at);
+        self.mark_tail(&stored[stored.len() - 1]);
         // Descending, so each stored `at` is still valid when applied.
         for p in stored.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
@@ -555,8 +558,9 @@ impl Buffer {
             })
             .collect();
         let before = self.state();
-        if let Some(first) = stored.first() {
+        if let (Some(first), Some(last)) = (stored.first(), stored.last()) {
             self.mark_edited(first.at);
+            self.mark_tail(last);
         }
         for p in stored.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
@@ -856,6 +860,8 @@ impl Buffer {
         for p in &e.parts {
             self.splice(p.at, p.inserted.chars().count(), &p.removed);
         }
+        // Now in pre-edit coordinates, where the last part spans its removed text.
+        self.mark_tail(&e.parts[e.parts.len() - 1]);
         (self.sel, self.extra) = e.before.clone();
         self.undo_low = self.undo_low.min(self.undo.len());
         self.redo.push(e);
@@ -865,6 +871,7 @@ impl Buffer {
     pub fn redo(&mut self) {
         let Some(e) = self.redo.pop() else { return };
         self.mark_edited(e.parts[0].at);
+        self.mark_tail(&e.parts[e.parts.len() - 1]);
         for p in e.parts.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
         }
@@ -914,6 +921,18 @@ impl Buffer {
 
     pub fn take_edited_line(&mut self) -> Option<usize> {
         self.edited_from.take()
+    }
+
+    /// Lines after `last` (the final part of an edit, in pre-edit coordinates) are untouched.
+    fn mark_tail(&mut self, last: &Part) {
+        let end = last.at + last.removed.chars().count();
+        let tail = self.len_lines() - 1 - self.line_of(end);
+        self.edited_tail = Some(self.edited_tail.map_or(tail, |t| t.min(tail)));
+    }
+
+    /// Fewest lines at the end no edit touched since the last call; None after a reload.
+    pub fn take_edited_tail(&mut self) -> Option<usize> {
+        self.edited_tail.take()
     }
 
     fn after_history(&mut self) {
@@ -1022,6 +1041,17 @@ impl Buffer {
                     .take_while(|c| c.is_whitespace())
                     .count(),
             }
+    }
+
+    /// Turn each selection whose head `f` maps to a new place into a caret there; the primary
+    /// stays primary.
+    pub fn move_heads(&mut self, f: impl Fn(&Self, usize) -> Option<usize>) {
+        let v: Vec<Selection> = std::iter::once(self.sel)
+            .chain(self.extra.iter().copied())
+            .map(|s| f(self, s.head).map_or(s, Selection::caret))
+            .collect();
+        self.goals.clear();
+        self.set_all(v, 0);
     }
 
     /// Every selection, for putting back later with `restore_selections` (e.g. after a preview).
@@ -2686,6 +2716,26 @@ mod tests {
         assert_eq!(b.len_utf16(), 4);
         assert_eq!(b.char_to_utf16(2), 3);
         assert_eq!(b.utf16_to_char(3), 2);
+    }
+
+    #[test]
+    fn take_edited_tail_counts_untouched_end_lines() {
+        let mut b = Buffer::from_str("a\nb\nc\nd\ne");
+        b.set_selection(Selection::caret(2));
+        b.insert("x\ny");
+        // Lines c, d, e follow the edited line untouched.
+        assert_eq!(b.take_edited_tail(), Some(3));
+        assert_eq!(b.take_edited_tail(), None);
+        b.undo();
+        assert_eq!(b.take_edited_tail(), Some(3));
+        b.redo();
+        assert_eq!(b.take_edited_tail(), Some(3));
+        // Two edits: the lower one bounds the tail.
+        b.set_selection(Selection::caret(b.line_start(5)));
+        b.insert("z");
+        b.set_selection(Selection::caret(0));
+        b.insert("w");
+        assert_eq!(b.take_edited_tail(), Some(0));
     }
 
     #[test]
