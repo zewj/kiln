@@ -70,6 +70,10 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Line numbers in the gutter.
+    pub line_numbers: bool,
+    /// The gutter: line numbers, fold arrows, bookmarks and change marks.
+    pub gutter: bool,
     /// Caret width in pixels beyond 1.
     pub caret_extra_width: f32,
     /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
@@ -179,6 +183,8 @@ impl Default for Settings {
             menu_visible: true,
             show_git_status: true,
             show_definitions: true,
+            line_numbers: true,
+            gutter: true,
             caret_extra_width: 1.,
             auto_match_enabled: true,
             scroll_past_end: true,
@@ -402,6 +408,10 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "line_padding_bottom": 0,
     // Caret width in pixels beyond 1.
     "caret_extra_width": 1,
+    // Line numbers in the gutter.
+    "line_numbers": true,
+    // The gutter: line numbers, fold arrows, bookmarks and change marks. false hides it all.
+    "gutter": true,
     // Dots for spaces and arrows for tabs: "none", "selection" (inside selections), "all",
     // or a list of "selection", "leading" (indentation), "trailing" and "all".
     "draw_white_space": "none",

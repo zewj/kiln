@@ -3044,11 +3044,17 @@ impl Element for TextArea {
                 None,
             )
             .width;
-        // Line numbers, then the fold arrow column, then a gap.
-        let gutter_w = digit_w + px(40.);
         let prefs = crate::settings::get(cx);
+        let (gutter_on, numbers_on) = (prefs.gutter, prefs.gutter && prefs.line_numbers);
+        // Line numbers, then the fold arrow column, then a gap; with no gutter, a margin.
+        let gutter_w = match (gutter_on, numbers_on) {
+            (false, _) => px(6.),
+            (true, false) => px(36.),
+            (true, true) => digit_w + px(40.),
+        };
         let text_x = bounds.left() + gutter_w;
-        let fold_x = text_x - px(24.);
+        // No fold column without a gutter, so clicks there can't fold.
+        let fold_x = if gutter_on { text_x - px(24.) } else { text_x };
         // Line padding: text sits `text_dy` below the middle of its taller row.
         let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
         let caret_w = px(1. + prefs.caret_extra_width);
@@ -3350,7 +3356,7 @@ impl Element for TextArea {
                 ));
             }
 
-            if r == 0 {
+            if r == 0 && gutter_on {
                 let num: SharedString = (line + 1).to_string().into();
                 let color = if line == cur_line {
                     themed(|s| s.foreground, GUTTER_ACTIVE)
@@ -3363,8 +3369,10 @@ impl Element for TextArea {
                     &[run(num.len(), color, window)],
                     None,
                 );
-                out.gutter
-                    .push((point(fold_x - px(2.) - num_shaped.width, y), num_shaped));
+                if numbers_on {
+                    out.gutter
+                        .push((point(fold_x - px(2.) - num_shaped.width, y), num_shaped));
+                }
                 if b.is_bookmarked(line) {
                     out.bg
                         .push(crate::commands2::bookmark_dot(bounds.left(), y, lh));
@@ -3404,7 +3412,7 @@ impl Element for TextArea {
             // Change marks at the gutter's right edge: a bar on every row of a changed line (on a
             // fold header if any folded line changed), a wedge where lines were deleted above.
             let span = folds.at(line).map_or(line + 1, |f| f.end + 1);
-            match crate::diff::mark_for(&hunks, line..span) {
+            match crate::diff::mark_for(&hunks, line..span).filter(|_| gutter_on) {
                 Some(Mark::Deleted) if r == 0 => out.bg.extend((0..4).map(|i| {
                     let h = px(8. - 2. * i as f32);
                     let at = point(text_x - px(5. - i as f32), y - h / 2.);
