@@ -383,6 +383,9 @@ enum PickerKind {
     Build(PathBuf, Vec<BuildSystem>),
     /// Goto Symbol in Project, or Goto Definition's candidates: paths are under the root.
     ProjectSymbols(Vec<Entry>),
+    /// Goto Reference: the word, its references under these folders, and whether more were cut
+    /// (`None` while searching).
+    References(Roots, String, Vec<Hit>, Option<bool>),
     /// The sidebar's context menu for a row, drawn at a window position.
     Menu(Target, Point<Pixels>, Vec<MenuItem>),
     /// The name for a New File / New Folder / Rename of a sidebar row, typed at the bottom.
@@ -466,6 +469,8 @@ pub struct Workspace {
     find_task: Option<gpui::Task<()>>,
     /// Bumped per Find in Files query; a running search stops once it is superseded.
     fif: Generation,
+    /// Goto Reference's searches, so a slow one can't fill a newer picker.
+    refs: Generation,
     /// The folder Find in Files searches: `root`, or one picked by Find in Folder.
     fif_root: PathBuf,
     /// What Find in Files searches: every folder, or the one Find in Folder picked.
@@ -623,6 +628,7 @@ impl Workspace {
             console,
             show_console: false,
             fif: Generation::default(),
+            refs: Generation::default(),
             fif_root: PathBuf::new(),
             fif_roots: Roots::default(),
             distraction_free: false,
@@ -851,6 +857,17 @@ impl Workspace {
                                 && e.read(cx).path().is_some_and(|p| canonical(p) == want)
                         })
                         .is_some()
+                })
+            }));
+        });
+        // The definitions popup asks the index; the first ask starts indexing.
+        let ws = cx.entity().downgrade();
+        editor.update(cx, |ed, _| {
+            ed.hover.lookup = Some(std::rc::Rc::new(move |word, cx| {
+                ws.upgrade()?.update(cx, |ws, cx| {
+                    ws.ensure_index(cx);
+                    let ix = ws.index.as_ref()?;
+                    Some(ix.exact(word).into_iter().cloned().collect())
                 })
             }));
         });
@@ -2809,6 +2826,10 @@ impl Workspace {
                 self.run_build(&path, &systems[i], cx);
             }
             PickerKind::ProjectSymbols(entries) => self.open_entry(&entries[i], window, cx),
+            PickerKind::References(roots, _, hits, _) => {
+                let h = &hits[i];
+                self.open_at(&roots.resolve(&h.path), h.line, Some(h.col), window, cx);
+            }
             PickerKind::Menu(..) | PickerKind::Name(..) => {} // handled above
             PickerKind::Setting(keys, before) => {
                 // Writing the file under a dirty tab of it would lose one change or the other.
@@ -2903,11 +2924,19 @@ impl Workspace {
             PickerKind::FindInFiles(..) => &in_folder,
             PickerKind::Build(..) => "Build with",
             PickerKind::ProjectSymbols(_) => "Go to symbol in project",
+            PickerKind::References(..) => "Go to reference",
             PickerKind::Menu(..) | PickerKind::Name(..) => "",
             PickerKind::Setting(keys, _) if keys == crate::settings::THEME_KEYS => "Color scheme",
             PickerKind::Setting(..) => "Font",
         };
-        let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
+        let capped = match &p.kind {
+            PickerKind::FindInFiles(_, true) => Some(format!("{}+ matches", findinfiles::MAX_HITS)),
+            PickerKind::References(.., Some(true)) => Some(format!(
+                "First {} references; more were left out",
+                crate::hover::MAX_REFS
+            )),
+            _ => None,
+        };
         let empty = match &p.kind {
             PickerKind::Line(n) => format!("Line 1-{n}"),
             PickerKind::Symbols(s) if s.is_empty() => "No symbols".into(),
@@ -2915,6 +2944,8 @@ impl Workspace {
                 "Indexing the project\u{2026}".into()
             }
             PickerKind::ProjectSymbols(s) if s.is_empty() => "No symbols".into(),
+            PickerKind::References(_, w, _, None) => format!("Finding references to `{w}`\u{2026}"),
+            PickerKind::References(_, w, h, _) if h.is_empty() => format!("No references to `{w}`"),
             _ => "No matches".into(),
         };
         Some(
@@ -2949,10 +2980,9 @@ impl Workspace {
                         .when(p.picker.matches().is_empty(), |d| {
                             d.child(div().px_2().text_color(ui(|u| u.dim)).child(empty))
                         })
-                        .when(capped, |d| {
-                            let note = format!("{}+ matches", findinfiles::MAX_HITS);
-                            d.child(div().px_2().text_color(ui(|u| u.dim)).child(note))
-                        }),
+                        .children(
+                            capped.map(|note| div().px_2().text_color(ui(|u| u.dim)).child(note)),
+                        ),
                 ),
         )
     }
@@ -3053,6 +3083,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::goto_symbol_in_project))
             .on_action(cx.listener(Self::goto_definition))
+            .on_action(cx.listener(Self::goto_reference))
+            .on_action(
+                cx.listener(|this, a: &crate::hover::OpenDefinition, window, cx| {
+                    let here = this.here(cx);
+                    this.jumps.push(here);
+                    this.open_entry(&a.0, window, cx);
+                }),
+            )
             .on_action(cx.listener(Self::show_diagnostics))
             .on_action(cx.listener(|this, _: &JumpBack, w, cx| this.jump_history(true, w, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, w, cx| this.jump_history(false, w, cx)))
@@ -4475,15 +4513,7 @@ impl Workspace {
     /// The definition of the word at the caret, in this file first, then in the project.
     fn goto_symbol_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_index(cx);
-        let b = self.active_editor().read(cx).buffer();
-        let sel = b.selected_text();
-        let word = if sel.is_empty() || sel.contains('\n') {
-            let (line, col) = b.cursor_pos();
-            index::word_at(&b.line_text(line), col)
-        } else {
-            Some(sel.trim().to_string())
-        };
-        let Some(word) = word.filter(|w| !w.is_empty()) else {
+        let Some(word) = self.caret_word(cx) else {
             return self.set_status("No word at the caret".into(), cx);
         };
         let mut local = self.buffer_symbols(cx);
@@ -4521,6 +4551,65 @@ impl Workspace {
             }
             _ => self.show_project_symbols(found, window, cx),
         }
+    }
+
+    /// A single-line selection, else the identifier at the caret.
+    fn caret_word(&self, cx: &Context<Self>) -> Option<String> {
+        let b = self.active_editor().read(cx).buffer();
+        let sel = b.selected_text();
+        let word = if sel.is_empty() || sel.contains('\n') {
+            let (line, col) = b.cursor_pos();
+            index::word_at(&b.line_text(line), col)
+        } else {
+            Some(sel.trim().to_string())
+        };
+        word.filter(|w| !w.is_empty())
+    }
+
+    /// Shift+F12: whole-word references to the caret's word across the project, in a picker.
+    fn goto_reference(
+        &mut self,
+        _: &crate::hover::GotoReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(word) = self.caret_word(cx) else {
+            return self.set_status("No word at the caret".into(), cx);
+        };
+        let roots = self.roots(cx);
+        let n = self.refs.next();
+        let palette = Palette {
+            picker: Picker::new(vec![]),
+            kind: PickerKind::References(roots.clone(), word.clone(), vec![], None),
+            origin: None,
+            anything: false,
+            head: String::new(),
+        };
+        self.show_palette(palette, window, cx);
+        let generation = self.refs.clone();
+        let found =
+            cx.background_spawn(
+                async move { crate::hover::references(&roots, &word, &generation, n) },
+            );
+        cx.spawn(async move |this, cx| {
+            let Some((hits, cut)) = found.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(p) = &mut this.palette
+                    && let PickerKind::References(_, _, list, capped) = &mut p.kind
+                    && this.refs.is_current(n)
+                {
+                    let query = p.picker.query().to_string();
+                    p.picker = Picker::new(hits.iter().map(Hit::label).collect());
+                    p.picker.set_query(&query);
+                    (*list, *capped) = (hits, Some(cut));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Open an index entry's file with the caret on its line, mid-view.

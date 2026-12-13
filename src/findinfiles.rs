@@ -86,6 +86,17 @@ pub fn search(
     generation: &Generation,
     n: u64,
 ) -> Option<(Vec<Hit>, bool)> {
+    search_limited(roots, re, generation, n, MAX_HITS)
+}
+
+/// `search`, listing at most `max` hits.
+pub fn search_limited(
+    roots: &Roots,
+    re: &Regex,
+    generation: &Generation,
+    n: u64,
+    max: usize,
+) -> Option<(Vec<Hit>, bool)> {
     let mut hits = vec![];
     for rel in roots.list(50_000, true) {
         if !generation.is_current(n) {
@@ -100,9 +111,9 @@ pub fn search(
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        hits.extend(search_text(&rel, &text, re, MAX_HITS + 1 - hits.len()));
-        if hits.len() > MAX_HITS {
-            hits.truncate(MAX_HITS);
+        hits.extend(search_text(&rel, &text, re, max + 1 - hits.len()));
+        if hits.len() > max {
+            hits.truncate(max);
             return Some((hits, true));
         }
     }

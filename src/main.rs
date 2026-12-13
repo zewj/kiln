@@ -19,6 +19,7 @@ mod findinfiles;
 mod fold;
 mod fuzzy;
 mod highlight;
+mod hover;
 mod index;
 mod jumps;
 mod lsp;

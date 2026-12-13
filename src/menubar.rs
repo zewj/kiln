@@ -437,6 +437,7 @@ pub fn menus(d: &Data) -> Vec<Menu> {
         run("Goto Symbol...", GotoSymbol),
         run("Goto Symbol in Project...", GotoSymbolInProject),
         run("Goto Definition...", GotoDefinition),
+        run("Goto Reference...", crate::hover::GotoReference),
         run("Goto Line...", GotoLine),
         sep(),
         run("Jump Back", JumpBack),
