@@ -181,6 +181,7 @@ fn paragraph(b: &Buffer, pos: usize, forward: bool, count: usize) -> usize {
     let mut l = b.line_of(pos);
     let last = b.len_lines() - 1;
     for _ in 0..count {
+        let was = l;
         if forward {
             while l < last && blank_line(b, l) {
                 l += 1;
@@ -199,11 +200,22 @@ fn paragraph(b: &Buffer, pos: usize, forward: bool, count: usize) -> usize {
                 l -= 1;
             }
         }
+        if l == was {
+            break;
+        }
     }
     b.line_start(l)
 }
 
-fn search(b: &Buffer, pat: &str, pos: usize, forward: bool, whole: bool) -> Option<usize> {
+/// The `n`th match from `pos`, wrapping around; the matches are found once.
+fn search(
+    b: &Buffer,
+    pat: &str,
+    pos: usize,
+    forward: bool,
+    whole: bool,
+    n: usize,
+) -> Option<usize> {
     let q = crate::search::Query {
         text: pat.to_string(),
         regex: !whole,
@@ -213,7 +225,14 @@ fn search(b: &Buffer, pat: &str, pos: usize, forward: bool, whole: bool) -> Opti
     let re = crate::search::compile(&q).ok()?;
     let hits = crate::search::find_all(b.rope(), &re, usize::MAX);
     let from = if forward { pos + 1 } else { pos };
-    crate::search::next_from(&hits, from, forward).map(|i| hits[i].start)
+    let i = crate::search::next_from(&hits, from, forward)?;
+    let (len, step) = (hits.len(), (n.max(1) - 1) % hits.len());
+    let i = if forward {
+        (i + step) % len
+    } else {
+        (i + len - step) % len
+    };
+    Some(hits[i].start)
 }
 
 /// The run of same-class chars at `pos` (`iw`), plus blanks after it or else before (`aw`).
@@ -313,14 +332,21 @@ fn text_object(b: &Buffer, pos: usize, inner: bool, obj: char) -> Option<Range<u
     bracket_object(b, pos, inner, pair)
 }
 
-/// Splits `[count]rest`; `0` starts no count.
+/// The largest count taken, so loops and sizes stay bounded.
+const MAX_COUNT: usize = 99_999_999;
+/// The most text one put inserts.
+const MAX_PUT_BYTES: usize = 64 << 20;
+
+/// Splits `[count]rest`; `0` starts no count. Counts are clamped to `MAX_COUNT`.
 fn count_of(keys: &str) -> (Option<usize>, &str) {
     let digits = keys
         .char_indices()
         .take_while(|&(i, c)| c.is_ascii_digit() && (i > 0 || c != '0'))
         .count();
     let (n, rest) = keys.split_at(digits);
-    (n.parse().ok(), rest)
+    // All digits: parsing fails only on overflow.
+    let n = (!n.is_empty()).then(|| n.parse().unwrap_or(MAX_COUNT).min(MAX_COUNT));
+    (n, rest)
 }
 
 enum Parse {
@@ -605,21 +631,33 @@ impl Vintage {
             'w' | 'W' => {
                 let mut p = pos;
                 for _ in 0..n {
-                    p = word_forward(b, p, c0 == 'W');
+                    let q = word_forward(b, p, c0 == 'W');
+                    if q == p {
+                        break;
+                    }
+                    p = q;
                 }
                 (p, Exclusive)
             }
             'e' | 'E' => {
                 let mut p = pos;
                 for _ in 0..n {
-                    p = word_end(b, p, c0 == 'E');
+                    let q = word_end(b, p, c0 == 'E');
+                    if q == p {
+                        break;
+                    }
+                    p = q;
                 }
                 (p, Inclusive)
             }
             'b' | 'B' => {
                 let mut p = pos;
                 for _ in 0..n {
-                    p = word_back(b, p, c0 == 'B');
+                    let q = word_back(b, p, c0 == 'B');
+                    if q == p {
+                        break;
+                    }
+                    p = q;
                 }
                 (p, Exclusive)
             }
@@ -680,16 +718,10 @@ impl Vintage {
                 }
                 let (pat, fwd, whole) = self.last_search.clone()?;
                 let forward = fwd == (c0 != 'N');
-                let mut p = pos;
-                for _ in 0..n {
-                    match search(b, &pat, p, forward, whole) {
-                        Some(h) => p = h,
-                        None => {
-                            self.status = Some(format!("Pattern not found: {pat}"));
-                            return None;
-                        }
-                    }
-                }
+                let Some(p) = search(b, &pat, pos, forward, whole, n) else {
+                    self.status = Some(format!("Pattern not found: {pat}"));
+                    return None;
+                };
                 (p, Exclusive)
             }
             _ => return None,
@@ -769,7 +801,7 @@ impl Vintage {
             }
             'r' => {
                 let ch = cs.next().ok_or(Parse::More)?;
-                let e = pos + n;
+                let e = pos.saturating_add(n);
                 if e > b.line_end(line) {
                     return Err(Parse::Bad);
                 }
@@ -786,7 +818,15 @@ impl Vintage {
             }
             'u' | REDO => {
                 for _ in 0..n {
-                    if c == 'u' { b.undo() } else { b.redo() }
+                    let v = b.version();
+                    if c == 'u' {
+                        b.undo()
+                    } else {
+                        b.redo()
+                    }
+                    if b.version() == v {
+                        break; // nothing left to undo (redo)
+                    }
                 }
                 let at = b.sel.range().start;
                 caret(b, at);
@@ -795,8 +835,17 @@ impl Vintage {
                 let Some((last, typed)) = self.last_change.clone() else {
                     return Ok(Effect::None);
                 };
+                // A new count replaces the old ones, an operator's inner count too.
                 let keys = match count {
-                    Some(n) => format!("{n}{}", count_of(&last).1),
+                    Some(n) => {
+                        let rest = count_of(&last).1;
+                        match rest.chars().next() {
+                            Some(op @ ('d' | 'c' | 'y' | '>' | '<')) => {
+                                format!("{n}{op}{}", count_of(&rest[1..]).1)
+                            }
+                            _ => format!("{n}{rest}"),
+                        }
+                    }
                     None => last,
                 };
                 self.pending.clear();
@@ -841,7 +890,7 @@ impl Vintage {
         let (count2, rest) = count_of(rest);
         let count = match (count, count2) {
             (None, None) => None,
-            (a, z) => Some(a.unwrap_or(1) * z.unwrap_or(1)),
+            (a, z) => Some(a.unwrap_or(1).saturating_mul(z.unwrap_or(1)).min(MAX_COUNT)),
         };
         let first = rest.chars().next().ok_or(Parse::More)?;
         let pos = b.sel.head;
@@ -965,6 +1014,9 @@ impl Vintage {
                 return Effect::None;
             }
         }
+        if text.is_empty() {
+            return Effect::None; // `C` or `s` on an empty line: keep the register
+        }
         self.register = text.clone();
         self.linewise = linewise;
         Effect::Yank(text)
@@ -973,6 +1025,10 @@ impl Vintage {
     /// `p` (after the caret or below its line) or `P` (before / above), `n` times.
     fn put(&mut self, b: &mut Buffer, before: bool, n: usize) {
         if self.register.is_empty() {
+            return;
+        }
+        if self.register.len().saturating_mul(n) > MAX_PUT_BYTES {
+            self.status = Some(format!("Not put: over {} MB", MAX_PUT_BYTES >> 20));
             return;
         }
         let text = self.register.repeat(n);
@@ -1441,5 +1497,57 @@ mod tests {
         b.set_selection(Selection { anchor: 1, head: 3 });
         feed(&mut v, &mut b, "d");
         assert_eq!(show(&b), "a|d");
+    }
+
+    // ---- review6: failing tests ----
+
+    #[test]
+    fn review6_change_on_an_empty_line_keeps_the_register() {
+        // `C` on an empty line deletes nothing, yet sets the register (and clipboard) to "".
+        let (mut v, mut b) = setup("|foo\n\n");
+        feed(&mut v, &mut b, "yiwjC");
+        let e = feed(&mut v, &mut b, "\x1bp");
+        assert_eq!(b.text(), "foo\nfoo\n", "p after C on an empty line: {e:?}");
+    }
+
+    #[test]
+    fn review6_change_on_an_empty_line_does_not_clear_the_clipboard() {
+        let (mut v, mut b) = setup("foo\n|\n");
+        assert_ne!(feed(&mut v, &mut b, "C"), Effect::Yank(String::new()));
+        let (mut v, mut b) = setup("foo\n|\n");
+        assert_ne!(feed(&mut v, &mut b, "s"), Effect::Yank(String::new()));
+    }
+
+    #[test]
+    fn review6_huge_put_count_does_not_panic() {
+        // register.repeat(n): "capacity overflow" panic in release too; 999999999p aborts on OOM.
+        let _ = run("|ab", "yl18446744073709551615p");
+    }
+
+    #[test]
+    fn review6_huge_replace_count_does_not_panic() {
+        // pos + n overflows: debug panics; release wraps to pos - 1 and repeat(n) panics.
+        let _ = run("a|b", "18446744073709551615rx");
+    }
+
+    #[test]
+    fn review6_operator_count_product_does_not_overflow() {
+        // 2^32 * 2^32: debug panics; release wraps to a count of 0.
+        let _ = run("|a b c", "4294967296d4294967296w");
+    }
+
+    #[test]
+    fn review6_dot_with_a_count_replaces_the_operators_counts() {
+        // vim: after `2d2w`, `5.` deletes 5 words, not 5 * 2.
+        let r = run("|1 2 3 4 5 6 7 8 9 10 11 12", "2d2w5.");
+        assert_eq!(r, "|10 11 12");
+    }
+
+    #[test]
+    fn review6_search_counts_wrap_without_looping() {
+        assert_eq!(run("|ab x ab x ab", "2*"), "ab x ab x |ab");
+        assert_eq!(run("|ab x ab x ab", "3*"), "|ab x ab x ab");
+        let _ = run("|ab x ab x ab", "99999999*");
+        let _ = run("|ab x ab", "99999999w99999999b99999999e99999999u");
     }
 }

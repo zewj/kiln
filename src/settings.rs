@@ -56,6 +56,9 @@ pub struct Settings {
     pub vintage: bool,
     /// With `vintage`, new tabs start in command mode rather than insert mode.
     pub vintage_start_in_command_mode: bool,
+    /// With `vintage`, yanks and deletes go to the system clipboard and `p` pastes from it;
+    /// off, they use vi's own register.
+    pub vintage_use_clipboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -142,6 +145,7 @@ impl Default for Settings {
             ]),
             vintage: false,
             vintage_start_in_command_mode: false,
+            vintage_use_clipboard: false,
         }
     }
 }
@@ -319,6 +323,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "vintage": false,
     // With "vintage", new tabs start in command mode instead of insert mode.
     "vintage_start_in_command_mode": false,
+    // With "vintage", yanks and deletes go to the system clipboard and p pastes from it. Off,
+    // as in Sublime, they use vi's own register.
+    "vintage_use_clipboard": false,
     // Language servers by syntax name, started on the first file of that syntax. An entry here
     // is merged over the built-in one: "Rust" (rust-analyzer) is on; "Python" (pyright),
     // "TypeScript"/"JavaScript" (typescript-language-server), "C"/"C++" (clangd) are off.
