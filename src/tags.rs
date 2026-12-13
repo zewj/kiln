@@ -177,11 +177,16 @@ pub fn expand_to_tag(text: &str, sel: Range<usize>) -> Option<Range<usize>> {
 
 /// Close-tag insertions at the carets; `only_after_slash`: just the carets right after `</`.
 fn closings(b: &Buffer, only_after_slash: bool) -> Vec<(Range<usize>, String)> {
+    let after_slash = |p: usize| p >= 2 && b.slice(p - 2..p) == "</";
+    // Runs on every `/` typed: skip copying the text when no caret follows `</`.
+    if only_after_slash && !b.selections().iter().any(|s| after_slash(s.head)) {
+        return vec![];
+    }
     let text = b.rope().to_string();
     let mut edits: Vec<(Range<usize>, String)> = vec![];
     for s in b.selections() {
         let p = s.head;
-        let slash = p >= 2 && b.slice(p - 2..p) == "</";
+        let slash = after_slash(p);
         if only_after_slash && !slash {
             continue;
         }
