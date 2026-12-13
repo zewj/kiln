@@ -7,7 +7,7 @@ use crate::symbols;
 use std::{fs, path::Path};
 
 /// Files bigger than this are not indexed.
-const MAX_FILE: u64 = 2 << 20;
+pub const MAX_FILE: u64 = 2 << 20;
 /// Most symbols the whole index holds.
 pub const MAX_SYMBOLS: usize = 200_000;
 /// Most files the walk looks at.
@@ -73,8 +73,13 @@ impl Index {
 
     /// Replace the entries of file `rel` with those of its new `text`.
     pub fn replace_file(&mut self, rel: &str, text: &str) {
+        self.replace_entries(rel, file_entries(rel, text));
+    }
+
+    /// Replace the entries of file `rel` with `entries` (from `file_entries`).
+    pub fn replace_entries(&mut self, rel: &str, entries: Vec<Entry>) {
         self.entries.retain(|e| e.path != rel);
-        self.entries.extend(file_entries(rel, text));
+        self.entries.extend(entries);
     }
 
     /// Entries that define exactly `word`.

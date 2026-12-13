@@ -1246,7 +1246,10 @@ impl Workspace {
         let msg = if ok {
             format!("Syntax: {}", a.0)
         } else {
-            format!("No syntax called {}", a.0)
+            format!(
+                "Can't set the syntax to {}: unknown, or the file is too big to highlight",
+                a.0
+            )
         };
         self.set_status(msg, cx);
     }
@@ -2189,10 +2192,36 @@ impl Workspace {
         };
         let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
         let rel = rel.join("/");
-        match &mut self.index {
-            Some(ix) => ix.replace_file(&rel, &ed.buffer().rope().to_string()),
-            None => self.index_stale.push(rel),
+        // The walk's limits: only files with symbols, none over its size cap.
+        let ext = Path::new(&rel).extension().unwrap_or_default();
+        let rope = ed.buffer().rope().clone();
+        if !crate::symbols::supported(&ext.to_string_lossy())
+            || rope.len_bytes() as u64 > crate::index::MAX_FILE
+        {
+            return;
         }
+        if self.index.is_none() {
+            self.index_stale.push(rel);
+            return;
+        }
+        // Scan off the UI thread; drop the result if Open Folder changed the root meanwhile.
+        let root = self.root.clone();
+        let entries = cx.background_spawn({
+            let rel = rel.clone();
+            async move { crate::index::file_entries(&rel, &rope.to_string()) }
+        });
+        cx.spawn(async move |this, cx| {
+            let entries = entries.await;
+            this.update(cx, |this, _| {
+                if this.root == root
+                    && let Some(ix) = &mut this.index
+                {
+                    ix.replace_entries(&rel, entries);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn goto_symbol_in_project(

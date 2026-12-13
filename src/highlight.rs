@@ -298,8 +298,11 @@ impl Highlighter {
     }
 
     /// Highlight `b` as the syntax called `name` (one of `syntax_names`), until `rebuild` sees
-    /// the buffer under another path. None for an unknown name.
+    /// the buffer under another path. None for an unknown name, or a file too big to highlight.
     pub fn forced(b: &Buffer, name: &str) -> Option<Self> {
+        if b.len_chars() > MAX_FILE_CHARS {
+            return None;
+        }
         let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?));
         h.forced = Some(b.path.clone());
         Some(h)
@@ -875,6 +878,8 @@ mod tests {
         let mut b = Buffer::from_str(&format!("fn x() {{}}\n{}", "a".repeat(MAX_FILE_CHARS)));
         b.path = Some("big.rs".into());
         assert_eq!(Highlighter::for_buffer(&b).line(&b, 0).len(), 1);
+        // Set Syntax can't apply either, so it says so instead of claiming the syntax.
+        assert!(Highlighter::forced(&b, "Rust").is_none());
     }
 
     #[test]
