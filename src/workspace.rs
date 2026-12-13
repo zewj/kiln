@@ -173,12 +173,9 @@ impl Workspace {
             .unwrap_or_else(|| PathBuf::from("."));
         let palette_focus = cx.focus_handle();
         // Clicking elsewhere (e.g. into the editor) closes the picker.
-        cx.on_blur(&palette_focus, window, |this, window, cx| {
-            // Blur also fires when the window goes inactive; keep the picker open then.
-            if !this.palette_focus.is_focused(window) {
-                this.palette = None;
-                cx.notify();
-            }
+        // Focus events arrive while the window draws, when a redraw can't be requested; defer.
+        cx.on_blur(&palette_focus, window, |_, window, cx| {
+            cx.defer_in(window, |this, window, cx| this.palette_blurred(window, cx))
         })
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(root.clone(), cx));
@@ -264,12 +261,15 @@ impl Workspace {
         });
         // Clicking into an editor makes its pane the focused one.
         let id = editor.entity_id();
-        cx.on_focus(&editor.focus_handle(cx), window, move |this, _, cx| {
-            if let Some((p, i)) = this.find(|e| e.entity_id() == id) {
-                this.panes.focus(p);
-                this.panes.focused_item_mut().set_active(i);
-                cx.notify();
-            }
+        cx.on_focus(&editor.focus_handle(cx), window, move |_, window, cx| {
+            // Deferred like the picker's blur: focus events arrive mid-draw.
+            cx.defer_in(window, move |this, _, cx| {
+                if let Some((p, i)) = this.find(|e| e.entity_id() == id) {
+                    this.panes.focus(p);
+                    this.panes.focused_item_mut().set_active(i);
+                    cx.notify();
+                }
+            })
         })
         .detach();
         self.place(editor, window, cx);
@@ -788,6 +788,25 @@ impl Workspace {
     }
 
     /// Put the previewed editor back as it was before the picker opened.
+    /// The picker lost focus: close it, keeping the window's own deactivation out of it.
+    fn palette_blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() || self.palette_focus.is_focused(window) {
+            return;
+        }
+        // Like Escape, a Goto Line/Symbol preview doesn't stick, unless the click went into the
+        // previewed editor itself (it has just placed the caret there).
+        let into_origin = self
+            .palette
+            .as_ref()
+            .and_then(|p| p.origin.as_ref())
+            .is_some_and(|(ed, _)| ed.focus_handle(cx).is_focused(window));
+        if !into_origin {
+            self.restore_origin(cx);
+        }
+        self.palette = None;
+        cx.notify();
+    }
+
     fn restore_origin(&self, cx: &mut Context<Self>) {
         if let Some((ed, view)) = self.palette.as_ref().and_then(|p| p.origin.as_ref()) {
             ed.update(cx, |ed, cx| ed.restore_view(view, cx));
