@@ -556,6 +556,7 @@ impl Editor {
     }
 
     fn report_save(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) {
+        let saved = result.is_ok();
         self.status = Some(match result {
             Ok(()) => "Saved".into(),
             Err(e) => format!("Save failed: {e}").into(),
@@ -576,6 +577,9 @@ impl Editor {
                 };
                 me.update(cx, |ed, cx| ed.set_status(msg, cx)).ok();
             });
+        }
+        if saved {
+            crate::plugin_glue::fire(self, crate::plugins::Event::Save, cx);
         }
         cx.notify();
     }
