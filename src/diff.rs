@@ -9,7 +9,6 @@ use ropey::Rope;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 /// One changed region: `old` lines of the reference became `new` lines of the buffer.
@@ -296,18 +295,10 @@ pub fn load_base(
 /// `forced`, so Revert never writes replacement characters.
 fn git_head(path: &Path, forced: Option<Encoding>) -> Option<Rope> {
     let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
+    let out = crate::git::command(dir)
         .args(["show", &format!("HEAD:./{name}")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -540,6 +531,7 @@ mod tests {
 #[cfg(test)]
 mod review5 {
     use super::*;
+    use std::process::Command;
     #[test]
     fn rv_revert_every_hunk_restores_base() {
         let mut x: u64 = 88172645463325252;

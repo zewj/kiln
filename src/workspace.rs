@@ -832,6 +832,7 @@ impl Workspace {
                 seen = now;
                 this.index_saved(&ed, cx);
                 this.project_saved(&ed, cx);
+                this.sidebar.update(cx, |s, cx| s.git_refresh(cx));
             }
             crate::lsp::sync(&ed, &this.root, cx);
             cx.notify()

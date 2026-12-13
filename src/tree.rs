@@ -61,6 +61,11 @@ impl FileTree {
         self.rebuild();
     }
 
+    /// Every root folder.
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        self.roots.iter().map(|r| r.path.as_path())
+    }
+
     /// The first root.
     pub fn root(&self) -> &Path {
         self.roots.first().map_or(Path::new(""), |r| &r.path)
