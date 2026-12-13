@@ -2045,8 +2045,14 @@ impl Workspace {
             .and_then(|p| p.origin.as_ref())
             .is_some_and(|(ed, _)| ed.focus_handle(cx).is_focused(window));
         // Clicking into a previewed file keeps it, as in Sublime.
-        let into_preview =
-            self.transient.is_some() && self.active_editor().focus_handle(cx).is_focused(window);
+        let into_preview = self.transient.as_ref().is_some_and(|t| {
+            let want = canonical(&t.path);
+            let shows = |e: &Entity<Editor>| {
+                e.focus_handle(cx).is_focused(window)
+                    && e.read(cx).path().is_some_and(|p| canonical(p) == want)
+            };
+            self.find(shows).is_some()
+        });
         if into_preview {
             self.commit_transient(window, cx);
         } else if !into_origin {
@@ -2387,8 +2393,30 @@ impl Workspace {
                 self.goto_history.record(file, &label);
             }
         }
+        // Enter before the named file was read (or it can't be): open it the ordinary way.
+        let unread = p.anything && p.origin.is_none() && !matches!(p.kind, PickerKind::Files(_));
+        let unread = unread
+            .then(|| self.transient.as_ref().map(|t| t.path.clone()))
+            .flatten();
         self.commit_transient(window, cx);
         self.close_palette(window, cx);
+        if let Some(path) = unread {
+            let from = back
+                .as_ref()
+                .map_or_else(|| self.here(cx), |b| caret_spot(b, cx));
+            let line = p.head.ends_with(':');
+            let opened = match line.then(|| parse_goto(p.picker.query(), usize::MAX)) {
+                Some(Some((l, c))) => self.open_at(&path, l, Some(c), window, cx),
+                _ => {
+                    self.open_path(path, window, cx);
+                    false
+                }
+            };
+            if opened {
+                self.jumps.push(from);
+            }
+            return;
+        }
         // Goto Line lists nothing: it jumps whenever the query names a line.
         let jumped = match &p.kind {
             PickerKind::Line(total) => parse_goto(p.picker.query(), *total).is_some(),
@@ -2398,6 +2426,10 @@ impl Workspace {
         if jumped {
             // The preview has already moved a Line/Symbols caret: where it was is the origin.
             let from = match (&back, &p.origin) {
+                // The previewed file is the tab from before: its caret has moved already.
+                (Some(b), Some((ed, view))) if b == ed => {
+                    spot(ed, view.parts().0.as_slice()[0].head, cx)
+                }
                 // A previewed file: the jump started in the tab from before.
                 (Some(ed), _) => caret_spot(ed, cx),
                 (None, Some((ed, view))) => spot(ed, view.parts().0.as_slice()[0].head, cx),
