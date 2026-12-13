@@ -71,7 +71,7 @@ fn apply(ed: &mut Editor, result: Result<Outcome, String>, cx: &mut Context<Edit
         Ok(out) => {
             if !out.edits.is_empty() {
                 // One undo step for the whole command or hook.
-                ed.act(cx, |b| b.replace_many(out.edits));
+                ed.act(cx, |b| b.replace_keeping_selections(out.edits));
             }
             if let Some(msg) = out.status {
                 ed.set_status(msg, cx);

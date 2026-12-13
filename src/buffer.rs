@@ -528,6 +528,27 @@ impl Buffer {
         }
     }
 
+    /// `replace_many` (one undo step), with every selection carried through the edits instead
+    /// of collapsing to one caret. `edits` must be ascending and disjoint.
+    pub fn replace_keeping_selections(&mut self, edits: Vec<(Range<usize>, String)>) {
+        let all = self.all();
+        let primary = all.iter().position(|s| *s == self.sel).unwrap_or(0);
+        let mapped: Vec<_> = all
+            .iter()
+            .map(|s| Selection {
+                anchor: shift(&edits, s.anchor, s.anchor >= s.head),
+                head: shift(&edits, s.head, s.head >= s.anchor),
+            })
+            .collect();
+        let n = self.undo.len();
+        self.replace_many(edits);
+        self.set_all(mapped, primary);
+        if self.undo.len() > n {
+            let after = self.state();
+            self.undo.last_mut().unwrap().after = after;
+        }
+    }
+
     pub fn insert(&mut self, text: &str) {
         let parts = self
             .all()
@@ -1963,6 +1984,25 @@ mod tests {
         let mut b = buf("    fn x();", 11);
         b.newline();
         assert_eq!(b.text(), "    fn x();\n    ");
+    }
+
+    #[test]
+    fn replace_keeping_selections_maps_every_cursor() {
+        // Two carets get text inserted at each; both stay, after their insertion.
+        let mut b = buf("ab cd", 2);
+        b.extra = vec![Selection::caret(5)];
+        b.replace_keeping_selections(vec![(2..2, "X".into()), (5..5, "Y".into())]);
+        assert_eq!(b.text(), "abX cdY");
+        let heads: Vec<_> = b.all().iter().map(|s| s.head).collect();
+        assert_eq!(heads, vec![3, 7]);
+        // A replaced selection stays selected over the new text; one undo restores all.
+        let mut b = buf("ab cd", 0);
+        b.sel = Selection { anchor: 3, head: 5 };
+        b.replace_keeping_selections(vec![(3..5, "XYZ".into())]);
+        assert_eq!(b.text(), "ab XYZ");
+        assert_eq!((b.sel.anchor, b.sel.head), (3, 6));
+        b.undo();
+        assert_eq!(b.text(), "ab cd");
     }
 
     #[test]
