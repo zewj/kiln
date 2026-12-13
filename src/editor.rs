@@ -897,16 +897,26 @@ impl Editor {
         ed
     }
 
+    /// Copy the settings buffer edits read into the buffer; new word separators re-index words.
+    fn sync_prefs(&mut self, cx: &mut Context<Self>) {
+        let s = crate::settings::get(cx);
+        self.buffer.prefs.auto_match = s.auto_match_enabled;
+        if self.buffer.prefs.words.src() != s.word_separators {
+            self.buffer.prefs.words = crate::buffer::WordSeps::new(&s.word_separators);
+            self.index_words(false, cx);
+        }
+    }
+
     /// Rebuild the word index off the UI thread, after `INDEX_DELAY` if `debounce`.
     fn index_words(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.words_version = self.buffer.version();
-        let rope = self.buffer.rope().clone();
+        let (rope, seps) = (self.buffer.rope().clone(), self.buffer.prefs.words.clone());
         self.words_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(INDEX_DELAY).await;
             }
             let words = cx
-                .background_spawn(async move { WordIndex::from_rope(&rope) })
+                .background_spawn(async move { WordIndex::from_rope(&rope, &seps) })
                 .await;
             this.update(cx, |ed, _| ed.words = Arc::new(words)).ok();
         }));
@@ -1023,7 +1033,7 @@ impl Editor {
             .saturating_sub(PREFIX_SCAN)
             .max(b.line_start(b.line_of(head)));
         let before = b.slice(from..head);
-        let (col, prefix) = prefix_at(&before, usize::MAX);
+        let (col, prefix) = prefix_at(&before, usize::MAX, &b.prefs.words);
         let single = b.sel.is_empty() && b.selections().len() == 1;
         if !should_open(prefix.chars().count(), manual, single) {
             self.completion = None;
@@ -2238,6 +2248,7 @@ macro_rules! movement {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_prefs(cx);
         // The theme setting changed: recolour (before the minimap reads the old spans).
         if !self.highlighter.theme_is_current() {
             self.reset_highlighter();
@@ -2712,7 +2723,9 @@ impl EntityInputHandler for Editor {
             }
             // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
             let was_open = open.is_some();
-            if is_word_text(&text) && (was_open || crate::settings::get(cx).auto_complete) {
+            if is_word_text(&text, &self.buffer.prefs.words)
+                && (was_open || crate::settings::get(cx).auto_complete)
+            {
                 self.completion = open;
                 self.request_completions(was_open, cx);
             }
@@ -3330,7 +3343,7 @@ impl Element for TextArea {
             // match as whole; harmless, the window is wider than the view.
             for h in word
                 .as_deref()
-                .map(|w| word_hits(&dl.text, w))
+                .map(|w| word_hits(&dl.text, w, &b.prefs.words))
                 .unwrap_or_default()
             {
                 let (s, e) = (ls + dl.char_for_byte(h.start), ls + dl.char_for_byte(h.end));
@@ -3841,7 +3854,7 @@ impl FrameSim {
             black_box(row_spans);
             for h in word
                 .as_deref()
-                .map(|w| word_hits(&dl.text, w))
+                .map(|w| word_hits(&dl.text, w, &b.prefs.words))
                 .unwrap_or_default()
             {
                 black_box(dl.char_for_byte(h.start));

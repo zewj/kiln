@@ -70,6 +70,12 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
+    /// Backspace between an empty pair deletes both.
+    pub auto_match_enabled: bool,
+    /// Chars that end a word, besides white space: double-click, Ctrl+Left/Right, Ctrl+D,
+    /// the word highlight and completion.
+    pub word_separators: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -162,6 +168,8 @@ impl Default for Settings {
             menu_visible: true,
             show_git_status: true,
             show_definitions: true,
+            auto_match_enabled: true,
+            word_separators: WORD_SEPARATORS.into(),
         }
     }
 }
@@ -189,6 +197,9 @@ impl TryFrom<serde_json::Value> for MiniDiff {
         }
     }
 }
+
+/// Sublime's default `word_separators`.
+pub const WORD_SEPARATORS: &str = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?";
 
 impl Settings {
     /// Pull numbers into ranges the editor can draw, so a half-typed value can't break layout.
@@ -341,6 +352,12 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "detect_indentation": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
+    // Typing a bracket or quote adds its closer, typing the closer steps over it, and Backspace
+    // between an empty pair deletes both.
+    "auto_match_enabled": true,
+    // Chars that end a word, besides white space: for double-click, Ctrl+Left/Right, Ctrl+D,
+    // the word highlight and completion.
+    "word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
     // Closing the window keeps unsaved changes without asking, and the next launch without a
     // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
     "hot_exit": true,
