@@ -11,7 +11,7 @@ use crate::buffer::Buffer;
 use ropey::Rope;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -24,7 +24,7 @@ use syntect::{
         Color, HighlightState, Highlighter as Styler, RangedHighlightIterator, Style, Theme,
         ThemeSet, ThemeSettings,
     },
-    parsing::{ParseState, ScopeStack, SyntaxSet},
+    parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet},
 };
 
 /// A run of `len` bytes drawn in one style.
@@ -63,6 +63,27 @@ pub fn theme_index(name: &str) -> Option<usize> {
 
 pub fn theme_names() -> Vec<&'static str> {
     THEMES.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// Names of the bundled syntaxes a user can pick (hidden ones left out), sorted.
+pub fn syntax_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = SYNTAXES
+        .syntaxes()
+        .iter()
+        .filter(|s| !s.hidden)
+        .map(|s| s.name.as_str())
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+}
+
+/// The pickable syntax called exactly `name`.
+fn find_syntax(name: &str) -> Option<&'static SyntaxReference> {
+    SYNTAXES
+        .syntaxes()
+        .iter()
+        .find(|s| !s.hidden && s.name == name)
 }
 
 /// Make `name` the current theme; an unknown name selects the default and returns false.
@@ -174,6 +195,10 @@ pub struct Highlighter {
     worker: Option<JoinHandle<()>>,
     /// The last `line_within` call ran out of budget or waited on the background parser.
     ran_out: bool,
+    syntax: &'static SyntaxReference,
+    /// Set Syntax's choice and the path it was made for; `rebuild` keeps it while the buffer's
+    /// path is the same.
+    forced: Option<Option<PathBuf>>,
 }
 
 /// Longer lines are drawn as plain text (minified files).
@@ -214,14 +239,45 @@ impl Budget {
 impl Highlighter {
     /// Highlighter for a buffer, with a background parser unless the file is huge (plain text).
     pub fn for_buffer(b: &Buffer) -> Self {
+        Self::for_buffer_as(b, None)
+    }
+
+    /// `for_buffer` with `syntax` instead of the one the path or first line picks.
+    fn for_buffer_as(b: &Buffer, syntax: Option<&'static SyntaxReference>) -> Self {
         if b.len_chars() > MAX_FILE_CHARS {
             Self::for_path(None, "")
         } else {
-            let mut h = Self::for_path(b.path.as_deref(), &b.line_text(0));
+            let mut h = match syntax {
+                Some(s) => Self::with_syntax(s, &THEME),
+                None => Self::for_path(b.path.as_deref(), &b.line_text(0)),
+            };
             lock(&h.shared).spans = vec![Vec::new(); b.len_lines()];
             h.spawn_worker(b);
             h
         }
+    }
+
+    /// Highlight `b` as the syntax called `name` (one of `syntax_names`), until `rebuild` sees
+    /// the buffer under another path. None for an unknown name.
+    pub fn forced(b: &Buffer, name: &str) -> Option<Self> {
+        let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?));
+        h.forced = Some(b.path.clone());
+        Some(h)
+    }
+
+    /// A fresh highlighter for `b` (after a reload, save-as or theme change), keeping a forced
+    /// syntax if the path is still the one it was chosen for.
+    pub fn rebuild(&self, b: &Buffer) -> Self {
+        match &self.forced {
+            Some(p) if *p == b.path => Self::forced(b, self.syntax_name()),
+            _ => None,
+        }
+        .unwrap_or_else(|| Self::for_buffer(b))
+    }
+
+    /// Name of the syntax this highlights as, e.g. "Rust" or "Plain Text".
+    pub fn syntax_name(&self) -> &'static str {
+        &self.syntax.name
     }
 
     /// Highlighter without a background parser: lines are parsed on demand, in order.
@@ -244,6 +300,10 @@ impl Highlighter {
             .or_else(|| by(path.and_then(|p| p.extension())))
             .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
             .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        Self::with_syntax(syntax, theme)
+    }
+
+    fn with_syntax(syntax: &'static SyntaxReference, theme: &'static Theme) -> Self {
         let styler = Styler::new(theme);
         let start = (
             ParseState::new(syntax),
@@ -267,6 +327,8 @@ impl Highlighter {
             })),
             worker: None,
             ran_out: false,
+            syntax,
+            forced: None,
         }
     }
 
@@ -1189,5 +1251,35 @@ mod tests {
     fn test_line_past_end_is_empty() {
         let (mut h, b) = hl("a.rs", "x");
         assert!(h.line(&b, 5).is_empty());
+    }
+
+    #[test]
+    fn syntax_names_round_trip_and_skip_hidden() {
+        let names = syntax_names();
+        assert!(names.contains(&"Rust") && names.contains(&"Plain Text"));
+        for n in &names {
+            let s = find_syntax(n).expect("listed name is found");
+            assert_eq!(s.name, *n);
+            assert!(!s.hidden);
+        }
+        assert!(find_syntax("No Such Syntax").is_none());
+        assert!(find_syntax("rust").is_none(), "exact names only");
+    }
+
+    #[test]
+    fn forced_syntax_survives_rebuild_until_path_changes() {
+        let mut b = rust_buffer("fn main() {}");
+        assert_eq!(Highlighter::for_buffer(&b).syntax_name(), "Rust");
+        assert!(Highlighter::forced(&b, "Nope").is_none());
+        let h = Highlighter::forced(&b, "Python").unwrap();
+        assert_eq!(h.syntax_name(), "Python");
+        let h = h.rebuild(&b); // reload / theme change
+        assert_eq!(h.syntax_name(), "Python");
+        b.path = Some("b.rs".into()); // save as
+        assert_eq!(h.rebuild(&b).syntax_name(), "Rust");
+        // An untitled buffer keeps its choice while it stays untitled.
+        let u = Buffer::from_str("x = 1");
+        let h = Highlighter::forced(&u, "Python").unwrap();
+        assert_eq!(h.rebuild(&u).syntax_name(), "Python");
     }
 }

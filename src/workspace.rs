@@ -61,8 +61,29 @@ actions!(
         OpenSettings,
         OpenKeyBindings,
         FindInFiles,
+        OpenFolder,
+        CloseOtherTabs,
+        CloseTabsToTheRight,
+        CopyFilePath,
+        RevealInSideBar,
+        SideBarCollapseAll,
     ]
 );
+
+/// Set Syntax: highlight the active editor as the named syntax.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct SetSyntax(pub String);
+
+/// The command palette's name for an action: Sublime's wording where `humanize` differs.
+fn command_label(name: &str) -> String {
+    match name {
+        "workspace::CloseTabsToTheRight" => "Close Tabs to the Right".into(),
+        "workspace::RevealInSideBar" => "Reveal in Side Bar".into(),
+        "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
+        _ => humanize(name),
+    }
+}
 
 /// Most matches one search collects.
 const MATCH_LIMIT: usize = 100_000;
@@ -83,6 +104,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
     let (c, p) = (Some("Workspace"), Some("Picker"));
     vec![
         K::new("ctrl-o", Open, c),
+        K::new("ctrl-k ctrl-o", OpenFolder, c),
         K::new("ctrl-p", GotoAnything, c),
         K::new("ctrl-shift-p", CommandPalette, c),
         K::new("ctrl-g", GotoLine, c),
@@ -153,7 +175,7 @@ impl Palette {
 }
 
 pub struct Workspace {
-    /// Goto Anything lists files under this folder; fixed for the session.
+    /// Goto Anything, Find in Files and the sidebar work under this folder; Open Folder changes it.
     root: PathBuf,
     /// Side-by-side panes, each with its own tabs. No pane is ever empty: closing a pane's last
     /// tab closes the pane, or opens an untitled tab if it is the only one.
@@ -488,11 +510,33 @@ impl Workspace {
         .detach();
     }
 
-    /// Close every tab of the focused pane, asking about each unsaved one in turn; Cancel
-    /// keeps that tab and the ones after it.
+    /// Close every tab of the focused pane.
     fn close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A snapshot: closing the last tab adds a fresh untitled one, which must stay.
         let eds = self.tabs().items().to_vec();
+        self.close_editors(eds, window, cx);
+    }
+
+    /// Close the focused pane's tabs other than the active one, or only those right of it.
+    fn close_others(&mut self, right_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.tabs().active() else {
+            return;
+        };
+        let items = self.tabs().items();
+        let eds = others(items.len(), active, right_only)
+            .map(|i| items[i].clone())
+            .collect();
+        self.close_editors(eds, window, cx);
+    }
+
+    /// Close `eds`, asking about each unsaved one in turn; Cancel keeps that tab and the ones
+    /// after it.
+    fn close_editors(
+        &mut self,
+        eds: Vec<Entity<Editor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             for ed in eds {
                 let confirm = this.update_in(cx, |_, window, cx| {
@@ -879,6 +923,78 @@ impl Workspace {
         .detach();
     }
 
+    fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.set_root(dir, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Make `dir` the workspace folder: the sidebar, Goto Anything and Find in Files move there;
+    /// open tabs stay.
+    fn set_root(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.restore_origin(cx);
+            self.close_palette(window, cx);
+        }
+        // A listing or search still running for the old folder must not fill a picker.
+        self.files_request += 1;
+        self.fif.next();
+        self.root = dir.clone();
+        self.sidebar.update(cx, |s, cx| s.set_root(dir, cx));
+        self.reveal_active(false, cx);
+        let msg = format!("Folder: {}", self.root.display());
+        self.set_status(msg, cx);
+        cx.notify();
+    }
+
+    fn copy_file_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.active_editor().read(cx).path().map(Path::to_path_buf);
+        let msg = match path {
+            Some(p) => {
+                let text = p.display().to_string();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                format!("Copied {text}")
+            }
+            None => "This file has no path yet".into(),
+        };
+        self.set_status(msg, cx);
+    }
+
+    fn reveal_in_sidebar(&mut self, _: &RevealInSideBar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_editor().read(cx).path().is_none() {
+            return self.set_status("This file has no path yet".into(), cx);
+        }
+        self.show_sidebar = true;
+        self.reveal_active(true, cx);
+        cx.notify();
+    }
+
+    fn set_syntax(&mut self, a: &SetSyntax, _: &mut Window, cx: &mut Context<Self>) {
+        let ok = self
+            .active_editor()
+            .update(cx, |ed, cx| ed.set_syntax(&a.0, cx));
+        let msg = if ok {
+            format!("Syntax: {}", a.0)
+        } else {
+            format!("No syntax called {}", a.0)
+        };
+        self.set_status(msg, cx);
+    }
+
     /// Ask to discard unsaved changes if any editor has them. 0 from the receiver means "discard".
     pub fn ask_close(
         &self,
@@ -1058,12 +1174,16 @@ impl Workspace {
                 (a, key)
             })
             .collect();
-        cmds.sort_by_key(|(a, _)| humanize(a.name()));
+        cmds.sort_by_key(|(a, _)| command_label(a.name()));
         cmds.dedup_by_key(|(a, _)| a.name());
-        let mut labels: Vec<String> = cmds.iter().map(|(a, _)| humanize(a.name())).collect();
+        let mut labels: Vec<String> = cmds.iter().map(|(a, _)| command_label(a.name())).collect();
         for name in crate::plugin_glue::command_names(cx) {
             labels.push(format!("Plugin: {name}"));
             cmds.push((Box::new(crate::plugin_glue::RunPlugin(name)), String::new()));
+        }
+        for name in crate::highlight::syntax_names() {
+            labels.push(format!("Set Syntax: {name}"));
+            cmds.push((Box::new(SetSyntax(name.into())), String::new()));
         }
         let palette = Palette {
             picker: Picker::new(labels),
@@ -1315,6 +1435,19 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::copy_file_path))
+            .on_action(cx.listener(Self::reveal_in_sidebar))
+            .on_action(cx.listener(Self::set_syntax))
+            .on_action(cx.listener(|this, _: &SideBarCollapseAll, _, cx| {
+                this.sidebar.update(cx, |s, cx| s.collapse_all(cx))
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseOtherTabs, w, cx| this.close_others(false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CloseTabsToTheRight, w, cx| this.close_others(true, w, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.show_sidebar = !this.show_sidebar;
                 // Don't leave focus on a sidebar that is no longer drawn.
@@ -1580,6 +1713,13 @@ fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
     }))
 }
 
+/// Tabs Close Other Tabs (or, `right_only`, Close Tabs to the Right) closes, of `len` with
+/// `active` active.
+fn others(len: usize, active: usize, right_only: bool) -> impl Iterator<Item = usize> {
+    let left = if right_only { 0 } else { active };
+    (0..left).chain(active + 1..len)
+}
+
 /// Same file, whatever spelling the path was opened with.
 fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -1607,6 +1747,28 @@ fn disk_change(recorded: Option<SystemTime>, disk: Option<SystemTime>, dirty: bo
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn others_skips_the_active_tab() {
+        let v = |len, active, right| others(len, active, right).collect::<Vec<_>>();
+        assert_eq!(v(4, 1, false), [0, 2, 3]);
+        assert_eq!(v(4, 1, true), [2, 3]);
+        assert_eq!(v(4, 3, true), [] as [usize; 0]);
+        assert_eq!(v(1, 0, false), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn command_labels_use_sublime_wording() {
+        assert_eq!(
+            command_label("workspace::SideBarCollapseAll"),
+            "Side Bar: Collapse All"
+        );
+        assert_eq!(
+            command_label("workspace::CloseOtherTabs"),
+            "Close Other Tabs"
+        );
+        assert_eq!(command_label("workspace::OpenFolder"), "Open Folder");
+    }
 
     #[test]
     fn disk_change_reloads_clean_warns_dirty_ignores_missing() {

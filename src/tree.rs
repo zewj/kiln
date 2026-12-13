@@ -63,6 +63,25 @@ impl FileTree {
         None
     }
 
+    /// Closes every folder; the selection moves up to its top-level row.
+    pub fn collapse_all(&mut self) {
+        let sel = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.path.clone());
+        self.expanded.clear();
+        self.rebuild();
+        self.selected = sel.and_then(|p| {
+            p.ancestors()
+                .find_map(|a| self.rows.iter().position(|r| r.path == a))
+        });
+    }
+
+    /// Lists `root` instead, all folders closed and nothing selected.
+    pub fn set_root(&mut self, root: impl Into<PathBuf>) {
+        *self = Self::new(root);
+    }
+
     /// Re-reads every expanded dir from disk.
     pub fn refresh(&mut self) {
         self.rebuild();
@@ -295,6 +314,30 @@ mod tests {
         assert!(t.rows()[0].expanded);
         assert_eq!(names(&t), ["src", "  a", "  late.rs", "  main.rs", "x.txt"]);
         assert!(!t.rows()[1].expanded);
+    }
+
+    #[test]
+    fn collapse_all_keeps_selection_on_top_level_ancestor() {
+        let d = tmp("collapse_all", &["src/a/b.rs", "src/main.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.reveal(&d.0.join("src/a/b.rs"), true);
+        assert_eq!(names(&t), ["src", "  a", "    b.rs", "  main.rs", "z.txt"]);
+        t.collapse_all();
+        assert_eq!(names(&t), ["src", "z.txt"]);
+        assert_eq!(t.selected(), Some(0));
+        // Nothing stays remembered as open underneath.
+        t.toggle(0);
+        assert_eq!(names(&t), ["src", "  a", "  main.rs", "z.txt"]);
+    }
+
+    #[test]
+    fn set_root_lists_the_new_folder() {
+        let d = tmp("reroot", &["one/x.txt", "two/y.txt"]);
+        let mut t = FileTree::new(d.0.join("one"));
+        t.select(0);
+        t.set_root(d.0.join("two"));
+        assert_eq!(names(&t), ["y.txt"]);
+        assert_eq!(t.selected(), None);
     }
 
     #[test]
