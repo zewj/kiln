@@ -288,6 +288,16 @@ impl Editor {
         cx.notify();
     }
 
+    /// Re-read the file from disk (see `Buffer::reload`) and re-highlight from scratch.
+    pub fn reload(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.buffer.reload()?;
+        self.reset_highlighter();
+        self.marked = None;
+        self.status = Some(format!("Reloaded {}", self.file_name()).into());
+        cx.notify();
+        Ok(())
+    }
+
     fn reset_highlighter(&mut self) {
         self.highlighter = Highlighter::for_buffer(&self.buffer);
     }

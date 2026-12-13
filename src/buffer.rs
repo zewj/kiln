@@ -111,6 +111,12 @@ pub struct Buffer {
     saved_lost: bool,
     /// Lowest line changed since the last `take_edited_line`.
     edited_from: Option<usize>,
+    /// The file's modified time at the last open, save or reload.
+    pub disk_mtime: Option<std::time::SystemTime>,
+}
+
+fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn is_word(c: char) -> bool {
@@ -128,12 +134,30 @@ impl Buffer {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
+        // Stat before reading, so a write racing the read shows up as a change later.
+        let disk_mtime = mtime(path);
         let bytes = fs::read(path)?;
         let text = String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
         let mut buf = Self::from_str(&text);
         buf.path = Some(path.to_path_buf());
+        buf.disk_mtime = disk_mtime;
         Ok(buf)
+    }
+
+    /// Replace the text with the file's current contents, keeping the caret's line. Clears
+    /// undo history, which belongs to the old text.
+    pub fn reload(&mut self) -> io::Result<()> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no path"))?;
+        let line = self.cursor_pos().0;
+        let mut fresh = Self::open(&path)?;
+        fresh.sel = Selection::caret(fresh.line_start(line.min(fresh.len_lines() - 1)));
+        fresh.edited_from = Some(0);
+        *self = fresh;
+        Ok(())
     }
 
     pub fn save(&mut self) -> io::Result<()> {
@@ -150,6 +174,7 @@ impl Buffer {
             text = text.replace('\n', "\r\n");
         }
         fs::write(path, text)?;
+        self.disk_mtime = mtime(path);
         self.path = Some(path.to_path_buf());
         self.saved_at = self.undo.len();
         self.saved_lost = false;
@@ -1580,6 +1605,28 @@ mod tests {
         assert!(!b.dirty);
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\r\nb\r\nc");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reload_takes_disk_text_and_keeps_caret_line() {
+        let p = std::env::temp_dir().join(format!("kiln-reload-{}", std::process::id()));
+        fs::write(&p, "a\nbb\ncc\n").unwrap();
+        let mut b = Buffer::open(&p).unwrap();
+        assert!(b.disk_mtime.is_some());
+        b.sel = Selection::caret(b.line_start(2) + 1);
+        b.insert("x");
+        b.save().unwrap();
+        fs::write(&p, "1\n2\nthree\n4\n").unwrap();
+        b.reload().unwrap();
+        assert_eq!(b.text(), "1\n2\nthree\n4\n");
+        assert_eq!(b.cursor_pos(), (2, 0));
+        assert!(!b.dirty);
+        assert!(b.undo.is_empty());
+        assert_eq!(b.take_edited_line(), Some(0));
+        fs::write(&p, "one line").unwrap();
+        b.reload().unwrap();
+        assert_eq!(b.cursor_pos(), (0, 0));
+        fs::remove_file(&p).ok();
     }
 
     /// Buffer with a fresh temp path, unique per test so parallel tests don't collide.
