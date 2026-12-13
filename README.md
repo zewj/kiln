@@ -10,17 +10,51 @@ cargo run --release -- path/to/file
 
 Windows needs the MSVC build tools and the Windows SDK.
 
+## Features
+
+Tabs and split panes, a folder sidebar, a minimap, multiple cursors, Goto Anything,
+Find in Files, syntax highlighting on a background thread (smooth on 100k-line files),
+themes, horizontal scrolling, Lua plugins, and hot exit: closing with unsaved changes keeps
+them for the next launch (`"hot_exit": false` turns that off).
+
+Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.json`
+(Preferences: Settings / Key Bindings in the command palette); saving either applies it.
+
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open / Save / Save As |
+| Ctrl+N / Ctrl+W / Ctrl+Shift+T | New / close / reopen closed tab |
+| Ctrl+Tab, Ctrl+PageUp/PageDown | Switch tabs |
+| Ctrl+P | Goto Anything (`:` line, `@` symbol) |
+| Ctrl+Shift+P | Command palette |
+| Ctrl+G / Ctrl+R | Goto line / symbol |
+| Ctrl+F / Ctrl+H / F3 | Find / replace / next match |
+| Ctrl+Shift+F | Find in Files |
+| Ctrl+K Ctrl+B | Toggle sidebar |
+| Alt+Shift+2 / Alt+Shift+1 | Split right / single column |
+| Ctrl+1..4 | Focus pane |
+| Ctrl+D / Alt+F3 / Ctrl+K Ctrl+D | Add next occurrence / all occurrences / skip |
+| Ctrl+Alt+Up/Down, Ctrl+click, Alt+drag | Add cursor above/below, at click, column selection |
+| Ctrl+L / Ctrl+Shift+L | Select line / split selection into lines |
+| Ctrl+Shift+D / Ctrl+Shift+K | Duplicate / delete line |
+| Ctrl+Shift+Up/Down | Move line |
+| Ctrl+] / Ctrl+[ (Shift+Tab) | Indent / outdent |
+| Ctrl+/ | Toggle comment |
+| Ctrl+J | Join lines |
+| Ctrl+Enter / Ctrl+Shift+Enter | Insert line after / before |
+| Ctrl+Backspace / Ctrl+Delete | Delete word |
+| Ctrl+K Ctrl+K / Ctrl+K Ctrl+Backspace | Delete to line end / start |
+| Ctrl+K Ctrl+U / Ctrl+K Ctrl+L | Upper / lower case |
+| F9 | Sort lines |
+| Ctrl+M / Ctrl+Shift+M | Jump to / select inside brackets |
+| Ctrl+Shift+J | Select indented block |
+| Ctrl+U | Soft undo (selection changes) |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in / out / reset |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / Cut / Paste (whole line when nothing is selected) |
-| Ctrl+A | Select all |
-| Ctrl+Left / Ctrl+Right | Move by word |
 | Home | First non-blank, then column 0 |
-| Ctrl+Home / Ctrl+End | Start / end of file |
 | Double / triple click | Select word / line |
 
 ## Plugins
