@@ -262,16 +262,17 @@ pub fn asking() -> bool {
     ASKING.get() > 0
 }
 
-/// `window.prompt` for a question about discarding unsaved changes; see `ASKING`.
+/// `window.prompt` for a question that may discard unsaved changes; see `ASKING`.
 fn ask(
     msg: &str,
+    detail: Option<&str>,
     answers: &[&str],
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> futures::channel::oneshot::Receiver<usize> {
     // Before the prompt: a native one may run its own message loop, blur included.
     ASKING.set(ASKING.get() + 1);
-    let rx = window.prompt(PromptLevel::Warning, msg, None, answers, cx);
+    let rx = window.prompt(PromptLevel::Warning, msg, detail, answers, cx);
     let (tx, out) = futures::channel::oneshot::channel();
     cx.spawn(async move |_| {
         let answer = rx.await;
@@ -295,7 +296,7 @@ pub fn ask_discard(
     } else {
         "Discard unsaved changes?".into()
     };
-    (n > 0).then(|| ask(&msg, &["Discard", "Cancel"], window, cx))
+    (n > 0).then(|| ask(&msg, None, &["Discard", "Cancel"], window, cx))
 }
 
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
@@ -1063,7 +1064,7 @@ impl Workspace {
         let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
         let confirm = dirty.then(|| {
             let msg = format!("Discard unsaved changes in {name}?");
-            ask(&msg, &["Discard", "Cancel"], window, cx)
+            ask(&msg, None, &["Discard", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -1110,7 +1111,7 @@ impl Workspace {
                     let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
                     dirty.then(|| {
                         let msg = format!("Discard unsaved changes in {name}?");
-                        ask(&msg, &["Discard", "Cancel"], window, cx)
+                        ask(&msg, None, &["Discard", "Cancel"], window, cx)
                     })
                 });
                 let Ok(confirm) = confirm else { return };
@@ -2085,7 +2086,7 @@ impl Workspace {
                 "Discard unsaved changes in {name} and reopen it as {}?",
                 enc.name()
             );
-            ask(&msg, &["Reopen", "Cancel"], window, cx)
+            ask(&msg, None, &["Reopen", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -4255,13 +4256,8 @@ impl Workspace {
         };
         let detail = format!("{how} Open tabs with unsaved changes stay open.");
         let msg = format!("Delete {}?", name_of(&path));
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &msg,
-            Some(&detail),
-            &["Delete", "Cancel"],
-            cx,
-        );
+        // Through `ask`: a blur save now would close a tab the dialog says stays open.
+        let answer = ask(&msg, Some(&detail), &["Delete", "Cancel"], window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
