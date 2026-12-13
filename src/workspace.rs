@@ -2325,8 +2325,7 @@ impl Workspace {
     fn ask_name(&mut self, op: NameOp, t: Target, window: &mut Window, cx: &mut Context<Self>) {
         let mut picker = Picker::fixed(vec![]);
         if op == NameOp::Rename {
-            picker.set_query(&name_of(&t.path));
-            picker.replace = true;
+            picker.set_query(&name_of(&t.path)); // edited from its end
         }
         let palette = Palette {
             picker,
@@ -2456,6 +2455,8 @@ impl Workspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
+                                // the frame would focus the closed menu's handle afterwards
+                                window.prevent_default();
                                 if let Some(p) = &mut this.palette {
                                     p.picker.select(n);
                                 }

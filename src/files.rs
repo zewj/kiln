@@ -100,9 +100,11 @@ pub fn delete_permanently(path: &Path) -> std::io::Result<()> {
 pub fn trash(path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
     };
+    // WANTNUKEWARNING: the shell asks first if the item can't be recycled (too big, no bin).
+    let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI;
     // The shell wants a full path without the \\?\ prefix, ended by two NULs.
     let full = std::path::absolute(path)?;
     let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
@@ -110,7 +112,7 @@ pub fn trash(path: &Path) -> std::io::Result<()> {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: windows::core::PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        fFlags: (flags | FOF_SILENT).0 as u16,
         ..Default::default()
     };
     // SAFETY: `op` and the NUL-terminated `from` it points into outlive the call.
