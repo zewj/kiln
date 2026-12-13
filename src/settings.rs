@@ -4,7 +4,6 @@
 use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::LazyLock,
@@ -100,7 +99,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
 pub const DEFAULT_KEYMAP: &str = r#"// kiln key bindings. Saving this file applies it; these win over the built-in bindings.
 // "command" is an action name ("editor::DuplicateLine") or its snake_case form ("duplicate_line").
 // "context" is optional ("Editor", "Workspace", "Sidebar", "FindBar", "Picker"); left out, it is
-// the context the command is bound in by default.
+// the context the command is bound in by default. To put a window command (e.g. toggle_sidebar)
+// on a key the editor already uses, add "context": "Editor" so it outranks the editor's binding.
 [
     // { "keys": ["ctrl+shift+d"], "command": "duplicate_line" },
     // { "keys": ["ctrl+k", "ctrl+b"], "command": "toggle_sidebar" },
@@ -329,20 +329,28 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     v
 }
 
+/// Context for a user binding that names none: where `action` is bound by default, else where
+/// its namespace's first default binding is. That outranks the default binding, since gpui ranks
+/// deeper contexts first and, within one context, later bindings first.
+fn default_context(
+    action: &str,
+    defaults: &[KeyBinding],
+) -> Option<Rc<KeyBindingContextPredicate>> {
+    let ns = |n: &str| n.rsplit_once("::").map(|(ns, _)| ns.to_string());
+    let first = |pred: &dyn Fn(&str) -> bool| {
+        defaults
+            .iter()
+            .find(|b| pred(b.action().name()))
+            .map(|b| b.predicate())
+    };
+    first(&|n| n == action)
+        .or_else(|| first(&|n| ns(n).is_some() && ns(n) == ns(action)))
+        .flatten()
+}
+
 /// The default bindings plus the user's, built against the registered actions.
 fn build_bindings(user: Vec<UserBinding>, cx: &App) -> (Vec<KeyBinding>, Vec<String>) {
     let defaults = default_bindings();
-    // A user entry without a context goes where its command is bound by default (by action,
-    // else by namespace), so it outranks that default: gpui ranks deeper contexts first.
-    let mut by_action: HashMap<&str, Option<Rc<KeyBindingContextPredicate>>> = HashMap::new();
-    let mut by_ns: HashMap<&str, Option<Rc<KeyBindingContextPredicate>>> = HashMap::new();
-    for b in &defaults {
-        let name = b.action().name();
-        by_action.entry(name).or_insert_with(|| b.predicate());
-        if let Some((ns, _)) = name.rsplit_once("::") {
-            by_ns.entry(ns).or_insert_with(|| b.predicate());
-        }
-    }
     let names = cx.all_action_names();
     let mut errors = vec![];
     let mut user_bindings = vec![];
@@ -357,10 +365,7 @@ fn build_bindings(user: Vec<UserBinding>, cx: &App) -> (Vec<KeyBinding>, Vec<Str
                     KeyBindingContextPredicate::parse(c)
                         .map_err(|e| format!("context {c:?}: {e}"))?,
                 )),
-                None => by_action.get(name).cloned().unwrap_or_else(|| {
-                    let ns = name.rsplit_once("::").map_or("", |(ns, _)| ns);
-                    by_ns.get(ns).cloned().flatten()
-                }),
+                None => default_context(name, &defaults),
             };
             KeyBinding::load(&u.keys, action, context, false, None, cx)
                 .map_err(|e| format!("keys {:?}: {e}", u.keys))
@@ -564,6 +569,76 @@ mod tests {
         assert!(errs[0].contains("entry 3"));
         let (b, errs) = parse_keymap("{ not an array }");
         assert!(b.is_empty() && errs.len() == 1);
+    }
+
+    fn context_of(action: &str) -> Option<String> {
+        default_context(action, &default_bindings()).map(|p| format!("{p}"))
+    }
+
+    #[test]
+    fn default_contexts() {
+        assert_eq!(
+            context_of("editor::DuplicateLine").as_deref(),
+            Some("Editor")
+        );
+        assert_eq!(
+            context_of("workspace::OpenSettings").as_deref(),
+            Some("Workspace")
+        );
+        assert_eq!(context_of("workspace::PickerUp").as_deref(), Some("Picker"));
+        assert_eq!(context_of("nowhere::Thing"), None);
+    }
+
+    #[test]
+    fn template_commands_resolve_against_real_actions() {
+        let defaults = default_bindings();
+        let mut names: Vec<&str> = defaults.iter().map(|b| b.action().name()).collect();
+        names.push("workspace::OpenSettings");
+        names.push("workspace::OpenKeyBindings");
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            resolve_command("duplicate_line", &names),
+            Ok("editor::DuplicateLine")
+        );
+        assert_eq!(
+            resolve_command("toggle_sidebar", &names),
+            Ok("workspace::ToggleSidebar")
+        );
+        assert_eq!(
+            resolve_command("open_settings", &names),
+            Ok("workspace::OpenSettings")
+        );
+    }
+
+    /// Which action the keymap picks for `keys` with an editor focused inside the workspace.
+    fn winner(user: KeyBinding, keys: &'static str) -> String {
+        let mut all = default_bindings();
+        all.push(user);
+        let keymap = gpui::Keymap::new(all);
+        let input = [gpui::Keystroke::parse(keys).unwrap()];
+        let stack = [
+            gpui::KeyContext::parse("Workspace").unwrap(),
+            gpui::KeyContext::parse("Editor").unwrap(),
+        ];
+        let (found, _) = keymap.bindings_for_input(&input, &stack);
+        found[0].action().name().to_string()
+    }
+
+    #[test]
+    fn user_binding_beats_default_in_its_inferred_context() {
+        use crate::{editor::DeleteLine, workspace::ToggleSidebar};
+        // An editor command on an editor key: inferred "Editor", so the user's wins.
+        let c = context_of("editor::DeleteLine");
+        let b = KeyBinding::new("ctrl-shift-d", DeleteLine, c.as_deref());
+        assert_eq!(winner(b, "ctrl-shift-d"), "editor::DeleteLine");
+        // A workspace command on an editor key loses to the deeper Editor default...
+        let c = context_of("workspace::ToggleSidebar");
+        let b = KeyBinding::new("ctrl-shift-d", ToggleSidebar, c.as_deref());
+        assert_eq!(winner(b, "ctrl-shift-d"), "editor::DuplicateLine");
+        // ...unless the entry says "context": "Editor"; the action still bubbles to the workspace.
+        let b = KeyBinding::new("ctrl-shift-d", ToggleSidebar, Some("Editor"));
+        assert_eq!(winner(b, "ctrl-shift-d"), "workspace::ToggleSidebar");
     }
 
     #[test]
