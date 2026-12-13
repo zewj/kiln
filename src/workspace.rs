@@ -2074,7 +2074,9 @@ impl Workspace {
                 gpui::WindowBounds::Windowed(offset(b))
             }
         };
-        cx.defer(move |cx| crate::open_window(None, Some(s), Some(bounds), None, cx));
+        cx.defer(move |cx| {
+            crate::open_window(None, Some(s), Some(bounds), None, cx).detach_and_log_err(cx)
+        });
     }
 
     /// Exit (palette): close every window and quit, a hot exit of all of them if it is on.

@@ -4,9 +4,10 @@
 
 use crate::cli::{self, Args, HELP, Request};
 use crate::editor::Editor;
+use crate::workspace::Workspace;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{AnyWindowHandle, App, Entity, Global, WeakEntity, Window, WindowId};
+use gpui::{App, AsyncApp, Entity, Global, Task, WeakEntity, Window, WindowHandle, WindowId};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -144,19 +145,28 @@ pub fn track_focus<T: 'static>(entity: &Entity<T>, window: &mut Window, cx: &mut
     });
 }
 
-/// Open this launch's own request in the first window, then serve later launches' requests.
-pub fn serve(launch: Launch, cx: &mut App) {
+/// Open this launch's own request in the last of the start-up `windows` once they are built,
+/// then serve later launches' requests.
+pub fn serve(
+    launch: Launch,
+    windows: Vec<Task<gpui::Result<WindowHandle<Workspace>>>>,
+    cx: &mut App,
+) {
     let Launch {
         request, incoming, ..
     } = launch;
-    if !request.is_plain() {
-        open(request, true, cx);
-    }
-    let Some(mut incoming) = incoming else { return };
     cx.spawn(async move |cx| {
+        let mut first = None;
+        for w in windows {
+            first = w.await.ok().or(first);
+        }
+        if !request.is_plain() {
+            open(request, first, cx).await;
+        }
+        let Some(mut incoming) = incoming else { return };
         while let Some(inc) = incoming.next().await {
             let wait = inc.request.wait;
-            let eds = cx.update(|cx| open(inc.request, false, cx));
+            let eds = open(inc.request, None, cx).await;
             if wait {
                 cx.spawn(async move |cx| {
                     while cx.update(|cx| eds.iter().any(|e| still_open(e, cx))) {
@@ -181,43 +191,48 @@ fn still_open(ed: &WeakEntity<Editor>, cx: &App) -> bool {
     })
 }
 
-/// Open `r` and bring its window to the front: in a new window for `-n` or for folders without
-/// `-a` (never for this launch's own, `local`, whose window is new), else in the last focused.
-/// Returns the tabs it opened.
-fn open(r: Request, local: bool, cx: &mut App) -> Vec<WeakEntity<Editor>> {
+/// Open `r` and bring its window to the front: in `window` (this launch's own request), in a
+/// new window for `-n` or for folders without `-a`, else in the last focused one. Returns the
+/// tabs it opened.
+async fn open(
+    r: Request,
+    window: Option<WindowHandle<Workspace>>,
+    cx: &mut AsyncApp,
+) -> Vec<WeakEntity<Editor>> {
     let (folders, files): (Vec<_>, Vec<_>) =
         r.resolved().into_iter().partition(|l| l.path.is_dir());
-    let new = !local && (r.new_window || (!r.add && !folders.is_empty()));
-    let target = (!new).then(|| last_window(cx)).flatten();
-    let target = target.or_else(|| {
-        crate::open_window(None, None, None, None, cx);
-        last_window(cx)
-    });
-    let Some((handle, ws)) = target else {
+    let new = window.is_none() && (r.new_window || (!r.add && !folders.is_empty()));
+    let mut window = window.or_else(|| (!new).then(|| cx.update(last_window)).flatten());
+    if window.is_none() {
+        let opening = cx.update(|cx| crate::open_window(None, None, None, None, cx));
+        window = opening.await.ok();
+    }
+    let Some(window) = window else {
         return vec![];
     };
     let folders = folders.into_iter().map(|l| l.path).collect();
-    handle
-        .update(cx, |_, window, cx| {
-            let eds = ws.update(cx, |ws, cx| {
-                ws.open_request(folders, r.add, files, r.stdin, window, cx)
-            });
+    cx.update(|cx| {
+        window.update(cx, |ws, window, cx| {
+            let eds = ws.open_request(folders, r.add, files, r.stdin, window, cx);
             window.activate_window();
             eds.iter().map(Entity::downgrade).collect()
         })
-        .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
-/// The last focused window and its workspace, else the newest.
-fn last_window(cx: &App) -> Option<(AnyWindowHandle, Entity<crate::workspace::Workspace>)> {
+/// The last focused window, else the newest.
+fn last_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
     let open = &cx.try_global::<crate::Open>()?.windows;
     let focused = cx.try_global::<Focused>().and_then(|f| f.0);
-    let (id, ws) = (open.iter())
+    let (id, _) = (open.iter())
         .find(|(w, _)| Some(*w) == focused)
         .or_else(|| open.last())?;
-    let ws = ws.upgrade()?;
-    let handle = cx.windows().into_iter().find(|w| w.window_id() == *id)?;
-    Some((handle, ws))
+    let id = *id;
+    cx.windows()
+        .into_iter()
+        .find(|w| w.window_id() == id)?
+        .downcast::<Workspace>()
 }
 
 #[cfg(windows)]

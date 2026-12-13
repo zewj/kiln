@@ -133,30 +133,32 @@ fn main() {
         let errors: Vec<String> = config_errors.into_iter().chain(plugin_errors).collect();
         let mut status = (!errors.is_empty()).then(|| errors.join(" | "));
         let mut path = path;
+        let mut windows = vec![];
         for s in sessions {
             let bounds = s
                 .as_ref()
                 .and_then(|s| s.bounds)
                 .and_then(|p| saved_bounds(p, cx));
-            open_window(path.take(), s, bounds, status.take(), cx);
+            windows.push(open_window(path.take(), s, bounds, status.take(), cx));
         }
         if let Some(saver) = saver {
             autosave(saver, cx);
         }
-        instance::serve(launch, cx);
+        instance::serve(launch, windows, cx);
         cx.activate(true);
     });
 }
 
 /// Open a window on a new workspace: `path` and `session` as for `Workspace::new`, `bounds` or
 /// centered, and `status` shown once it is up. Closing it saves or asks, see `should_close`.
+/// The window is built on the executor's next turn: the task finishes then.
 pub fn open_window(
     path: Option<PathBuf>,
     session: Option<Session>,
     bounds: Option<WindowBounds>,
     status: Option<String>,
     cx: &mut App,
-) {
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<Workspace>>> {
     let bounds = bounds.unwrap_or_else(|| {
         WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(760.)), cx))
     });
@@ -180,7 +182,6 @@ pub fn open_window(
             ws
         },
     )
-    .detach_and_log_err(cx);
 }
 
 /// A restored window's bounds, unless no screen shows that spot any more (then centered).
