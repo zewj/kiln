@@ -165,29 +165,34 @@ fn step_in(
 /// The start of the `\n`-ended line holding `byte`. Not ropey's lines: those also end at a
 /// lone `\r` and other breaks that a regex's `^` and `.` don't treat as one.
 fn line_start(rope: &Rope, byte: usize) -> usize {
-    let mut l = rope.byte_to_line(byte);
-    loop {
-        let s = rope.line_to_byte(l);
-        if s == 0 || rope.byte(s - 1) == b'\n' {
-            return s;
-        }
-        l -= 1;
+    let (chunk, at, _, _) = rope.chunk_at_byte(byte);
+    if let Some(p) = chunk.as_bytes()[..byte - at]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
+        return at + p + 1;
     }
+    let (mut chunks, mut at, _, _) = rope.chunks_at_byte(at);
+    while let Some(c) = chunks.prev() {
+        at -= c.len();
+        if let Some(p) = c.as_bytes().iter().rposition(|&b| b == b'\n') {
+            return at + p + 1;
+        }
+    }
+    0
 }
 
 /// The end (past its `\n`) of the `\n`-ended line holding `byte`, or the text's end.
 fn line_end(rope: &Rope, byte: usize) -> usize {
-    let mut l = rope.byte_to_line(byte);
-    loop {
-        if l + 1 >= rope.len_lines() {
-            return rope.len_bytes();
+    let (chunks, mut at, _, _) = rope.chunks_at_byte(byte);
+    for c in chunks {
+        let skip = byte.saturating_sub(at);
+        if let Some(p) = c.as_bytes()[skip..].iter().position(|&b| b == b'\n') {
+            return at + skip + p + 1;
         }
-        let e = rope.line_to_byte(l + 1);
-        if rope.byte(e - 1) == b'\n' {
-            return e;
-        }
-        l += 1;
+        at += c.len();
     }
+    rope.len_bytes()
 }
 
 /// The last `find_all` match starting in `stop..before` (chars), for `line_local` queries:
@@ -937,6 +942,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn line_edges_are_newline_ends_only() {
+        let mut text = String::new();
+        for i in 0..6000 {
+            text.push_str(["ab\r", "\u{e9}\n", "x\u{2028}", "\r\n", "yz"][i % 5]);
+        }
+        let rope = Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for b in 0..=bytes.len() {
+            if b > 0 && bytes[b - 1] == b'\n' {
+                start = b;
+            }
+            assert_eq!(line_start(&rope, b), start, "start {b}");
+        }
+        let mut end = bytes.len();
+        for b in (0..=bytes.len()).rev() {
+            if bytes.get(b) == Some(&b'\n') {
+                end = b + 1;
+            }
+            assert_eq!(line_end(&rope, b), end, "end {b}");
+        }
+        assert_eq!(
+            (line_start(&Rope::new(), 0), line_end(&Rope::new(), 0)),
+            (0, 0)
+        );
     }
 
     #[test]

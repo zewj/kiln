@@ -1387,10 +1387,11 @@ impl Workspace {
     }
 
     /// Select the match `step` picks relative to the primary selection (see `search::locate`).
-    /// Literal forward searches count "N of M" on a background thread afterwards. In a big
-    /// buffer the search while typing runs there too, and its match shows once found unless a
-    /// newer search, an edit or another tab came first (`background` allows that). Incremental
-    /// find searches from where it started instead of the selection.
+    /// Searches out from the caret count "N of M" on a background thread afterwards. In a big
+    /// buffer the search while typing runs there too, as do Next/Prev needing a full pass, and
+    /// the match shows once found unless a newer search, an edit or another tab came first
+    /// (`background` allows that for typing). Incremental find searches from where it started
+    /// instead of the selection.
     fn goto_match(&mut self, q: &Query, step: Step, background: bool, cx: &mut Context<Self>) {
         if step != Step::Here {
             self.find_task = None; // so incremental find's Enter keeps this step's match
@@ -1409,7 +1410,10 @@ impl Workspace {
             }
             _ => asked_at.clone(),
         };
-        if background && step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {
+        let big = b.rope().len_bytes() >= BACKGROUND_FIND_BYTES;
+        let full_pass = scopes.is_some() || !search::line_local(&re);
+        let typing = background && step == Step::Here;
+        if big && (typing || (step != Step::Here && full_pass)) {
             self.find_count += 1;
             let request = self.find_count;
             let (rope, literal) = (b.rope().clone(), !q.regex);
@@ -1418,13 +1422,14 @@ impl Workspace {
                 let found = search::locate(&rope, &re, &sel, step, literal, s, MATCH_LIMIT);
                 (found, re)
             });
-            self.find_task = Some(cx.spawn(async move |this, cx| {
+            let task = cx.spawn(async move |this, cx| {
                 let (found, re) = found.await;
                 this.update(cx, |this, cx| {
-                    // Not after Esc, a click or an edit, nor in another tab.
+                    // Not after Esc, a click or an edit, nor in another tab. F3 works with
+                    // the bar closed.
                     let b = ed.read(cx).buffer();
                     let current = this.find_count == request
-                        && this.show_find
+                        && (this.show_find || !typing)
                         && *this.active_editor() == ed
                         && b.version() == version
                         && b.sel.range() == asked_at;
@@ -1433,7 +1438,13 @@ impl Workspace {
                     }
                 })
                 .ok();
-            }));
+            });
+            // Next/Prev stay out of `find_task`, which incremental find's Enter takes as its own.
+            if typing {
+                self.find_task = Some(task);
+            } else {
+                task.detach();
+            }
             return;
         }
         let found = search::locate(
