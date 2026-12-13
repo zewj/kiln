@@ -305,10 +305,14 @@ pub fn parse_diagnostics(params: &Value) -> Option<(String, Option<i64>, Vec<Dia
 
 /// The diagnostic under char `at` (errors first), for the status bar.
 pub fn diag_at<'a>(diags: &'a [Diag], rope: &Rope, at: usize) -> Option<&'a Diag> {
+    if diags.is_empty() {
+        return None;
+    }
+    let lines = LspLines::new(rope);
     diags
         .iter()
         .filter(|d| {
-            let r = d.range(rope);
+            let r = d.range_in(&lines);
             r.contains(&at) || r.start == at
         })
         .min_by_key(|d| d.severity)
@@ -316,7 +320,8 @@ pub fn diag_at<'a>(diags: &'a [Diag], rope: &Rope, at: usize) -> Option<&'a Diag
 
 /// Start of the next (or previous) diagnostic from `at`, wrapping around.
 pub fn step(diags: &[Diag], rope: &Rope, at: usize, forward: bool) -> Option<usize> {
-    let starts: Vec<usize> = diags.iter().map(|d| d.range(rope).start).collect();
+    let lines = LspLines::new(rope);
+    let starts: Vec<usize> = diags.iter().map(|d| d.range_in(&lines).start).collect();
     if forward {
         starts.iter().find(|&&s| s > at).or(starts.first()).copied()
     } else {
