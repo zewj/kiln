@@ -121,6 +121,21 @@ enum Step {
 /// Gap between split panes, also the divider's grab area.
 const DIVIDER: f32 = 4.;
 
+/// Where `window` is, for the session: its normal bounds and whether it is maximized.
+fn placement(window: &Window) -> session::Placement {
+    let (b, maximized) = match window.window_bounds() {
+        gpui::WindowBounds::Maximized(b) => (b, true),
+        gpui::WindowBounds::Windowed(b) | gpui::WindowBounds::Fullscreen(b) => (b, false),
+    };
+    session::Placement {
+        x: b.origin.x.into(),
+        y: b.origin.y.into(),
+        w: b.size.width.into(),
+        h: b.size.height.into(),
+        maximized,
+    }
+}
+
 pub fn key_bindings() -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding as K;
     let (c, p) = (Some("Workspace"), Some("Picker"));
@@ -268,6 +283,8 @@ pub struct Workspace {
     index_started: bool,
     /// Positions left by Goto jumps, for Jump Back / Jump Forward.
     jumps: Jumps<Spot>,
+    /// The window's place on screen, kept for the session.
+    placement: session::Placement,
 }
 
 /// A caret position a jump left, in an open editor or a file that may since have closed.
@@ -328,6 +345,10 @@ impl Workspace {
             }
         })
         .detach();
+        cx.observe_window_bounds(window, |this, window, _| {
+            this.placement = placement(window);
+        })
+        .detach();
         let build = cx.new(BuildPanel::new);
         cx.subscribe_in(
             &build,
@@ -370,6 +391,7 @@ impl Workspace {
             index_stale: Vec::new(),
             index_started: false,
             jumps: Jumps::default(),
+            placement: placement(window),
         };
         if let Some(s) = session {
             ws.restore(s, window, cx);
@@ -465,6 +487,7 @@ impl Workspace {
             sidebar: self.show_sidebar,
             panes: panes.collect(),
             focused: self.panes.focused(),
+            bounds: Some(self.placement),
         };
         session::Snapshot {
             key: session::Key { session, marks },

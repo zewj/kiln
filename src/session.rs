@@ -27,6 +27,30 @@ pub struct Session {
     pub panes: Vec<Pane>,
     /// Index of the focused pane.
     pub focused: usize,
+    /// Where the window was; None in files from before it was stored.
+    pub bounds: Option<Placement>,
+}
+
+/// A window's place on screen, in logical pixels: its normal size when maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+impl Placement {
+    /// Worth reopening there: a usable size, and its centre on one of `screens` (x, y, w, h).
+    pub fn fits(&self, screens: &[(f32, f32, f32, f32)]) -> bool {
+        let (cx, cy) = (self.x + self.w / 2., self.y + self.h / 2.);
+        self.w >= 200.
+            && self.h >= 150.
+            && screens
+                .iter()
+                .any(|&(x, y, w, h)| cx >= x && cx < x + w && cy >= y && cy < y + h)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -322,6 +346,7 @@ mod tests {
                 },
             ],
             focused: 1,
+            bounds: None,
         };
         save(&d, &s.clone().into()).unwrap();
         assert_eq!(load(&d), Some(s.into()));
@@ -699,5 +724,44 @@ mod tests {
         let w = Windows::from_snapshots(vec![snapshot(1, 0), snapshot(2, 1)]);
         assert_eq!(w.windows.len(), 2);
         assert_eq!(w.windows[1].panes[0].tabs[0].sels, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn a_window_goes_back_where_it_was_only_if_a_screen_still_shows_it() {
+        let screens = [(0., 0., 1920., 1080.), (1920., 0., 1280., 1024.)];
+        let at = |x, y, w, h| Placement {
+            x,
+            y,
+            w,
+            h,
+            maximized: false,
+        };
+        assert!(at(100., 100., 800., 600.).fits(&screens));
+        // On the second screen.
+        assert!(at(2000., 50., 800., 600.).fits(&screens));
+        // That screen was unplugged.
+        assert!(!at(2000., 50., 800., 600.).fits(&screens[..1]));
+        // Mostly off every screen, or too small to use.
+        assert!(!at(-700., 100., 800., 600.).fits(&screens));
+        assert!(!at(100., 100., 50., 600.).fits(&screens));
+        assert!(!at(f32::NAN, 100., 800., 600.).fits(&screens));
+    }
+
+    #[test]
+    fn window_placement_round_trips_and_old_files_have_none() {
+        let d = tmp_dir("placement");
+        let s = Session {
+            bounds: Some(Placement {
+                x: 10.,
+                y: 20.,
+                w: 900.,
+                h: 700.,
+                maximized: true,
+            }),
+            ..Default::default()
+        };
+        save(&d, &s.clone().into()).unwrap();
+        assert_eq!(load(&d), Some(s.into()));
+        assert_eq!(Session::default().bounds, None);
     }
 }

@@ -95,7 +95,11 @@ fn main() {
         let mut status = (!errors.is_empty()).then(|| errors.join(" | "));
         let mut path = path;
         for s in sessions {
-            open_window(path.take(), s, None, status.take(), cx);
+            let bounds = s
+                .as_ref()
+                .and_then(|s| s.bounds)
+                .and_then(|p| saved_bounds(p, cx));
+            open_window(path.take(), s, bounds, status.take(), cx);
         }
         if let Some(saver) = saver {
             autosave(saver, cx);
@@ -136,6 +140,33 @@ pub fn open_window(
         },
     )
     .detach_and_log_err(cx);
+}
+
+/// A restored window's bounds, unless no screen shows that spot any more (then centered).
+fn saved_bounds(p: session::Placement, cx: &App) -> Option<WindowBounds> {
+    let screens: Vec<_> = cx
+        .displays()
+        .iter()
+        .map(|d| {
+            let b = d.bounds();
+            let f = f32::from;
+            (
+                f(b.origin.x),
+                f(b.origin.y),
+                f(b.size.width),
+                f(b.size.height),
+            )
+        })
+        .collect();
+    if !p.fits(&screens) {
+        return None;
+    }
+    let b = Bounds::new(gpui::point(px(p.x), px(p.y)), size(px(p.w), px(p.h)));
+    Some(if p.maximized {
+        WindowBounds::Maximized(b)
+    } else {
+        WindowBounds::Windowed(b)
+    })
 }
 
 /// What closing a window does before it goes.
