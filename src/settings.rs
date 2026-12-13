@@ -30,6 +30,7 @@ pub struct Settings {
     pub word_wrap: bool,
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
+    pub hot_exit: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +47,7 @@ impl Default for Settings {
             word_wrap: false,
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
+            hot_exit: true,
         }
     }
 }
@@ -196,6 +198,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "translate_tabs_to_spaces": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
+    // Closing the window keeps unsaved changes without asking, and the next launch without a
+    // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
+    "hot_exit": true,
 
     // Not applied yet:
     "word_wrap": false,
@@ -861,6 +866,12 @@ mod tests {
         )
         .unwrap();
         assert!(s.trim_trailing_white_space_on_save && s.ensure_newline_at_eof_on_save);
+    }
+
+    #[test]
+    fn hot_exit_defaults_on_and_parses() {
+        assert!(Settings::default().hot_exit);
+        assert!(!parse_settings("{\"hot_exit\": false}").unwrap().hot_exit);
     }
 
     /// Apply `save_edits` to `text` the way the buffer would.

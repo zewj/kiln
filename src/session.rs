@@ -1,0 +1,422 @@
+//! Hot exit: what a window had open, saved to `Session.json` on close and put back on the next
+//! launch without a file argument. Pure data plus file I/O; the workspace does the GPUI side.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+pub const SESSION_FILE: &str = "Session.json";
+
+/// Most tabs a restore opens. Tabs with unsaved text are always kept; clean files fill the rest.
+pub const MAX_TABS: usize = 200;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    /// The sidebar's folder.
+    pub root: Option<PathBuf>,
+    pub sidebar: bool,
+    pub panes: Vec<Pane>,
+    /// Index of the focused pane.
+    pub focused: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pane {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tab {
+    /// None for an untitled buffer.
+    pub path: Option<PathBuf>,
+    /// (anchor, head) char offsets, primary first.
+    pub sels: Vec<(usize, usize)>,
+    pub scroll_y: f32,
+    /// The unsaved text (LF line ends), for dirty or untitled buffers; None means "read the file".
+    pub text: Option<String>,
+    /// Whether the text is written back with CRLF.
+    pub crlf: bool,
+    /// The file's modified time when the buffer last matched disk, so a later outside change
+    /// is still noticed after a restore.
+    pub mtime: Option<SystemTime>,
+}
+
+impl Session {
+    pub fn has_unsaved(&self) -> bool {
+        self.panes
+            .iter()
+            .flat_map(|p| &p.tabs)
+            .any(|t| t.text.is_some())
+    }
+
+    /// Fit to restore: clean tabs whose file is gone and repeated files are dropped, clean tabs
+    /// past `MAX_TABS` are dropped, empty panes go, and indices and selections are made valid.
+    pub fn sanitized(self) -> Self {
+        let unsaved = self
+            .panes
+            .iter()
+            .flat_map(|p| &p.tabs)
+            .filter(|t| t.text.is_some())
+            .count();
+        let mut clean_left = MAX_TABS.saturating_sub(unsaved);
+        let mut seen = std::collections::HashSet::new();
+        let mut panes = vec![];
+        let mut focused = 0;
+        for (pi, pane) in self.panes.into_iter().enumerate() {
+            let mut tabs = vec![];
+            let mut active = 0;
+            for (ti, mut t) in pane.tabs.into_iter().enumerate() {
+                let keep = match (&t.path, &t.text) {
+                    (_, Some(_)) => true,
+                    (Some(p), None) => p.is_file() && clean_left > 0,
+                    (None, None) => false,
+                };
+                // A path is claimed only by a tab that is kept.
+                if !keep
+                    || t.path
+                        .as_deref()
+                        .is_some_and(|p| !seen.insert(canonical(p)))
+                {
+                    continue;
+                }
+                if t.text.is_none() {
+                    clean_left -= 1;
+                }
+                if ti <= pane.active {
+                    active = tabs.len();
+                }
+                if t.sels.is_empty() {
+                    t.sels.push((0, 0));
+                }
+                if !(t.scroll_y >= 0. && t.scroll_y.is_finite()) {
+                    t.scroll_y = 0.;
+                }
+                tabs.push(t);
+            }
+            if tabs.is_empty() {
+                continue;
+            }
+            if pi <= self.focused {
+                focused = panes.len();
+            }
+            panes.push(Pane { tabs, active });
+        }
+        Session {
+            panes,
+            focused,
+            ..self
+        }
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Write `<dir>/Session.json` through a temp file and a rename, so a crash mid-write leaves the
+/// previous session intact.
+pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{SESSION_FILE}.tmp"));
+    let json = serde_json::to_vec(session).map_err(io::Error::other)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    io::Write::write_all(&mut f, &json)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, dir.join(SESSION_FILE))
+}
+
+/// The session in `dir`, or None if there is none or it can't be read or parsed.
+pub fn load(dir: &Path) -> Option<Session> {
+    let bytes = std::fs::read(dir.join(SESSION_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kiln-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn file_tab(p: &Path) -> Tab {
+        Tab {
+            path: Some(p.to_path_buf()),
+            sels: vec![(0, 0)],
+            ..Default::default()
+        }
+    }
+
+    fn unsaved(path: Option<&Path>, text: &str) -> Tab {
+        Tab {
+            path: path.map(Path::to_path_buf),
+            sels: vec![(1, 2)],
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_then_load_round_trips_everything_including_mtime() {
+        let d = tmp_dir("roundtrip");
+        let t = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let s = Session {
+            root: Some(d.clone()),
+            sidebar: false,
+            panes: vec![
+                Pane {
+                    tabs: vec![
+                        Tab {
+                            path: Some(d.join("a.txt")),
+                            sels: vec![(3, 5), (9, 9)],
+                            scroll_y: 120.5,
+                            text: Some("héllo\nworld".into()),
+                            crlf: true,
+                            mtime: Some(t),
+                        },
+                        unsaved(None, "untitled"),
+                    ],
+                    active: 1,
+                },
+                Pane {
+                    tabs: vec![file_tab(&d.join("b.txt"))],
+                    active: 0,
+                },
+            ],
+            focused: 1,
+        };
+        save(&d, &s).unwrap();
+        assert_eq!(load(&d), Some(s));
+        // No temp file is left behind.
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn save_replaces_an_older_session() {
+        let d = tmp_dir("replace");
+        save(&d, &Session::default()).unwrap();
+        let s = Session {
+            focused: 0,
+            sidebar: true,
+            ..Default::default()
+        };
+        save(&d, &s).unwrap();
+        assert_eq!(load(&d), Some(s));
+    }
+
+    #[test]
+    fn save_creates_the_config_folder() {
+        let d = tmp_dir("mkdir").join("kiln");
+        save(&d, &Session::default()).unwrap();
+        assert!(d.join(SESSION_FILE).is_file());
+    }
+
+    #[test]
+    fn load_gives_none_for_missing_or_broken_files() {
+        let d = tmp_dir("broken");
+        assert_eq!(load(&d), None);
+        std::fs::write(d.join(SESSION_FILE), "{ not json").unwrap();
+        assert_eq!(load(&d), None);
+        std::fs::write(d.join(SESSION_FILE), [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(load(&d), None);
+        std::fs::write(d.join(SESSION_FILE), r#"{"panes": 5}"#).unwrap();
+        assert_eq!(load(&d), None);
+    }
+
+    #[test]
+    fn has_unsaved_looks_for_any_tab_with_text() {
+        let d = tmp_dir("unsaved");
+        let mut s = Session {
+            panes: vec![Pane {
+                tabs: vec![file_tab(&d.join("a"))],
+                active: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(!s.has_unsaved());
+        s.panes.push(Pane {
+            tabs: vec![unsaved(None, "x")],
+            active: 0,
+        });
+        assert!(s.has_unsaved());
+    }
+
+    #[test]
+    fn sanitized_skips_missing_clean_files_but_keeps_missing_unsaved_ones() {
+        let d = tmp_dir("missing");
+        let here = d.join("here.txt");
+        std::fs::write(&here, "x").unwrap();
+        let gone = d.join("gone.txt");
+        let s = Session {
+            panes: vec![Pane {
+                tabs: vec![
+                    file_tab(&gone),
+                    file_tab(&here),
+                    unsaved(Some(&gone), "kept"),
+                    unsaved(None, "untitled"),
+                ],
+                active: 1,
+            }],
+            ..Default::default()
+        }
+        .sanitized();
+        let tabs = &s.panes[0].tabs;
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].path.as_deref(), Some(here.as_path()));
+        assert_eq!(tabs[1].text.as_deref(), Some("kept"));
+        assert_eq!(tabs[2].path, None);
+        // The active tab (here.txt) moved from 1 to 0 and is still the active one.
+        assert_eq!(s.panes[0].active, 0);
+    }
+
+    #[test]
+    fn sanitized_drops_repeated_files() {
+        let d = tmp_dir("dupes");
+        let a = d.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        let s = Session {
+            panes: vec![
+                Pane {
+                    tabs: vec![file_tab(&a)],
+                    active: 0,
+                },
+                Pane {
+                    tabs: vec![file_tab(&d.join(".").join("a.txt")), unsaved(None, "u")],
+                    active: 0,
+                },
+            ],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.panes[0].tabs.len(), 1);
+        assert_eq!(s.panes[1].tabs.len(), 1);
+        assert_eq!(s.panes[1].tabs[0].path, None);
+    }
+
+    #[test]
+    fn sanitized_removes_empty_panes_and_clamps_indices() {
+        let d = tmp_dir("empty");
+        let a = d.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        let s = Session {
+            panes: vec![
+                Pane {
+                    tabs: vec![file_tab(&d.join("gone"))],
+                    active: 0,
+                },
+                Pane {
+                    tabs: vec![],
+                    active: 3,
+                },
+                Pane {
+                    tabs: vec![file_tab(&a)],
+                    active: 7,
+                },
+            ],
+            focused: 9,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.panes.len(), 1);
+        assert_eq!(s.panes[0].active, 0);
+        assert_eq!(s.focused, 0);
+    }
+
+    #[test]
+    fn sanitized_keeps_the_focused_pane_when_an_earlier_one_goes() {
+        let d = tmp_dir("focus");
+        let a = d.join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        let s = Session {
+            panes: vec![
+                Pane {
+                    tabs: vec![file_tab(&d.join("gone"))],
+                    active: 0,
+                },
+                Pane {
+                    tabs: vec![unsaved(None, "u")],
+                    active: 0,
+                },
+                Pane {
+                    tabs: vec![file_tab(&a)],
+                    active: 0,
+                },
+            ],
+            focused: 2,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.panes.len(), 2);
+        assert_eq!(s.focused, 1);
+    }
+
+    #[test]
+    fn sanitized_of_nothing_restorable_has_no_panes() {
+        let s = Session {
+            panes: vec![Pane {
+                tabs: vec![file_tab(Path::new("/no/such/kiln/file"))],
+                active: 0,
+            }],
+            focused: 0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(s.panes.is_empty());
+        assert_eq!(s.focused, 0);
+    }
+
+    #[test]
+    fn sanitized_fixes_bad_selections_and_scroll() {
+        let mut t = unsaved(None, "x");
+        t.sels.clear();
+        t.scroll_y = f32::NAN;
+        let mut neg = unsaved(None, "y");
+        neg.scroll_y = -40.;
+        let s = Session {
+            panes: vec![Pane {
+                tabs: vec![t, neg],
+                active: 0,
+            }],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.panes[0].tabs[0].sels, vec![(0, 0)]);
+        assert_eq!(s.panes[0].tabs[0].scroll_y, 0.);
+        assert_eq!(s.panes[0].tabs[1].scroll_y, 0.);
+    }
+
+    #[test]
+    fn sanitized_caps_clean_tabs_but_never_drops_unsaved_ones() {
+        let d = tmp_dir("cap");
+        let mut tabs = vec![];
+        for i in 0..MAX_TABS + 50 {
+            let p = d.join(format!("{i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            tabs.push(file_tab(&p));
+        }
+        for _ in 0..10 {
+            tabs.push(unsaved(None, "u"));
+        }
+        let s = Session {
+            panes: vec![Pane { tabs, active: 0 }],
+            ..Default::default()
+        }
+        .sanitized();
+        let tabs = &s.panes[0].tabs;
+        assert_eq!(tabs.len(), MAX_TABS);
+        assert_eq!(tabs.iter().filter(|t| t.text.is_some()).count(), 10);
+    }
+}

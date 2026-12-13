@@ -18,6 +18,7 @@ mod plugin_glue;
 mod plugins;
 mod scroll;
 mod search;
+mod session;
 mod settings;
 mod sidebar;
 mod symbols;
@@ -28,6 +29,7 @@ mod workspace;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
+use session::Session;
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 use workspace::Workspace;
 
@@ -39,6 +41,16 @@ fn main() {
         let plugin_errors = plugin_glue::load(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
+        // Hot exit: a plain launch restores the last session. A session this run doesn't
+        // restore keeps any unsaved text it holds: this run then asks on close as without hot exit.
+        let dir = cx
+            .try_global::<settings::Config>()
+            .and_then(|c| c.dir.clone());
+        let stored = dir.as_deref().and_then(session::load);
+        let restore = settings::get(cx).hot_exit && path.is_none();
+        let owns_session = restore || !stored.as_ref().is_some_and(Session::has_unsaved);
+        let session = stored.filter(|_| restore).map(Session::sanitized);
+
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
@@ -46,18 +58,30 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let ws = cx.new(|cx| Workspace::new(path, window, cx));
+                let ws = cx.new(|cx| Workspace::new(path, session, window, cx));
                 let errors: Vec<String> = config_errors.into_iter().chain(plugin_errors).collect();
                 if !errors.is_empty() {
                     ws.update(cx, |ws, cx| ws.set_status(errors.join(" | "), cx));
                 }
 
-                // Ask before closing with unsaved changes.
+                // Save the session and close, or ask before closing with unsaved changes.
                 let confirmed = Rc::new(Cell::new(false));
                 let w = ws.clone();
                 window.on_window_should_close(cx, move |window, cx| {
                     if confirmed.get() {
                         return true;
+                    }
+                    if owns_session
+                        && settings::get(cx).hot_exit
+                        && let Some(dir) = &dir
+                    {
+                        let s = w.read(cx).session(cx);
+                        match session::save(dir, &s) {
+                            Ok(()) => return true,
+                            Err(e) => w.update(cx, |w, cx| {
+                                w.set_status(format!("Could not save the session: {e}"), cx)
+                            }),
+                        }
                     }
                     let Some(rx) = w.update(cx, |w, cx| w.ask_close(window, cx)) else {
                         return true;

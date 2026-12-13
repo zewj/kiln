@@ -13,6 +13,17 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct SavedSelections(Vec<Selection>);
 
+impl SavedSelections {
+    /// Primary first; must not be empty.
+    pub fn new(sels: Vec<Selection>) -> Self {
+        Self(sels)
+    }
+
+    pub fn as_slice(&self) -> &[Selection] {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Selection {
     pub anchor: usize,
@@ -137,6 +148,22 @@ impl Buffer {
             crlf,
             ..Default::default()
         }
+    }
+
+    /// Unsaved text put back by a session restore: dirty until saved, even after undo.
+    pub fn unsaved(
+        text: &str,
+        path: Option<PathBuf>,
+        crlf: bool,
+        disk_mtime: Option<std::time::SystemTime>,
+    ) -> Self {
+        let mut buf = Self::from_str(text);
+        buf.path = path;
+        buf.crlf = crlf;
+        buf.disk_mtime = disk_mtime;
+        buf.saved_lost = true;
+        buf.update_dirty();
+        buf
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -2092,6 +2119,21 @@ mod tests {
         let mut b = buf(text, text.chars().count());
         b.path = Some(p.clone());
         (b, p)
+    }
+
+    #[test]
+    fn unsaved_buffer_stays_dirty_through_edit_and_undo() {
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let mut b = Buffer::unsaved("a\nb", Some(PathBuf::from("x.txt")), true, Some(t));
+        assert!(b.dirty);
+        assert_eq!(b.text(), "a\nb");
+        assert!(b.crlf);
+        assert_eq!(b.disk_mtime, Some(t));
+        b.insert("z");
+        b.undo();
+        assert!(b.dirty);
+        let b = Buffer::unsaved("a\r\nb", None, false, None);
+        assert_eq!((b.text().as_str(), b.crlf), ("a\nb", false));
     }
 
     #[test]

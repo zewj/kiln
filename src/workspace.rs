@@ -1,6 +1,6 @@
 //! The window's root view: owns the open editors, the window title and the pickers.
 
-use crate::buffer::{Buffer, Selection};
+use crate::buffer::{Buffer, SavedSelections, Selection};
 use crate::editor::{
     ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
 };
@@ -10,6 +10,7 @@ use crate::findinfiles::{self, Generation, Hit};
 use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
 use crate::search::{self, Query};
+use crate::session::{self, Session};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::symbols::{self, Symbol};
 use crate::tabbar::{TabInfo, tab_bar};
@@ -180,12 +181,23 @@ pub struct Workspace {
 const CLOSED_LIMIT: usize = 50;
 
 impl Workspace {
-    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let root = path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
+    /// A window on `path` (or an untitled file), or on a restored `session` (already sanitized).
+    pub fn new(
+        path: Option<PathBuf>,
+        session: Option<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = session
+            .as_ref()
+            .and_then(|s| s.root.clone())
+            .filter(|r| r.is_dir())
+            .or_else(|| {
+                path.as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let palette_focus = cx.focus_handle();
@@ -222,7 +234,9 @@ impl Workspace {
             find,
             show_find: false,
             sidebar,
-            show_sidebar: crate::settings::get(cx).sidebar,
+            show_sidebar: session
+                .as_ref()
+                .map_or(crate::settings::get(cx).sidebar, |s| s.sidebar),
             root,
             panes: Panes::new(Tabs::default()),
             divider_drag: None,
@@ -233,10 +247,89 @@ impl Workspace {
             fif: Generation::default(),
             closed: Vec::new(),
         };
-        let editor = cx.new(|cx| Editor::new(path, cx));
-        ws.add(editor.clone(), window, cx);
-        crate::plugin_glue::opened(&editor, cx);
+        if let Some(s) = session {
+            ws.restore(s, window, cx);
+        }
+        if ws.tabs().items().is_empty() {
+            let editor = cx.new(|cx| Editor::new(path, cx));
+            ws.add(editor.clone(), window, cx);
+            crate::plugin_glue::opened(&editor, cx);
+        }
         ws
+    }
+
+    /// Reopen a session's panes and tabs into a fresh workspace. Tabs that fail to open are
+    /// skipped, and so are panes left with none.
+    fn restore(&mut self, s: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let mut focus = None;
+        for (pi, pane) in s.panes.into_iter().enumerate() {
+            let eds: Vec<(bool, Entity<Editor>)> = pane
+                .tabs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, t)| Some((i == pane.active, restore_tab(t, cx)?)))
+                .collect();
+            if eds.is_empty() {
+                continue;
+            }
+            if !self.tabs().items().is_empty() {
+                // No width limit: a narrow window must not merge the saved panes.
+                self.panes.split(Tabs::default(), f32::INFINITY);
+            }
+            // `open` activates each tab it adds, so pick the active one after the loop.
+            let mut active_tab = None;
+            for (active, ed) in eds {
+                self.watch(&ed, window, cx);
+                let i = self.panes.focused_item_mut().open(ed, |_| false);
+                active_tab = active_tab.or(active.then_some(i));
+            }
+            if let Some(i) = active_tab {
+                self.panes.focused_item_mut().set_active(i);
+            }
+            if pi <= s.focused {
+                focus = Some(self.panes.focused());
+            }
+        }
+        if self.tabs().items().is_empty() {
+            return;
+        }
+        self.panes.focus(focus.unwrap_or(0));
+        let i = self.tabs().active().unwrap_or(0);
+        self.activate(i, window, cx);
+    }
+
+    /// What this window has open, for hot exit. Clean untitled tabs are left out.
+    pub fn session(&self, cx: &gpui::App) -> Session {
+        let panes = self.panes.items().iter().map(|tabs| {
+            let mut out = session::Pane::default();
+            for (i, e) in tabs.items().iter().enumerate() {
+                let ed = e.read(cx);
+                let (path, dirty, b) = (ed.path(), ed.is_dirty(), ed.buffer());
+                if path.is_none() && !dirty {
+                    continue;
+                }
+                if tabs.active().is_some_and(|a| i <= a) {
+                    out.active = out.tabs.len();
+                }
+                let view = ed.view_state();
+                let (sels, scroll_y) = view.parts();
+                out.tabs.push(session::Tab {
+                    path: path.map(Path::to_path_buf),
+                    sels: sels.as_slice().iter().map(|s| (s.anchor, s.head)).collect(),
+                    scroll_y,
+                    text: dirty.then(|| b.rope().to_string()),
+                    crlf: b.crlf,
+                    mtime: b.disk_mtime,
+                });
+            }
+            out
+        });
+        Session {
+            root: Some(self.root.clone()),
+            sidebar: self.show_sidebar,
+            panes: panes.collect(),
+            focused: self.panes.focused(),
+        }
     }
 
     fn active_editor(&self) -> &Entity<Editor> {
@@ -265,8 +358,14 @@ impl Workspace {
     }
 
     fn add(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch(&editor, window, cx);
+        self.place(editor, window, cx);
+    }
+
+    /// Hook a new editor up to the workspace (redraws, duplicate-path check, pane focus).
+    fn watch(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         // Redraw (title, tabs) whenever an editor changes.
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.observe(editor, |_, _, cx| cx.notify()).detach();
         let (ws, me) = (cx.entity().downgrade(), editor.entity_id());
         editor.update(cx, |ed, _| {
             ed.path_taken = Some(std::rc::Rc::new(move |path, cx| {
@@ -294,7 +393,6 @@ impl Workspace {
             })
         })
         .detach();
-        self.place(editor, window, cx);
     }
 
     /// Put an already-subscribed editor into the focused pane and show it.
@@ -1460,6 +1558,26 @@ impl Workspace {
             })
         });
     }
+}
+
+/// An editor for a session tab: its unsaved text as a dirty buffer, else the file from disk.
+/// None if there is neither or the file can't be read.
+fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
+    let buffer = match (t.text, &t.path) {
+        (Some(text), _) => Buffer::unsaved(&text, t.path, t.crlf, t.mtime),
+        (None, Some(p)) => Buffer::open(p).ok()?,
+        (None, None) => return None,
+    };
+    let sels = t
+        .sels
+        .iter()
+        .map(|&(anchor, head)| Selection { anchor, head });
+    let view = ViewState::from_parts(SavedSelections::new(sels.collect()), t.scroll_y);
+    Some(cx.new(|cx| {
+        let mut ed = Editor::with_buffer(buffer, cx);
+        ed.restore_view(&view, cx);
+        ed
+    }))
 }
 
 /// Same file, whatever spelling the path was opened with.

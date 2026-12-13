@@ -274,6 +274,22 @@ pub(crate) struct ViewState {
     scroll_x: f32,
 }
 
+impl ViewState {
+    /// Selections (primary first, not empty) and scroll, as a session stores them.
+    pub(crate) fn from_parts(sels: SavedSelections, scroll_y: f32) -> Self {
+        // The session keeps no horizontal scroll; the caret reveal sets it on the first frame.
+        Self {
+            sels,
+            scroll_y,
+            scroll_x: 0.,
+        }
+    }
+
+    pub(crate) fn parts(&self) -> (&SavedSelections, f32) {
+        (&self.sels, self.scroll_y)
+    }
+}
+
 impl Editor {
     pub fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut status = None;
