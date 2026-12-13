@@ -74,6 +74,21 @@ actions!(
         SplitIntoLines,
         JoinLines,
         ToggleComment,
+        DeleteWordLeft,
+        DeleteWordRight,
+        InsertLineAfter,
+        InsertLineBefore,
+        DeleteToLineEnd,
+        DeleteToLineStart,
+        UpperCase,
+        LowerCase,
+        SortLines,
+        GoToBracket,
+        ExpandSelectionToBrackets,
+        ExpandSelectionToIndentation,
+        SelectAllOccurrences,
+        SkipOccurrence,
+        SoftUndo,
     ]
 );
 
@@ -133,6 +148,22 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-shift-l", SplitIntoLines, c),
         K::new("ctrl-j", JoinLines, c),
         K::new("ctrl-/", ToggleComment, c),
+        K::new("ctrl-backspace", DeleteWordLeft, c),
+        K::new("ctrl-delete", DeleteWordRight, c),
+        K::new("ctrl-enter", InsertLineAfter, c),
+        K::new("ctrl-shift-enter", InsertLineBefore, c),
+        K::new("shift-tab", Outdent, c),
+        K::new("ctrl-k ctrl-k", DeleteToLineEnd, c),
+        K::new("ctrl-k ctrl-backspace", DeleteToLineStart, c),
+        K::new("ctrl-k ctrl-u", UpperCase, c),
+        K::new("ctrl-k ctrl-l", LowerCase, c),
+        K::new("f9", SortLines, c),
+        K::new("ctrl-m", GoToBracket, c),
+        K::new("ctrl-shift-m", ExpandSelectionToBrackets, c),
+        K::new("ctrl-shift-j", ExpandSelectionToIndentation, c),
+        K::new("alt-f3", SelectAllOccurrences, c),
+        K::new("ctrl-k ctrl-d", SkipOccurrence, c),
+        K::new("ctrl-u", SoftUndo, c),
     ]
 }
 
@@ -311,7 +342,7 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
-        f(&mut self.buffer);
+        self.buffer.tracked(f);
         self.marked = None;
         self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
@@ -445,23 +476,24 @@ impl Editor {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         let at = self.index_for_point(ev.position);
-        match ev.click_count {
-            2 => self.buffer.select_word_at(at),
+        let plain = ev.click_count < 2 && !ev.modifiers.control;
+        self.buffer.tracked(|b| match ev.click_count {
+            2 => b.select_word_at(at),
             n if n >= 3 => {
-                let line = self.buffer.line_of(at);
-                let end = (self.buffer.line_end(line) + 1).min(self.buffer.len_chars());
-                self.buffer.set_selection(Selection {
-                    anchor: self.buffer.line_start(line),
+                let line = b.line_of(at);
+                let end = (b.line_end(line) + 1).min(b.len_chars());
+                b.set_selection(Selection {
+                    anchor: b.line_start(line),
                     head: end,
                 });
             }
-            _ if ev.modifiers.control => self.buffer.add_cursor(at),
+            _ if ev.modifiers.control => b.add_cursor(at),
             _ => {
-                self.buffer.collapse();
-                self.buffer.move_to(at, ev.modifiers.shift);
-                self.selecting = true;
+                b.collapse();
+                b.move_to(at, ev.modifiers.shift);
             }
-        }
+        });
+        self.selecting |= plain;
         self.marked = None;
         cx.notify();
     }
@@ -740,7 +772,25 @@ impl Render for Editor {
             MoveLineUp => |b| b.move_lines(true), MoveLineDown => |b| b.move_lines(false),
             SelectLine => |b| b.select_lines(), SplitIntoLines => |b| b.split_into_lines(),
             Indent => |b| b.indent(), Outdent => |b| b.outdent(), JoinLines => |b| b.join_lines(),
+            DeleteWordLeft => |b| b.delete_word_left(), DeleteWordRight => |b| b.delete_word_right(),
+            InsertLineAfter => |b| b.insert_line_after(), InsertLineBefore => |b| b.insert_line_before(),
+            DeleteToLineEnd => |b| b.delete_to_line_end(),
+            DeleteToLineStart => |b| b.delete_to_line_start(),
+            UpperCase => |b| b.upper_case(), LowerCase => |b| b.lower_case(),
+            SortLines => |b| b.sort_lines(), SkipOccurrence => |b| b.skip_occurrence(),
+            ExpandSelectionToBrackets => |b| b.select_brackets(),
+            ExpandSelectionToIndentation => |b| b.expand_to_indent(),
+            SelectAllOccurrences => |b| b.select_all_occurrences(),
         );
+        let el = el
+            .on_action(
+                cx.listener(|this, _: &GoToBracket, _, cx| this.jump(cx, Buffer::goto_bracket)),
+            )
+            .on_action(cx.listener(|this, _: &SoftUndo, _, cx| {
+                // Outside `act`'s tracking, or the restore would itself be recorded.
+                this.buffer.soft_undo();
+                this.act(cx, |_| {})
+            }));
 
         el.child(
             div()

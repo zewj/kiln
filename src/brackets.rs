@@ -58,6 +58,26 @@ pub fn matching(rope: &Rope, pos: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The innermost bracket pair (open, close) with `open < range.start` and `close >= range.end`.
+pub fn enclosing(rope: &Rope, range: std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let back = rope.chars_at(range.start).reversed().take(SCAN_LIMIT);
+    for (k, c) in back.enumerate() {
+        match pair_of(c) {
+            Some((.., false)) => depth += 1,
+            Some((.., true)) if depth > 0 => depth -= 1,
+            Some((.., true)) => {
+                let open = range.start - 1 - k;
+                if let Some((_, close)) = matching(rope, open).filter(|m| m.1 >= range.end) {
+                    return Some((open, close));
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}')
 }
@@ -122,6 +142,18 @@ mod tests {
         assert_eq!(matching(&t, 12), Some((12, 1)));
         assert_eq!(matching(&t, 13), Some((12, 1))); // after last char
         assert_eq!(matching(&t, 9), Some((9, 11)));
+    }
+
+    #[test]
+    fn enclosing_finds_innermost_pair_around_range() {
+        let t = r("a(b[c]{d}(e))");
+        assert_eq!(enclosing(&t, 2..2), Some((1, 12)));
+        assert_eq!(enclosing(&t, 4..5), Some((3, 5)));
+        assert_eq!(enclosing(&t, 3..6), Some((1, 12)));
+        assert_eq!(enclosing(&t, 2..12), Some((1, 12)));
+        assert_eq!(enclosing(&t, 1..13), None);
+        assert_eq!(enclosing(&t, 0..0), None);
+        assert_eq!(enclosing(&r("(x"), 1..1), None);
     }
 
     #[test]

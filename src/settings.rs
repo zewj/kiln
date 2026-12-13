@@ -822,6 +822,7 @@ mod tests {
             ("ctrl-shift-+", "settings::ZoomIn"),
             ("ctrl--", "settings::ZoomOut"),
             ("ctrl-0", "settings::ZoomReset"),
+            ("alt-f3", "editor::SelectAllOccurrences"),
         ] {
             let input = [gpui::Keystroke::parse(keys).unwrap()];
             let (found, _) = keymap.bindings_for_input(&input, &stack);
