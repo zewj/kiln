@@ -161,6 +161,11 @@ fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// Whether black reads better on `c` than white does (luminance over about 0.179).
+fn is_light(c: Color) -> bool {
+    contrast(c, BLACK) > contrast(c, WHITE)
+}
+
 /// `fg`, moved towards `to` just far enough to read at 4.5:1 on every one of `bgs`.
 fn readable(fg: Color, to: Color, bgs: &[Color]) -> Color {
     (0..=20)
@@ -172,7 +177,7 @@ fn readable(fg: Color, to: Color, bgs: &[Color]) -> Color {
 /// The window colours for a theme whose editor colours `complete_colours` has filled in.
 pub fn derive_ui(s: &ThemeSettings) -> Ui {
     let bg = over(s.background.unwrap_or(BLACK), BLACK);
-    let light = luminance(bg) > 0.25;
+    let light = is_light(bg);
     let (shade, ink) = if light { (0.05, BLACK) } else { (0.22, WHITE) };
     let chrome = mix(bg, BLACK, shade);
     let bar = mix(bg, BLACK, shade * 1.8);
@@ -308,21 +313,29 @@ impl std::ops::Deref for CurrentTheme {
     }
 }
 
-/// Fill the editor colours a theme leaves out from its background and foreground (each
-/// defaulting to kiln's dark ones), so light themes get light fallbacks.
+/// Fill the editor colours a theme leaves out from its background and foreground, so light
+/// themes get light fallbacks. A missing background or foreground is picked to suit the one
+/// that is there; with neither, kiln's dark pair.
 fn complete_colours(s: &mut ThemeSettings) {
-    let bg = *s.background.get_or_insert(Color {
+    let grey = |v: u8| Color {
+        r: v,
+        g: v,
+        b: v,
+        a: 255,
+    };
+    let dark_bg = Color {
         r: 0x1e,
         g: 0x1f,
         b: 0x22,
         a: 255,
+    };
+    let bg = *s.background.get_or_insert(match s.foreground {
+        Some(fg) if !is_light(fg) => grey(0xfa),
+        _ => dark_bg,
     });
-    let fg = *s.foreground.get_or_insert(Color {
-        r: 0xd4,
-        g: 0xd4,
-        b: 0xd4,
-        a: 255,
-    });
+    let fg = *s
+        .foreground
+        .get_or_insert(if is_light(bg) { grey(0x10) } else { grey(0xd4) });
     let mix = |t: f32| {
         let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
         Color {
@@ -908,6 +921,45 @@ fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope, theme: &Th
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 7: a user scheme whose background is mid-grey (luminance 0.18..0.25) is called
+    /// dark, so window text is pushed to white, which can't reach 4.5:1 there (black can).
+    #[test]
+    fn review7_mid_grey_user_scheme_gets_readable_window_text() {
+        let mut s = ThemeSettings {
+            background: Some(Color {
+                r: 0x80,
+                g: 0x80,
+                b: 0x80,
+                a: 255,
+            }),
+            ..Default::default()
+        };
+        complete_colours(&mut s);
+        let ui = derive_ui(&s);
+        let c = contrast(ui.fg, ui.bg);
+        assert!(c >= 4.5, "fg/bg {c:.2}");
+    }
+
+    /// Review 7: a light user .tmTheme without `foreground` gets kiln's light-grey text, and a
+    /// dark-text one without `background` gets kiln's dark background: unreadable either way.
+    #[test]
+    fn review7_user_scheme_missing_one_colour_stays_readable() {
+        let mut light = ThemeSettings {
+            background: Some(Color::WHITE),
+            ..Default::default()
+        };
+        complete_colours(&mut light);
+        let c = contrast(light.foreground.unwrap(), light.background.unwrap());
+        assert!(c >= 4.5, "light scheme, no foreground: {c:.2}");
+        let mut dark_ink = ThemeSettings {
+            foreground: Some(Color::BLACK),
+            ..Default::default()
+        };
+        complete_colours(&mut dark_ink);
+        let c = contrast(dark_ink.foreground.unwrap(), dark_ink.background.unwrap());
+        assert!(c >= 4.5, "black text, no background: {c:.2}");
+    }
 
     fn hl(name: &str, text: &str) -> (Highlighter, Buffer) {
         let b = Buffer::from_str(text);
