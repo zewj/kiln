@@ -2666,6 +2666,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_undo_joins_multi_cursor_steps() {
+        let text = "one\ntwo\nthree\nfour\n";
+        let mut b = Buffer::from_str(text);
+        b.select_ranges(&[1..1, 5..5, 13..13]);
+        let mark = b.undo_mark();
+        for t in ["a", " ", "b", "\n", "c"] {
+            b.type_text(t);
+        }
+        b.backspace();
+        let typed = b.rope().to_string();
+        b.group_undo(mark);
+        assert_eq!(b.rope().to_string(), typed);
+        b.undo();
+        assert_eq!(b.rope().to_string(), text);
+        b.redo();
+        assert_eq!(b.rope().to_string(), typed);
+    }
+
+    #[test]
     fn odd_breaks_follow_edits() {
         let mut b = Buffer::from_str("ab\ncd");
         assert!(!b.odd_breaks());
