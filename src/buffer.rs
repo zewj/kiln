@@ -346,6 +346,10 @@ pub struct Prefs {
     /// `auto_match_enabled`.
     pub auto_match: bool,
     pub words: WordSeps,
+    /// `auto_indent`: Enter keeps the line's indentation.
+    pub auto_indent: bool,
+    /// `smart_indent`: Enter after an opening bracket indents one level more.
+    pub smart_indent: bool,
 }
 
 impl Default for Prefs {
@@ -353,6 +357,8 @@ impl Default for Prefs {
         Self {
             auto_match: true,
             words: WordSeps::default(),
+            auto_indent: true,
+            smart_indent: true,
         }
     }
 }
@@ -909,8 +915,16 @@ impl Buffer {
 
     /// Text Enter puts in place of `r`, and the caret's offset in it: the line's indent,
     /// one unit more after an opening bracket, and a closer right after it on its own line.
+    /// Without `prefs.smart_indent` just the indent; without `prefs.auto_indent` nothing.
     fn line_break(&self, r: Range<usize>) -> (String, usize) {
+        if !self.prefs.auto_indent {
+            return ("\n".into(), 1);
+        }
         let indent = self.indent_of(self.line_of(r.start));
+        if !self.prefs.smart_indent {
+            let n = 1 + indent.chars().count();
+            return (format!("\n{indent}"), n);
+        }
         let unit = self.unit_for(&indent);
         let unit = unit.as_str();
         let prev = r.start.checked_sub(1).and_then(|i| self.rope.get_char(i));
@@ -925,6 +939,18 @@ impl Buffer {
         };
         let n = text.chars().count();
         (text, n)
+    }
+
+    /// Whether Shift+Tab unindents when `shift_tab_unindent` is off, as in Sublime: a caret or
+    /// selection head in its line's indentation, or a selection over several lines.
+    pub fn shift_tab_unindents(&self) -> bool {
+        self.all().iter().any(|s| {
+            let r = s.range();
+            let line = self.line_of(s.head);
+            self.line_of(r.start) != self.line_of(r.end)
+                || (self.rope.slice(self.line_start(line)..s.head).chars())
+                    .all(|c| c == ' ' || c == '\t')
+        })
     }
 
     /// Enter at each cursor, auto-indenting (see `line_break`).
@@ -960,7 +986,10 @@ impl Buffer {
                     let (t, off) = self.line_break(end..end);
                     (end..end, t, off)
                 } else {
-                    let indent = self.indent_of(l);
+                    let indent = match self.prefs.auto_indent {
+                        true => self.indent_of(l),
+                        false => String::new(),
+                    };
                     let n = indent.chars().count();
                     let start = self.line_start(l);
                     (start..start, indent + "\n", n)
@@ -4133,6 +4162,37 @@ mod tests {
         assert_eq!(b.text(), "\tf(\n\t\t");
         let b = one_step(buf("(]", 1), Buffer::newline);
         assert_eq!(b.text(), "(\n    ]");
+    }
+
+    #[test]
+    fn newline_without_smart_indent_only_keeps_the_indent() {
+        let mut b = buf("    fn x() {}", 12);
+        b.prefs.smart_indent = false;
+        let b = one_step(b, Buffer::newline);
+        assert_eq!((b.text(), b.sel), ("    fn x() {\n    }".into(), c(17)));
+    }
+
+    #[test]
+    fn newline_without_auto_indent_starts_at_column_zero() {
+        let mut b = buf("    fn x() {", 12);
+        b.prefs.auto_indent = false;
+        let b = one_step(b, Buffer::newline);
+        assert_eq!(b.text(), "    fn x() {\n");
+        let mut b = buf("  x {}", 5);
+        b.prefs.auto_indent = false;
+        assert_eq!(one_step(b, Buffer::newline).text(), "  x {\n}");
+        let mut b = buf("  ab", 3);
+        b.prefs.auto_indent = false;
+        assert_eq!(one_step(b, Buffer::insert_line_before).text(), "\n  ab");
+    }
+
+    #[test]
+    fn shift_tab_unindents_in_indentation_or_over_lines() {
+        assert!(buf("    ab", 2).shift_tab_unindents());
+        assert!(buf("    ab", 4).shift_tab_unindents());
+        assert!(!buf("    ab", 5).shift_tab_unindents());
+        assert!(multi("ab\ncd", &[s(1, 4)], 4).shift_tab_unindents());
+        assert!(!multi("abcd", &[s(1, 3)], 3).shift_tab_unindents());
     }
 
     #[test]

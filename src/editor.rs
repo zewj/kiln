@@ -80,6 +80,8 @@ actions!(
         SelectLine,
         Indent,
         Outdent,
+        /// Shift+Tab: unindent, or with `shift_tab_unindent` off maybe insert a tab.
+        ShiftTab,
         SplitIntoLines,
         JoinLines,
         ToggleComment,
@@ -203,7 +205,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-delete", DeleteWordRight, c),
         K::new("ctrl-enter", InsertLineAfter, c),
         K::new("ctrl-shift-enter", InsertLineBefore, c),
-        K::new("shift-tab", Outdent, c),
+        K::new("shift-tab", ShiftTab, c),
         K::new("ctrl-k ctrl-k", DeleteToLineEnd, c),
         K::new("ctrl-k ctrl-backspace", DeleteToLineStart, c),
         K::new("ctrl-k ctrl-u", UpperCase, c),
@@ -877,9 +879,14 @@ impl Editor {
             Some(p) => {
                 let mut b = Buffer::default();
                 b.path = Some(p);
+                b.crlf = crate::settings::get(cx).default_line_ending.crlf();
                 b
             }
-            None => Buffer::default(),
+            None => {
+                let mut b = Buffer::default();
+                b.crlf = crate::settings::get(cx).default_line_ending.crlf();
+                b
+            }
         };
         let mut ed = Self::with_buffer(buffer, cx);
         ed.status = status;
@@ -951,8 +958,10 @@ impl Editor {
 
     /// Copy the settings buffer edits read into the buffer; new word separators re-index words.
     fn sync_prefs(&mut self, cx: &mut Context<Self>) {
-        let s = crate::settings::get(cx);
+        let s = self.view_prefs(cx);
         self.buffer.prefs.auto_match = s.auto_match_enabled;
+        self.buffer.prefs.auto_indent = s.auto_indent;
+        self.buffer.prefs.smart_indent = s.smart_indent;
         if self.buffer.prefs.words.src() != s.word_separators {
             self.buffer.prefs.words = crate::buffer::WordSeps::new(&s.word_separators);
             self.index_words(false, cx);
@@ -1182,7 +1191,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.end_snippet();
-        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        let unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         let name = (self.path().and_then(|p| p.file_name()))
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let mut s = None;
@@ -1236,7 +1245,7 @@ impl Editor {
         if let Some((s, ranges)) = crate::snippets::trigger_at(&self.buffer, &snips) {
             return self.expand_snippet(&s.content, ranges, false, cx);
         }
-        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        let unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         self.act(cx, |b| b.insert(&unit))
     }
 
@@ -1253,14 +1262,14 @@ impl Editor {
 
     fn wrapping(&self, cx: &App) -> bool {
         self.wrap_on
-            .unwrap_or_else(|| crate::settings::get(cx).word_wrap)
+            .unwrap_or_else(|| self.view_prefs(cx).word_wrap)
     }
 
     // ---- Spell check (logic in spell.rs) ----
 
     fn spell_enabled(&self, cx: &App) -> bool {
         self.spell_on
-            .unwrap_or_else(|| crate::settings::get(cx).spell_check)
+            .unwrap_or_else(|| self.view_prefs(cx).spell_check)
     }
 
     fn spell_mode(&self) -> crate::spell::Mode {
@@ -1405,7 +1414,7 @@ impl Editor {
     /// Change the folds with `f`, which returns the lowest header it folded or unfolded,
     /// keeping the top line of the view in place.
     fn refold(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self) -> Option<usize>) {
-        self.tab = self.buffer.indent_style(crate::settings::get(cx)).1;
+        self.tab = self.buffer.indent_style(self.view_prefs(cx)).1;
         self.sync_edits();
         if self.folds.is_empty() {
             self.folds.set_lines(self.buffer.len_lines());
@@ -1728,6 +1737,12 @@ impl Editor {
         self.highlighter.forced_syntax()
     }
 
+    /// Settings for this view: its syntax file's over the global ones. Read only the per-view
+    /// keys (`settings::SYNTAX_KEYS`) from it.
+    fn view_prefs<'a>(&self, cx: &'a App) -> &'a crate::settings::Settings {
+        crate::settings::for_syntax(cx, self.highlighter.syntax_name())
+    }
+
     pub fn syntax_name(&self) -> &'static str {
         self.highlighter.syntax_name()
     }
@@ -1742,7 +1757,7 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
-        self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        self.buffer.indent_unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         self.buffer.tracked(f);
         self.sync_snippet();
         self.marked = None;
@@ -1803,7 +1818,7 @@ impl Editor {
     ) {
         self.wrap_on = wrap;
         self.pending_top = top;
-        let (b, tab) = (&self.buffer, crate::settings::get(cx).tab_size);
+        let (b, tab) = (&self.buffer, self.view_prefs(cx).tab_size);
         self.tab = tab;
         self.folds.set_lines(b.len_lines());
         let regions = headers
@@ -2259,7 +2274,7 @@ impl Editor {
     /// Apply the trim / final newline save settings as one undoable edit, keeping selections.
     /// Done on the buffer rather than on the written bytes, so the file and the view agree.
     fn tidy_for_save(&mut self, cx: &App) {
-        let s = crate::settings::get(cx);
+        let s = self.view_prefs(cx);
         let edits = crate::settings::save_edits(
             &self.buffer.rope().to_string(),
             s.trim_trailing_white_space_on_save,
@@ -2364,19 +2379,19 @@ impl Render for Editor {
             Some(mode) => format!("{mode}   {status_left}").into(),
             None => status_left,
         };
-        let (spaces, tab_size) = self.buffer.indent_style(font);
-        let server = crate::lsp::status(cx.entity_id(), cx).map_or(String::new(), |s| s + "   ");
-        let branch = (self.buffer.path.as_deref())
-            .and_then(|p| crate::git::label(p, cx))
-            .map_or(String::new(), |b| format!("{b}   "));
-        let status_right = format!(
-            "{branch}{server}{}   {}   {}: {}   {}",
-            self.buffer.line_ending_name(),
-            self.buffer.encoding.name(),
-            if spaces { "Spaces" } else { "Tab Size" },
-            tab_size,
-            self.highlighter.syntax_name(),
-        );
+        let (spaces, tab_size) = self.buffer.indent_style(self.view_prefs(cx));
+        let server = crate::lsp::status(cx.entity_id(), cx);
+        let branch = (self.buffer.path.as_deref()).and_then(|p| crate::git::label(p, cx));
+        let indent = format!("{}: {tab_size}", if spaces { "Spaces" } else { "Tab Size" });
+        let status_right = status_right(&[
+            branch.as_deref(),
+            server.as_deref(),
+            font.show_line_endings
+                .then(|| self.buffer.line_ending_name()),
+            font.show_encoding.then(|| self.buffer.encoding.name()),
+            Some(&indent),
+            Some(self.highlighter.syntax_name()),
+        ]);
 
         let (family, size) = (font.font_family.clone(), font.font_size);
         let lh = font.line_height + font.line_padding_top + font.line_padding_bottom;
@@ -2403,6 +2418,17 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Outdent, _, cx| {
                 if !this.snippet_step(false, cx) {
                     this.act(cx, Buffer::outdent)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShiftTab, _, cx| {
+                if this.snippet_step(false, cx) {
+                } else if this.view_prefs(cx).shift_tab_unindent
+                    || this.buffer.shift_tab_unindents()
+                {
+                    this.act(cx, Buffer::outdent)
+                } else {
+                    let unit = this.buffer.indent_unit_for(this.view_prefs(cx));
+                    this.act(cx, |b| b.insert(&unit))
                 }
             }))
             .on_action(
@@ -2625,7 +2651,7 @@ impl Render for Editor {
                 this.jump(cx, |b| b.goto_bookmark(false))
             }))
             .on_action(cx.listener(|this, _: &WrapParagraphAtRuler, _, cx| {
-                let width = crate::commands2::wrap_paragraph_width(crate::settings::get(cx));
+                let width = crate::commands2::wrap_paragraph_width(this.view_prefs(cx));
                 this.act(cx, |b| b.wrap_paragraph(width))
             }))
             .on_action(
@@ -2803,7 +2829,7 @@ impl EntityInputHandler for Editor {
             // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
             let was_open = open.is_some();
             if is_word_text(&text, &self.buffer.prefs.words)
-                && (was_open || crate::settings::get(cx).auto_complete)
+                && (was_open || self.view_prefs(cx).auto_complete)
             {
                 self.completion = open;
                 self.request_completions(was_open, cx);
@@ -3040,6 +3066,7 @@ impl Element for TextArea {
             )
             .width;
         let prefs = crate::settings::get(cx);
+        let view = crate::settings::for_syntax(cx, self.editor.read(cx).syntax_name());
         let (gutter_on, numbers_on) = (prefs.gutter, prefs.gutter && prefs.line_numbers);
         // Line numbers, then the fold arrow column, then a gap; with no gutter, a margin.
         let gutter_w = match (gutter_on, numbers_on) {
@@ -3054,20 +3081,18 @@ impl Element for TextArea {
         let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
         let caret_w = px(1. + prefs.caret_extra_width);
         let (match_brackets, match_selection) = (prefs.match_brackets, prefs.match_selection);
-        let white_space = prefs.draw_white_space;
+        let white_space = view.draw_white_space;
         let past_end = prefs.scroll_past_end;
         let space_w = digit_w / digits as f32;
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
-        let tab_size = (self.editor.read(cx).buffer)
-            .indent_style(crate::settings::get(cx))
-            .1;
+        let tab_size = (self.editor.read(cx).buffer).indent_style(view).1;
         let want_wrap = self.editor.read(cx).wrapping(cx);
         // One column spare for the caret after a full row.
         let wrap_cols = crate::commands2::wrap_cols(
             ((text_w / cw).floor() as usize).saturating_sub(1).max(1),
-            crate::settings::get(cx).wrap_width,
+            view.wrap_width,
         );
         let focused = self.editor.read(cx).focus_handle.is_focused(window);
         let (rows, shown, spans, mx, first_row, misspelled) = self.editor.update(cx, |ed, cx| {
@@ -3261,15 +3286,17 @@ impl Element for TextArea {
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
         let (draw_ws, ws_color) = (!white_space.none(), guide);
         // Rulers, full height behind the text; the text mask clips any scrolled into the gutter.
-        let rulers: Vec<_> = (crate::settings::get(cx).rulers.iter())
-            .map(|&col| {
-                let x = text_x + px(col as f32 * cw - scroll_x);
-                fill(
-                    Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
-                    guide,
-                )
-            })
-            .collect();
+        let rulers: Vec<_> = (crate::settings::for_syntax(cx, self.editor.read(cx).syntax_name())
+            .rulers
+            .iter())
+        .map(|&col| {
+            let x = text_x + px(col as f32 * cw - scroll_x);
+            fill(
+                Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                guide,
+            )
+        })
+        .collect();
         let hunks = ed.hunks.clone();
         // LSP diagnostics as (chars, colour); an empty range still marks one char.
         // Built only with diagnostics: it scans the text, which a 100 MB file can't afford per frame.
@@ -4049,9 +4076,35 @@ impl FrameSim {
     }
 }
 
+/// The status bar's right side: each of `items` that is shown, three spaces apart.
+fn status_right(items: &[Option<&str>]) -> String {
+    let shown: Vec<&str> = items
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    shown.join("   ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_right_leaves_out_hidden_items() {
+        let all = [
+            Some("main"),
+            Some("CRLF"),
+            Some("UTF-8"),
+            Some("Spaces: 4"),
+            Some("Rust"),
+        ];
+        assert_eq!(status_right(&all), "main   CRLF   UTF-8   Spaces: 4   Rust");
+        let some = [None, None, Some("UTF-8"), Some("Tab Size: 4"), Some("Rust")];
+        assert_eq!(status_right(&some), "UTF-8   Tab Size: 4   Rust");
+        assert_eq!(status_right(&[None, Some("")]), "");
+    }
 
     #[test]
     fn scroll_max_stops_at_the_last_row_top_or_bottom() {

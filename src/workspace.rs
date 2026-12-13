@@ -77,6 +77,7 @@ actions!(
         FindNextMatch,
         FindPrevMatch,
         OpenSettings,
+        OpenSyntaxSettings,
         OpenKeyBindings,
         FindInFiles,
         OpenFolder,
@@ -299,11 +300,19 @@ pub fn ask_discard(
     (n > 0).then(|| ask(&msg, None, &["Discard", "Cancel"], window, cx))
 }
 
+/// `close_windows_when_empty`: whether a window left with `tabs_left` tabs closes. As in
+/// Sublime, not while a folder is open in it; kiln always has a root folder, so that is taken
+/// as: a project is open or the sidebar is shown.
+fn closes_when_empty(setting: bool, tabs_left: usize, folder_open: bool) -> bool {
+    setting && tabs_left == 0 && !folder_open
+}
+
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
 fn placement(window: &Window) -> session::Placement {
-    let (b, maximized) = match window.window_bounds() {
-        gpui::WindowBounds::Maximized(b) => (b, true),
-        gpui::WindowBounds::Windowed(b) | gpui::WindowBounds::Fullscreen(b) => (b, false),
+    let (b, maximized, full_screen) = match window.window_bounds() {
+        gpui::WindowBounds::Maximized(b) => (b, true, false),
+        gpui::WindowBounds::Fullscreen(b) => (b, false, true),
+        gpui::WindowBounds::Windowed(b) => (b, false, false),
     };
     session::Placement {
         x: b.origin.x.into(),
@@ -311,6 +320,7 @@ fn placement(window: &Window) -> session::Placement {
         w: b.size.width.into(),
         h: b.size.height.into(),
         maximized,
+        full_screen,
     }
 }
 
@@ -1147,9 +1157,18 @@ impl Workspace {
         }
         self.panes.focus(p);
         self.panes.focused_item_mut().close(i);
+        let left = (0..self.panes.len())
+            .filter_map(|p| self.panes.get(p))
+            .map(|t| t.items().len())
+            .sum();
         self.fill_empty(window, cx);
         let i = self.tabs().active().unwrap_or(0);
         self.activate(i, window, cx);
+        let on = crate::settings::get(cx).close_windows_when_empty;
+        let folder_open = self.show_sidebar || self.project.is_some();
+        if closes_when_empty(on, left, folder_open) {
+            self.close_window(&CloseWindow, window, cx);
+        }
     }
 
     /// Give every empty group an untitled tab (groups are never empty); focus stays.
@@ -1792,12 +1811,14 @@ impl Workspace {
 
     fn render_tabs(&self, pane: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.panes.get(pane).expect("pane index from layout");
+        let tint = crate::settings::get(cx).highlight_modified_tabs;
         let infos: Vec<TabInfo> = (tabs.items().iter().enumerate())
             .map(|(i, e)| {
                 let e = e.read(cx);
                 TabInfo {
                     title: e.file_name().into(),
                     dirty: e.is_dirty(),
+                    tint: tint && e.is_dirty(),
                     tooltip: e.path().map(|p| p.display().to_string().into()),
                     selected: tabs.is_selected(i),
                 }
@@ -3240,6 +3261,11 @@ impl Render for Workspace {
             .line_height(px(lh))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_config(crate::settings::SETTINGS_FILE, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenSyntaxSettings, window, cx| {
+                let syntax = this.active_editor().read(cx).syntax_name();
+                let name = crate::settings::syntax_file(syntax);
+                this.open_config(&name, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenKeyBindings, window, cx| {
                 this.open_config(crate::settings::KEYMAP_FILE, window, cx)
@@ -5019,6 +5045,15 @@ fn disk_change(recorded: Option<SystemTime>, disk: Option<SystemTime>, dirty: bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_emptied_window_closes_only_when_set_and_without_a_folder() {
+        use super::closes_when_empty;
+        assert!(closes_when_empty(true, 0, false));
+        assert!(!closes_when_empty(false, 0, false));
+        assert!(!closes_when_empty(true, 1, false));
+        assert!(!closes_when_empty(true, 0, true));
+    }
+
     use super::*;
     use std::time::Duration;
 
