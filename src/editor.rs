@@ -83,6 +83,7 @@ actions!(
         SplitIntoLines,
         JoinLines,
         ToggleComment,
+        ToggleBlockComment,
         DeleteWordLeft,
         DeleteWordRight,
         InsertLineAfter,
@@ -193,6 +194,11 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-shift-l", SplitIntoLines, c),
         K::new("ctrl-j", JoinLines, c),
         K::new("ctrl-/", ToggleComment, c),
+        K::new("ctrl-shift-/", ToggleBlockComment, c),
+        K::new("ctrl-shift-?", ToggleBlockComment, c),
+        K::new("ctrl-?", ToggleBlockComment, c),
+        K::new("alt-.", crate::tags::CloseTag, c),
+        K::new("ctrl-shift-a", crate::tags::ExpandSelectionToTag, c),
         K::new("ctrl-backspace", DeleteWordLeft, c),
         K::new("ctrl-delete", DeleteWordRight, c),
         K::new("ctrl-enter", InsertLineAfter, c),
@@ -1076,6 +1082,12 @@ impl Editor {
     }
 
     // ---- Snippets (logic in snippets.rs) ----
+
+    /// This file's extension, lowercased; empty when it has none.
+    fn ext(&self) -> String {
+        let ext = self.path().and_then(|p| p.extension());
+        ext.map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
+    }
 
     /// The snippets for this file's syntax (or extension).
     pub(crate) fn snippets(&self) -> Vec<crate::snippets::Snippet> {
@@ -2272,6 +2284,28 @@ impl Render for Editor {
                     None => this.set_status("No comment syntax for this file type".into(), cx),
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleBlockComment, _, cx| {
+                let ext = this.ext();
+                let mut ok = false;
+                this.act(cx, |b| ok = crate::comment::toggle_block_comment(b, &ext));
+                if !ok {
+                    this.set_status("No comment syntax for this file type".into(), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::tags::CloseTag, _, cx| {
+                this.act(cx, crate::tags::close_tag)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::tags::ExpandSelectionToTag, _, cx| {
+                    this.act(cx, crate::tags::expand_selection)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::tags::WrapSelectionWithTag, _, cx| {
+                    let ranges = this.buffer.selections().iter().map(|s| s.range()).collect();
+                    this.expand_snippet(crate::tags::WRAP_SNIPPET, ranges, true, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
             .on_action(
                 cx.listener(|this, _: &crate::lsp::Hover, _, cx| crate::lsp::hover(this, cx)),
@@ -2616,6 +2650,12 @@ impl EntityInputHandler for Editor {
             // Keep an open popup's list up until the new one arrives, so it doesn't flicker.
             let open = self.completion.take();
             self.act(cx, |b| b.type_text(&text));
+            if text == "/"
+                && crate::settings::get(cx).auto_close_tags
+                && crate::tags::is_markup(&self.ext())
+            {
+                self.act(cx, crate::tags::complete_close);
+            }
             // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
             let was_open = open.is_some();
             if is_word_text(&text) && (was_open || crate::settings::get(cx).auto_complete) {

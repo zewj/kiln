@@ -422,7 +422,8 @@ impl Out<'_> {
                 Node::Text(s, body) => {
                     for c in s.chars() {
                         match c {
-                            '\n' => {
+                            // A variable's lines (e.g. a multi-line $SELECTION) keep their own indent.
+                            '\n' if *body => {
                                 self.push("\n");
                                 self.push(self.v.indent);
                             }
