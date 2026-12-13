@@ -597,6 +597,11 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<Str
     let (mut v, mut dropped) = (v, vec![]);
     // One key at a time, so a project value kiln can't use loses only that key.
     for (k, o) in overrides {
+        // A project file must not pick a program kiln runs on its own (build systems only
+        // run on an explicit Ctrl+B, as in Sublime). `set_overrides` says so, once.
+        if PROJECT_REFUSED.iter().any(|(r, _)| r == k) {
+            continue;
+        }
         let mut next = v.clone();
         if let Value::Object(user) = &mut next {
             match (user.get_mut(k), o) {
@@ -618,6 +623,10 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<Str
         (!dropped.is_empty()).then(|| dropped.join("; ")),
     ))
 }
+
+/// Settings a project may not set, and why: they name a program kiln starts by itself.
+const PROJECT_REFUSED: &[(&str, &str)] =
+    &[("lsp", "language servers come from your user settings")];
 
 /// A project's `settings`, keyed by setting name.
 pub type Overrides = serde_json::Map<String, serde_json::Value>;
@@ -1109,8 +1118,16 @@ pub fn set_overrides(
         return None;
     }
     let dir = c.dir.clone();
+    let refused: Vec<_> = (PROJECT_REFUSED.iter())
+        .filter(|(k, _)| overrides.contains_key(*k))
+        .map(|(k, why)| format!("Project settings for '{k}' ignored: {why}"))
+        .collect();
     cx.global_mut::<Config>().overrides = overrides;
-    reload(dir, cx)
+    for note in &refused {
+        crate::console::log(note.clone());
+    }
+    let errors = reload(dir, cx).into_iter().chain(refused);
+    Some(errors.collect::<Vec<_>>().join("; ")).filter(|e| !e.is_empty())
 }
 
 /// Whether `path` is settings.json or keymap.json in the loaded config folder.
@@ -1163,6 +1180,22 @@ mod tests {
         assert_eq!(record_overrides(&mut list, b, Some(o(3))), o(3));
         assert_eq!(record_overrides(&mut list, b, None), o(2));
         assert_eq!(record_overrides(&mut list, a, None), Overrides::new());
+    }
+
+    // review9: opening a .sublime-project (now also from the command line or a file
+    // association) applies its "settings" wholesale, "lsp" included: the project picks the
+    // program kiln runs for the first file of that syntax, with no prompt.
+    #[test]
+    fn a_project_cannot_choose_the_language_server_command() {
+        let o = serde_json::json!({
+            "lsp": { "Python": { "command": ["calc.exe"], "enabled": true } },
+        });
+        let (s, _) = parse_with("", o.as_object().unwrap()).unwrap();
+        assert_ne!(
+            s.lsp.get("Python").map(|l| l.command.clone()),
+            Some(vec!["calc.exe".to_string()]),
+            "a project file set the language server command"
+        );
     }
 
     #[test]

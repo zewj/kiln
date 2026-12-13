@@ -13,12 +13,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a running kiln has to take a request before this launch starts on its own.
+/// How long a running kiln has to say HELLO before this launch starts on its own.
 const ANSWER: Duration = Duration::from_secs(1);
 /// The running kiln took the request.
 const ACK: u8 = 1;
 /// `--wait`: the request's tabs are all closed.
 const DONE: u8 = 2;
+/// The running kiln is listening: the request is sent, however long that takes.
+const HELLO: u8 = 3;
 
 /// A request a later launch forwarded; dropping `done` (or sending on it) ends its `--wait`.
 pub struct Incoming {
@@ -286,13 +288,29 @@ mod console {
 #[cfg(windows)]
 mod pipe {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE};
-    use windows::Win32::Security::{
-        EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE,
+        HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, LocalFree, SetHandleInformation,
     };
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenOwner, TokenUser,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
         GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -335,6 +353,16 @@ mod pipe {
     /// kiln of its own (a plain launch) and hand it the request.
     fn wait_in_new_kiln(pipe: File, request: Request, name: &str) -> Launch {
         drop(pipe);
+        // std spawns with bInheritHandles = TRUE: keep this launch's own stdout and stderr
+        // (git's pipe, say) out of the long-lived kiln, or the caller never sees them close.
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain Win32 calls on this process's own handles.
+            unsafe {
+                if let Ok(h) = GetStdHandle(which) {
+                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                }
+            }
+        }
         let spawned = std::env::current_exe().and_then(|exe| {
             use std::os::windows::process::CommandExt;
             use std::process::Stdio;
@@ -361,9 +389,21 @@ mod pipe {
         let deadline = Instant::now() + within;
         let mut busy = false;
         loop {
-            match File::options().read(true).write(true).open(name) {
+            // The server may identify this client, never act as it.
+            let qos = SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0;
+            match File::options()
+                .read(true)
+                .write(true)
+                .security_qos_flags(qos)
+                .open(name)
+            {
                 Ok(f) => return Elected::Client(f),
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => busy = true,
+                // Held by a kiln this process may not talk to (an elevated one): leave its
+                // session alone.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Elected::Neither { busy: true };
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if claim && let Ok(f) = create(name, true) {
                         return Elected::Server(f);
@@ -384,10 +424,15 @@ mod pipe {
             mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
         let kind = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        // SAFETY: the name outlives the call; no security attributes (the default DACL lets
-        // only this user, admins and SYSTEM write).
-        let h = unsafe {
-            CreateNamedPipeW(
+        let sd = only_me().ok_or_else(std::io::Error::last_os_error)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        // SAFETY: the name and descriptor outlive the call; the descriptor is freed after it.
+        let (h, err) = unsafe {
+            let h = CreateNamedPipeW(
                 &HSTRING::from(name),
                 mode,
                 kind,
@@ -395,14 +440,72 @@ mod pipe {
                 1 << 16,
                 1 << 16,
                 0,
-                None,
-            )
+                Some(&sa),
+            );
+            let err = std::io::Error::last_os_error();
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            (h, err)
         };
         if h.is_invalid() {
-            return Err(std::io::Error::last_os_error());
+            return Err(err);
         }
         // SAFETY: a fresh handle this File now owns.
         Ok(unsafe { File::from_raw_handle(h.0) })
+    }
+
+    /// A security descriptor (free with LocalFree) letting in only SYSTEM and this process's
+    /// default owner: the user, or for an elevated kiln the Administrators group, which a
+    /// non-elevated process holds deny-only and so can't open its pipe.
+    fn only_me() -> Option<PSECURITY_DESCRIPTOR> {
+        let me = mine(TokenOwner)?;
+        // SAFETY: the SID lives in `me`; the strings Windows allocates are freed here.
+        unsafe {
+            let mut s = windows::core::PWSTR::null();
+            ConvertSidToStringSidW(sid(&me), &mut s).ok()?;
+            let text = s.to_string();
+            let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+            let sddl = HSTRING::from(format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", text.ok()?));
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .ok()?;
+            Some(sd)
+        }
+    }
+
+    /// Whether the pipe object behind `h` is owned as this process's would be, or by this
+    /// user: not an elevated kiln's (Administrators) from a normal launch, nor another user's.
+    /// Unlike the server's PID, which may be reused after it exits, the owner can't go stale.
+    pub(super) fn owned_by_me(h: HANDLE) -> bool {
+        let (Some(owner_me), Some(user_me)) = (mine(TokenOwner), mine(TokenUser)) else {
+            return false;
+        };
+        let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: a live handle and local out-parameters; the descriptor holding `owner` is
+        // freed after the comparison.
+        unsafe {
+            let got = GetSecurityInfo(
+                h,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            );
+            if got != ERROR_SUCCESS {
+                return false;
+            }
+            let same =
+                EqualSid(sid(&owner_me), owner).is_ok() || EqualSid(sid(&user_me), owner).is_ok();
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            same
+        }
     }
 
     /// Send `request` to the kiln at the other end of `pipe`, then exit: at once, or for
@@ -414,7 +517,7 @@ mod pipe {
         let server = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.map(|_| pid);
         let Ok(pid) = server
             .map_err(drop)
-            .and_then(|p| same_user(p).then_some(p).ok_or(()))
+            .and_then(|p| (owned_by_me(h) && same_user(p)).then_some(p).ok_or(()))
         else {
             // Maybe this user's kiln running elevated: leave its session alone.
             return Launch {
@@ -444,17 +547,21 @@ mod pipe {
         std::process::exit(0);
     }
 
-    /// Send `request` and give the kiln `within` to take it: the pipe if it did.
+    /// Give the kiln `within` to say HELLO, then send `request`: the pipe if the kiln took it.
+    /// Only the HELLO is timed, so a big stdin can't run out the clock and open twice.
     pub(super) fn send(pipe: File, request: &Request, within: Duration) -> Option<File> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let req = request.clone();
         std::thread::spawn(move || {
             let mut pipe = pipe;
-            let ok =
-                cli::write_request(&mut pipe, &req).is_ok() && read_byte(&mut pipe) == Some(ACK);
-            let _ = tx.send(ok.then_some(pipe));
+            if read_byte(&mut pipe) == Some(HELLO) {
+                // After a give-up the send fails (or the pipe is dropped unread with the
+                // channel) and the pipe closes before any of the request was written.
+                let _ = tx.send(pipe);
+            }
         });
-        rx.recv_timeout(within).ok().flatten()
+        let mut pipe = rx.recv_timeout(within).ok()?;
+        (cli::write_request(&mut pipe, request).is_ok() && read_byte(&mut pipe) == Some(ACK))
+            .then_some(pipe)
     }
 
     /// Serve the pipe: each connection gets its own thread. The next instance is created before
@@ -470,7 +577,9 @@ mod pipe {
                 Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
             };
             let next = create(name, false);
-            if ok {
+            // Only this thread adds to PENDING, so the check can't be overtaken.
+            if ok && PENDING.load(Ordering::SeqCst) < MAX_PENDING {
+                PENDING.fetch_add(1, Ordering::SeqCst);
                 let tx = tx.clone();
                 std::thread::spawn(move || talk(current, tx));
             }
@@ -481,20 +590,23 @@ mod pipe {
         }
     }
 
-    /// One client: take its request, acknowledge it, and for `--wait` tell it when it's done.
+    /// Connections whose request hasn't arrived yet.
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+    /// shortcut: a same-user client that connects and never writes holds one of these for
+    /// good; past this many, later launches start on their own. Upgrade to a read timeout
+    /// (CancelSynchronousIo) if that ever happens outside a bug.
+    const MAX_PENDING: usize = 16;
+
+    /// One client: say HELLO, take its request, acknowledge it, and for `--wait` tell it when
+    /// it's done.
     fn talk(mut pipe: File, tx: UnboundedSender<Incoming>) {
-        let mut pid = 0;
-        // SAFETY: a live pipe handle and a local out-parameter.
-        let client = unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) };
-        if client.is_err() || !same_user(pid) {
-            return;
-        }
-        let Ok(request) = cli::read_request(&mut pipe) else {
-            return;
-        };
+        let request = take(&mut pipe);
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+        let Some(request) = request else { return };
         let wait = request.wait;
         let (done, finished) = std::sync::mpsc::channel();
-        if tx.unbounded_send(Incoming { request, done }).is_err() || !send_byte(&mut pipe, ACK) {
+        // A client that gave up can't read the ACK: its request isn't opened here as well.
+        if !send_byte(&mut pipe, ACK) || tx.unbounded_send(Incoming { request, done }).is_err() {
             return;
         }
         if wait {
@@ -505,6 +617,17 @@ mod pipe {
         let _ = pipe.sync_all();
     }
 
+    /// The request of a same-user client, after telling it this kiln is listening.
+    fn take(pipe: &mut File) -> Option<Request> {
+        let mut pid = 0;
+        // SAFETY: a live pipe handle and a local out-parameter.
+        let client = unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) };
+        if client.is_err() || !same_user(pid) || !send_byte(pipe, HELLO) {
+            return None;
+        }
+        cli::read_request(pipe).ok()
+    }
+
     /// Whether process `pid` runs as the same Windows user as this one.
     fn same_user(pid: u32) -> bool {
         // SAFETY: handles are checked and closed; the SID buffers outlive their use.
@@ -512,36 +635,41 @@ mod pipe {
             let Ok(other) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 return false;
             };
-            let theirs = user_of(other);
+            let theirs = token_sid(other, TokenUser);
             let _ = CloseHandle(other);
-            let mine = user_of(GetCurrentProcess());
-            match (mine, theirs) {
-                (Some(a), Some(b)) => {
-                    let sid = |t: &Vec<u64>| (*(t.as_ptr() as *const TOKEN_USER)).User.Sid;
-                    EqualSid(sid(&a), sid(&b)).is_ok()
-                }
+            match (mine(TokenUser), theirs) {
+                (Some(a), Some(b)) => EqualSid(sid(&a), sid(&b)).is_ok(),
                 _ => false,
             }
         }
     }
 
-    /// `process`'s TOKEN_USER, in the buffer that also holds the SID it points to.
-    unsafe fn user_of(process: HANDLE) -> Option<Vec<u64>> {
+    /// This process's TokenUser or TokenOwner (see `token_sid`).
+    fn mine(class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
+        // SAFETY: the current-process pseudo handle is always live.
+        unsafe { token_sid(GetCurrentProcess(), class) }
+    }
+
+    /// The SID in a `token_sid` buffer; valid while the buffer is.
+    fn sid(info: &[u64]) -> PSID {
+        // SAFETY: `token_sid` filled the buffer with an aligned TOKEN_USER or TOKEN_OWNER,
+        // both of which start with the SID pointer.
+        unsafe { *info.as_ptr().cast::<PSID>() }
+    }
+
+    /// `process`'s TOKEN_USER or TOKEN_OWNER (`class`), in the buffer that also holds the SID
+    /// it points to.
+    unsafe fn token_sid(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
         let mut token = HANDLE::default();
         // SAFETY: the caller passes a live process handle; the token is closed below.
         unsafe {
             OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
             let mut len = 0;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+            let _ = GetTokenInformation(token, class, None, 0, &mut len);
             // u64s keep TOKEN_USER's pointer aligned.
             let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-            let got = GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                len,
-                &mut len,
-            );
+            let got =
+                GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len);
             let _ = CloseHandle(token);
             got.ok()?;
             Some(buf)
@@ -659,5 +787,184 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(pipe::send(client, &Request::default(), Duration::from_millis(200)).is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kiln_pipe_is_owned_by_this_user() {
+        use std::os::windows::io::AsRawHandle;
+        let name = unique_pipe("owner");
+        let pipe::Elected::Server(_server) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no server");
+        };
+        let pipe::Elected::Client(client) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no client");
+        };
+        let h = windows::Win32::Foundation::HANDLE(client.as_raw_handle());
+        assert!(pipe::owned_by_me(h));
+    }
+
+    // review9: a pipe this user can't open (a kiln running elevated, or another user's pipe
+    // with a DACL that shuts this user out) still means "someone holds the name": the launch
+    // must run `alone`, not restore and later save the same session a second time.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_this_user_cannot_open_counts_as_busy() {
+        use windows::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+        let name = unique_pipe("denied");
+        let mut acl = vec![0u64; 8];
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        // SAFETY: local buffers that outlive the pipe's creation.
+        let h = unsafe {
+            InitializeAcl(acl.as_mut_ptr().cast::<ACL>(), 64, ACL_REVISION).unwrap();
+            let psd = PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut sd).cast());
+            InitializeSecurityDescriptor(psd, 1).unwrap();
+            // An empty DACL: nobody may read or write.
+            SetSecurityDescriptorDacl(psd, true, Some(acl.as_ptr().cast::<ACL>()), false).unwrap();
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: psd.0,
+                bInheritHandle: false.into(),
+            };
+            CreateNamedPipeW(
+                &windows::core::HSTRING::from(name.as_str()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                512,
+                512,
+                0,
+                Some(&sa),
+            )
+        };
+        assert!(!h.is_invalid());
+        match pipe::elect(&name, true, Duration::from_millis(100)) {
+            pipe::Elected::Neither { busy } => assert!(
+                busy,
+                "elected Neither {{ busy: false }}: this launch would restore the held session"
+            ),
+            _ => panic!("expected Neither"),
+        }
+        // SAFETY: the handle created above.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+    }
+
+    // review9: a client that gave up waiting (and so starts a kiln of its own with the same
+    // files) must not also have its request opened by the server.
+    #[cfg(windows)]
+    #[test]
+    fn a_request_the_client_gave_up_on_is_not_opened_too() {
+        let name = unique_pipe("late");
+        let pipe::Elected::Server(first) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no server");
+        };
+        let pipe::Elected::Client(client) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no client");
+        };
+        let req = Request {
+            cwd: r"C:\w".into(),
+            paths: vec![cli::location("a.txt".as_ref())],
+            ..Request::default()
+        };
+        // The server is slow (busy starting up): the client times out and goes it alone.
+        assert!(pipe::send(client, &req, Duration::from_millis(100)).is_none());
+        let (tx, mut rx) = unbounded();
+        let n = name.clone();
+        std::thread::spawn(move || pipe::listen(first, &n, tx));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            rx.try_recv().is_err(),
+            "the server opens a request whose client already opened it itself"
+        );
+    }
+
+    // review9: kiln's client end lets the server impersonate it at full level. Only the
+    // same-user check before any write keeps a squatting server from doing so; ask for
+    // identification only (SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).
+    #[cfg(windows)]
+    #[test]
+    fn the_server_can_identify_but_not_impersonate_a_client() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Security::{
+            GetTokenInformation, RevertToSelf, SECURITY_IMPERSONATION_LEVEL,
+            SecurityIdentification, TOKEN_QUERY, TokenImpersonationLevel,
+        };
+        use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        let name = unique_pipe("qos");
+        let pipe::Elected::Server(mut server) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no server");
+        };
+        let pipe::Elected::Client(mut client) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no client");
+        };
+        client.write_all(&[7]).unwrap();
+        assert_eq!(read_byte(&mut server), Some(7));
+        let level = std::thread::spawn(move || {
+            // SAFETY: a live pipe handle; the impersonation is reverted on this thread.
+            unsafe {
+                ImpersonateNamedPipeClient(HANDLE(server.as_raw_handle())).unwrap();
+                let mut token = HANDLE::default();
+                OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token).unwrap();
+                let mut level = SECURITY_IMPERSONATION_LEVEL::default();
+                let mut len = 0;
+                GetTokenInformation(
+                    token,
+                    TokenImpersonationLevel,
+                    Some(std::ptr::from_mut(&mut level).cast()),
+                    std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                    &mut len,
+                )
+                .unwrap();
+                let _ = windows::Win32::Foundation::CloseHandle(token);
+                RevertToSelf().unwrap();
+                level
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            level.0 <= SecurityIdentification.0,
+            "impersonation level {}",
+            level.0
+        );
+    }
+
+    // review9: `send`'s one second covers writing the whole request and the server's read and
+    // JSON parse of it: a big `-` stdin times out though the server is healthy, and the text
+    // then opens twice (here, and in the client's own `alone` kiln).
+    #[cfg(windows)]
+    #[test]
+    fn a_big_stdin_is_taken_within_the_answer_time() {
+        let name = unique_pipe("big");
+        let pipe::Elected::Server(first) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no server");
+        };
+        let (tx, _rx) = unbounded();
+        let n = name.clone();
+        std::thread::spawn(move || pipe::listen(first, &n, tx));
+        let pipe::Elected::Client(client) = pipe::elect(&name, true, ANSWER) else {
+            panic!("no client");
+        };
+        let req = Request {
+            cwd: r"C:\w".into(),
+            stdin: Some("line \"quoted\"\tand\ttabbed\n".repeat(8 << 20)),
+            ..Request::default()
+        };
+        let start = std::time::Instant::now();
+        let took = pipe::send(client, &req, ANSWER);
+        assert!(
+            took.is_some(),
+            "a healthy kiln timed out on 200 MB of stdin after {:?}",
+            start.elapsed()
+        );
     }
 }

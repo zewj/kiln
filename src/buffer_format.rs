@@ -42,9 +42,26 @@ pub fn detect_indent(text: &str) -> Option<(bool, Option<usize>)> {
     Some((true, (count > 0).then_some(width)))
 }
 
+/// `\\.\pipe\x`, `\\.\COM1`, `\\?\pipe\x`: a device, not a file on a disk or share.
+fn is_device_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+    )
+}
+
 impl Buffer {
     /// Open `path`, decoding it as `forced`, or as its bytes suggest for None.
     pub(crate) fn open_as(path: &Path, forced: Option<Encoding>) -> io::Result<Self> {
+        // A pipe or device would block the UI thread's read; even stating `\\.\pipe\x`
+        // connects to it, so the device namespace is refused unseen.
+        if is_device_path(path) || !fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Not a regular file",
+            ));
+        }
         // Stat before reading, so a write racing the read shows up as a change later.
         let disk_mtime = mtime(path);
         let bytes = fs::read(path)?;
@@ -278,5 +295,18 @@ mod tests {
         let mut b = Buffer::from_str("      a\n");
         b.convert_indentation(false, 4);
         assert_eq!(b.text(), "\t  a\n");
+    }
+
+    #[test]
+    fn a_pipe_device_or_folder_is_not_opened() {
+        let not_file = |p: &str| {
+            let e = Buffer::open_as(Path::new(p), None).err().expect(p);
+            assert_eq!(e.to_string(), "Not a regular file", "{p}");
+        };
+        not_file(r"\\.\pipe\kiln-no-such-pipe");
+        not_file(r"\\?\pipe\kiln-no-such-pipe");
+        not_file(&std::env::temp_dir().to_string_lossy());
+        #[cfg(windows)]
+        assert!(Buffer::open_as(Path::new("NUL"), None).is_err());
     }
 }
