@@ -8,6 +8,7 @@ mod build;
 mod commands2;
 mod comment;
 mod completion;
+mod console;
 mod diff;
 mod display;
 mod editor;

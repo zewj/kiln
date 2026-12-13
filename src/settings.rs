@@ -716,6 +716,9 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
         overrides,
     });
     cx.refresh_windows();
+    for e in &errors {
+        crate::console::log(format!("Settings error: {e}"));
+    }
     (!errors.is_empty()).then(|| errors.join("; "))
 }
 

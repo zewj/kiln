@@ -795,6 +795,7 @@ impl Lsp {
                         } else {
                             "exited at start (is it installed?)".into()
                         };
+                        crate::console::log(format!("LSP {}", s.status()));
                     }
                     l.notify_docs(&key, cx);
                 })
@@ -829,6 +830,7 @@ impl Lsp {
                     Some(Req::Init) => {
                         s.ready = true;
                         s.status = "ready".into();
+                        crate::console::log(format!("LSP {}", s.status()));
                         if let Some(c) = &s.client {
                             c.send(Out::Json(notification("initialized", json!({}))));
                             s.queue.drain(..).for_each(|o| c.send(o));
@@ -862,6 +864,10 @@ impl Lsp {
                             .ok();
                     }
                 }
+            }
+            (None, Some("window/logMessage" | "window/showMessage")) => {
+                let text = msg["params"]["message"].as_str().unwrap_or_default();
+                crate::console::log(format!("LSP {}: {text}", s.name));
             }
             (None, Some("$/progress")) => {
                 let p = &msg["params"];
