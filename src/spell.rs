@@ -67,10 +67,10 @@ pub fn mode_for(syntax: &str, ext: Option<&str>) -> Mode {
 pub fn line_words(line: &str, mode: Mode) -> Vec<(Range<usize>, &str)> {
     let mut bytes = vec![];
     match mode {
-        Mode::Prose => words_in(line, 0..line.len(), &mut bytes),
+        Mode::Prose => words_in(line, 0..line.len(), false, &mut bytes),
         Mode::Code { comment, quotes } => {
-            for r in code_regions(line, comment, quotes) {
-                words_in(line, r, &mut bytes);
+            for (r, string) in code_regions(line, comment, quotes) {
+                words_in(line, r, string, &mut bytes);
             }
         }
     }
@@ -90,8 +90,9 @@ pub fn line_words(line: &str, mode: Mode) -> Vec<(Range<usize>, &str)> {
         .collect()
 }
 
-/// Byte ranges of the words in `line[within]` worth checking.
-fn words_in(line: &str, within: Range<usize>, out: &mut Vec<Range<usize>>) {
+/// Byte ranges of the words in `line[within]` worth checking. In a string (`escapes`), a
+/// backslash and the char after it split words.
+fn words_in(line: &str, within: Range<usize>, escapes: bool, out: &mut Vec<Range<usize>>) {
     let base = within.start;
     let text = &line[within];
     for chunk in text.split(char::is_whitespace) {
@@ -105,8 +106,8 @@ fn words_in(line: &str, within: Range<usize>, out: &mut Vec<Range<usize>>) {
         let flush = |from: Option<usize>, to: usize, out: &mut Vec<Range<usize>>| {
             if let Some(f) = from {
                 let w = &chunk[f..to];
-                let lead = w.len() - w.trim_start_matches('\'').len();
-                let w = w.trim_matches('\'');
+                let lead = w.len() - w.trim_start_matches(APOSTROPHES).len();
+                let w = w.trim_matches(APOSTROPHES);
                 if !skip(w) {
                     let s = base + start + f + lead;
                     out.push(s..s + w.len());
@@ -114,8 +115,8 @@ fn words_in(line: &str, within: Range<usize>, out: &mut Vec<Range<usize>>) {
             }
         };
         for (j, c) in chunk.char_indices() {
-            let part = !escaped && (c.is_alphanumeric() || c == '_' || c == '\'');
-            escaped = !escaped && c == '\\';
+            let part = !escaped && (c.is_alphanumeric() || c == '_' || APOSTROPHES.contains(&c));
+            escaped = escapes && !escaped && c == '\\';
             match (part, token) {
                 (true, None) => token = Some(j),
                 (false, Some(_)) => flush(token.take(), j, out),
@@ -125,6 +126,9 @@ fn words_in(line: &str, within: Range<usize>, out: &mut Vec<Range<usize>>) {
         flush(token, chunk.len(), out);
     }
 }
+
+/// Straight and curly apostrophes: inside a word they belong to it (doesn't).
+const APOSTROPHES: [char; 3] = ['\'', '\u{2018}', '\u{2019}'];
 
 /// Words not worth checking: single letters, and ones with digits, ALLCAPS, camelCase or
 /// snake_case.
@@ -137,8 +141,8 @@ fn skip(w: &str) -> bool {
         || chars.any(char::is_uppercase)
 }
 
-/// Byte ranges of `line` that are comment text or inside quotes.
-fn code_regions(line: &str, comment: Option<&str>, quotes: &str) -> Vec<Range<usize>> {
+/// Byte ranges of `line` that are comment text or inside quotes, and whether each is a string.
+fn code_regions(line: &str, comment: Option<&str>, quotes: &str) -> Vec<(Range<usize>, bool)> {
     let mut out = vec![];
     let mut i = 0;
     while let Some(c) = line[i..].chars().next() {
@@ -152,13 +156,13 @@ fn code_regions(line: &str, comment: Option<&str>, quotes: &str) -> Vec<Range<us
                 .map(|t| t.trim_end().len()),
         };
         if let Some(n) = tok {
-            out.push(i + n..line.len());
+            out.push((i + n..line.len(), false));
             break;
         }
         if quotes.contains(c)
             && let Some(end) = closing(&rest[1..], c)
         {
-            out.push(i + 1..i + 1 + end);
+            out.push((i + 1..i + 1 + end, true));
             i += end + 2;
             continue;
         }
@@ -193,6 +197,20 @@ pub fn doc_words(rope: &Rope, mode: Mode) -> Vec<(Range<usize>, String)> {
         }
     }
     out
+}
+
+/// The misspelled words of the whole text as (char range, true), for `next_bad`; checks the
+/// unknown ones first, so call it off the UI thread.
+pub fn doc_misspellings(rope: &Rope, mode: Mode) -> Vec<(Range<usize>, bool)> {
+    let words = doc_words(rope, mode);
+    let unknown = cache().unknown(words.iter().map(|w| w.1.as_str()));
+    ask_and_wait(unknown);
+    let c = cache();
+    words
+        .into_iter()
+        .filter(|w| c.get(&w.1) == Some(false))
+        .map(|w| (w.0, true))
+        .collect()
 }
 
 /// The next flagged range after `caret` (or the previous one before it), wrapping around.
@@ -520,8 +538,22 @@ mod tests {
     }
 
     #[test]
-    fn escapes_split_words() {
-        assert_eq!(words(r"one\ntwo", Mode::Prose), ["one", "two"]);
+    fn escapes_split_words_in_strings_only() {
+        assert_eq!(words(r#"x("one\ntwo")"#, CODE), ["one", "two"]);
+        // A Windows path in prose or a comment keeps its words whole.
+        assert_eq!(
+            words(r"see C:\Users\cat\Desktop", Mode::Prose),
+            ["see", "Users", "cat", "Desktop"]
+        );
+        assert_eq!(words(r"// in C:\Users\cat", CODE), ["in", "Users", "cat"]);
+    }
+
+    #[test]
+    fn curly_apostrophes_stay_inside_words() {
+        assert_eq!(
+            words("doesn\u{2019}t \u{2018}quoted\u{2019}", Mode::Prose),
+            ["doesn\u{2019}t", "quoted"]
+        );
     }
 
     #[test]
@@ -552,7 +584,7 @@ mod tests {
     fn escaped_quote_stays_in_the_string() {
         assert_eq!(
             code_regions(r#"x = "say \"hi\" now" y"#, Some("//"), "\""),
-            vec![5..19]
+            [(5..19, true)]
         );
     }
 

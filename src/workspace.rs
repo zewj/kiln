@@ -1762,7 +1762,11 @@ impl Workspace {
         };
         cx.spawn_in(window, async move |this, cx| {
             let found = cx
-                .background_spawn(async move { rx.recv().unwrap_or_default() })
+                .background_spawn(async move {
+                    let mut found = rx.recv().unwrap_or_default();
+                    found.truncate(crate::spell::MAX_SUGGESTIONS);
+                    found
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 let mut labels = found.clone();

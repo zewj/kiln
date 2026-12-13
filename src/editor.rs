@@ -815,25 +815,13 @@ impl Editor {
             self.buffer.version(),
         );
         cx.spawn(async move |this, cx| {
-            let words = cx
-                .background_spawn(async move {
-                    let words = crate::spell::doc_words(&rope, mode);
-                    let unknown = crate::spell::cache().unknown(words.iter().map(|w| w.1.as_str()));
-                    crate::spell::ask_and_wait(unknown);
-                    words
-                })
+            let flags = cx
+                .background_spawn(async move { crate::spell::doc_misspellings(&rope, mode) })
                 .await;
             this.update(cx, |ed, cx| {
                 if ed.buffer.version() != version || !ed.spell_enabled(cx) {
                     return;
                 }
-                let flags: Vec<(Range<usize>, bool)> = {
-                    let c = crate::spell::cache();
-                    words
-                        .iter()
-                        .map(|(r, w)| (r.clone(), c.get(w) == Some(false)))
-                        .collect()
-                };
                 match crate::spell::next_bad(&flags, ed.buffer.sel.head, forward) {
                     Some(r) => ed.jump(cx, |b| {
                         b.set_selection(Selection {
