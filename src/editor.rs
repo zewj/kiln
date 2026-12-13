@@ -10,9 +10,9 @@ use gpui::{
     Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId,
     HighlightStyle, Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, PromptLevel, ScrollEvent, ShapedLine, SharedString, Style,
-    StyledText, TextRun, UTF16Selection, Window, actions, div, fill, point, prelude::*, px,
-    relative, rgb, size,
+    PathPromptOptions, Pixels, Point, PromptLevel, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, Style, StyledText, TextRun, UTF16Selection, Window, actions, div, fill, point,
+    prelude::*, px, relative, rgb, size,
 };
 use std::{
     ops::Range,
@@ -340,7 +340,12 @@ impl Editor {
         // The end of the file in the line height the text is drawn with, not the window default.
         let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
         let max = (drawn_lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
-        if ev.delta.precise() {
+        // Fractional line deltas come from hi-res wheels and touchpads: already smooth.
+        let smooth = match ev.delta {
+            ScrollDelta::Lines(l) => l.y.fract() != 0.,
+            ScrollDelta::Pixels(_) => true,
+        };
+        if smooth {
             self.scroll.pixels(dy / px(1.), max);
         } else {
             let now = self.epoch.elapsed().as_secs_f64();

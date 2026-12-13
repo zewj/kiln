@@ -60,8 +60,12 @@ impl Scroll {
             Reveal::Drag => self.y,
         };
         if let Some(y) = fit(caret_y, lh, top, height) {
+            self.target = match kind {
+                // Keep the wheel glide going, shifted by the same nudge.
+                Reveal::Drag => self.target.map(|t| t + y - self.y),
+                Reveal::Keyboard => None,
+            };
             self.y = y;
-            self.target = None;
         }
     }
 }
@@ -81,7 +85,8 @@ fn fit(caret_y: f32, lh: f32, top: f32, height: f32) -> Option<f32> {
 fn step(cur: f32, target: f32, dt: f32) -> f32 {
     const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
     let next = target - (target - cur) * (-dt / TAU).exp();
-    if (target - next).abs() < 0.5 {
+    // Also snap when f32 rounding stops progress (y past ~2^21 px).
+    if (target - next).abs() < 0.5 || next == cur {
         target
     } else {
         next
@@ -212,5 +217,38 @@ mod tests {
             assert!(t < 5., "glide never ends");
         }
         assert_eq!(s.y, 100.);
+    }
+
+    #[test]
+    fn test_glide_far_down_a_huge_file_finishes() {
+        // Past 2^22 px f32 steps are 0.5 px, so easing can stall short of the target.
+        let max = 8_000_000.;
+        let mut s = Scroll {
+            y: 4_200_000.,
+            ..Default::default()
+        };
+        s.wheel(-60., max, 0.);
+        let mut t = 0.;
+        while s.tick(t, max) {
+            t += 0.016;
+            assert!(t < 5., "glide never ends at y={}", s.y);
+        }
+        assert_eq!(s.y, 4_200_060.);
+    }
+
+    #[test]
+    fn test_drag_onto_clipped_row_keeps_the_wheel_glide() {
+        let mut s = Scroll::default();
+        s.wheel(-60., MAX, 0.);
+        s.tick(0.016, MAX);
+        let nudge_row = (s.y + H).floor(); // bottom row, partly cut off
+        s.reveal(nudge_row, LH, H, Reveal::Drag);
+        let shown = s.y;
+        run(&mut s, 0.032);
+        assert!(
+            shown > 0. && s.y > 60.,
+            "glide was dropped: ended at {}",
+            s.y
+        );
     }
 }
