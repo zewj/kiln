@@ -1,49 +1,109 @@
 // Tab expansion for drawing: maps original char columns to bytes of the drawn text.
 
+/// The drawn text of a whole line, or of a window of display columns of a long one.
 pub struct DisplayLine {
     pub text: String,
-    /// (original byte, display byte) for each original char, then the line end.
+    /// (original byte, display byte) for each drawn char, then the char after them.
+    /// Original bytes count from the line start.
     map: Vec<(usize, usize)>,
+    /// Line char index of the first drawn char.
+    first: usize,
+    /// Display column where `text` starts.
+    pub start_col: usize,
+    /// Whether chars after the window were left out.
+    cut: bool,
 }
 
 /// `line` with each tab drawn as spaces up to the next multiple of `tab_width` (at least 1).
+#[cfg(test)]
 pub fn expand(line: &str, tab_width: usize) -> DisplayLine {
+    expand_cols(line.chars(), tab_width, 0..usize::MAX)
+}
+
+/// Like `expand`, but only the chars that overlap display columns `cols`; a tab
+/// straddling the window start is drawn whole.
+pub fn expand_cols(
+    line: impl Iterator<Item = char>,
+    tab_width: usize,
+    cols: std::ops::Range<usize>,
+) -> DisplayLine {
     let tab_width = tab_width.max(1);
-    let mut text = String::with_capacity(line.len());
-    let mut map = Vec::with_capacity(line.len() + 1);
-    let mut col = 0;
-    for (b, ch) in line.char_indices() {
-        map.push((b, text.len()));
-        if ch == '\t' {
-            let n = tab_width - col % tab_width;
-            text.extend(std::iter::repeat_n(' ', n));
-            col += n;
-        } else {
-            text.push(ch);
-            col += 1;
+    let mut d = DisplayLine {
+        text: String::new(),
+        map: vec![],
+        first: 0,
+        start_col: 0,
+        cut: false,
+    };
+    let (mut col, mut b, mut n) = (0, 0, 0);
+    for ch in line {
+        if col >= cols.end {
+            d.cut = true;
+            break;
         }
+        let w = if ch == '\t' {
+            tab_width - col % tab_width
+        } else {
+            1
+        };
+        if col + w > cols.start {
+            if d.map.is_empty() {
+                (d.first, d.start_col) = (n, col);
+            }
+            d.map.push((b, d.text.len()));
+            if ch == '\t' {
+                d.text.extend(std::iter::repeat_n(' ', w));
+            } else {
+                d.text.push(ch);
+            }
+        }
+        col += w;
+        b += ch.len_utf8();
+        n += 1;
     }
-    map.push((line.len(), text.len()));
-    DisplayLine { text, map }
+    if d.map.is_empty() {
+        (d.first, d.start_col) = (n, col);
+    }
+    d.map.push((b, d.text.len()));
+    d
+}
+
+/// Display columns of `line` with tabs expanded.
+pub fn cols(line: impl Iterator<Item = char>, tab_width: usize) -> usize {
+    let tab_width = tab_width.max(1);
+    line.fold(0, |col, ch| {
+        col + if ch == '\t' {
+            tab_width - col % tab_width
+        } else {
+            1
+        }
+    })
 }
 
 impl DisplayLine {
+    /// Byte of line char `col` in `text`; chars outside the window clamp to its ends.
     pub fn byte_for_char(&self, col: usize) -> usize {
-        self.map.get(col).map_or(self.text.len(), |m| m.1)
+        col.checked_sub(self.first)
+            .map_or(0, |c| self.map.get(c).map_or(self.text.len(), |m| m.1))
     }
 
-    /// Bytes in the second half of a wide char (a tab) snap to the next column.
+    /// Line char at `byte` of `text`. Bytes in the second half of a wide char (a tab)
+    /// snap to the next column.
     pub fn char_for_byte(&self, byte: usize) -> usize {
         let c = self.map.partition_point(|m| m.1 <= byte) - 1;
-        match self.map.get(c + 1) {
-            Some(next) if 2 * (byte - self.map[c].1) >= next.1 - self.map[c].1 => c + 1,
-            _ => c,
-        }
+        self.first
+            + match self.map.get(c + 1) {
+                Some(next) if 2 * (byte - self.map[c].1) >= next.1 - self.map[c].1 => c + 1,
+                _ => c,
+            }
     }
 
+    /// Whole-line highlight spans (original byte lengths) remapped onto `text`.
     pub fn spans<T: Clone>(&self, spans: &[(usize, T)]) -> Vec<(usize, T)> {
-        // Past the end stays past the end, so mismatched totals still mismatch.
+        let (lo, hi) = (self.map[0], self.map[self.map.len() - 1]);
+        // Past the end of an uncut line stays past the end, so mismatched totals still mismatch.
         let disp = |b: usize| {
+            let b = if self.cut { b.min(hi.0) } else { b }.max(lo.0);
             let m = self.map[self.map.partition_point(|m| m.0 <= b) - 1];
             m.1 + (b - m.0)
         };
@@ -55,6 +115,7 @@ impl DisplayLine {
                 let d = disp(orig);
                 (d - std::mem::replace(&mut prev, d), t.clone())
             })
+            .filter(|s| s.0 > 0)
             .collect()
     }
 }
@@ -132,5 +193,49 @@ mod tests {
         assert_eq!(d.byte_for_char(99), d.text.len());
         assert_eq!(d.char_for_byte(99), 3);
         assert_eq!(expand("", 4).byte_for_char(0), 0);
+    }
+
+    #[test]
+    fn window_keeps_only_overlapping_chars() {
+        let d = expand_cols("abcdefghij".chars(), 4, 3..6);
+        assert_eq!(d.text, "def");
+        assert_eq!(d.start_col, 3);
+        assert_eq!(d.byte_for_char(4), 1);
+        assert_eq!(d.byte_for_char(1), 0); // left of the window
+        assert_eq!(d.byte_for_char(9), 3); // right of it
+        assert_eq!(d.char_for_byte(2), 5);
+    }
+
+    #[test]
+    fn window_starts_on_a_straddling_tab() {
+        let d = expand_cols("a\tbcdef".chars(), 4, 2..5);
+        assert_eq!(d.text, "   b");
+        assert_eq!(d.start_col, 1);
+        assert_eq!(d.char_for_byte(3), 2);
+    }
+
+    #[test]
+    fn window_past_line_end_is_empty() {
+        let d = expand_cols("abc".chars(), 4, 10..20);
+        assert_eq!(d.text, "");
+        assert_eq!(d.byte_for_char(1), 0);
+        assert_eq!(d.char_for_byte(0), 3);
+    }
+
+    #[test]
+    fn window_spans_are_sliced_to_the_text() {
+        let d = expand_cols("aa\u{e9}bbbcc".chars(), 4, 1..5); // a\u{e9}bb, bytes 1..6
+        let out = d.spans(&[(2, 1), (5, 2), (2, 3)]);
+        assert_eq!(out, vec![(1, 1), (4, 2)]);
+        assert_eq!(out.iter().map(|s| s.0).sum::<usize>(), d.text.len());
+        // A short total still mismatches, so drawing falls back to plain text.
+        let d = expand_cols("abcdef".chars(), 4, 0..3);
+        assert_eq!(d.spans(&[(1, 1)]), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn cols_counts_tab_stops() {
+        assert_eq!(cols("a\tb".chars(), 4), 5);
+        assert_eq!(cols("".chars(), 4), 0);
     }
 }

@@ -1,4 +1,4 @@
-//! Vertical scroll position with eased wheel glides. Pixels as f32, time in seconds. No UI code.
+//! Scroll position on one axis with eased wheel glides. Pixels as f32, time in seconds. No UI code.
 
 /// Why the caret should be brought into view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,6 +85,38 @@ impl Scroll {
             self.y = y;
         }
     }
+}
+
+/// Columns kept clear beside a revealed caret and past the end of the longest line.
+pub const MARGIN_COLS: f32 = 4.;
+
+impl Scroll {
+    /// Horizontal reveal (`y` holds the x offset here): keep `MARGIN_COLS` either side of
+    /// the caret cell at `caret_x`, and go back to 0 if the caret fits in the first screen.
+    pub fn reveal_x(&mut self, caret_x: f32, cw: f32, width: f32, kind: Reveal) {
+        let m = MARGIN_COLS * cw;
+        let kind = match kind {
+            Reveal::Center => Reveal::Keyboard,
+            k => k,
+        };
+        let before = self.y;
+        self.reveal(caret_x - m, cw + 2. * m, width, kind);
+        // Not while dragging: the view jumping under the pointer would yank the selection.
+        if kind != Reveal::Drag && self.y != before && caret_x + cw + m <= width {
+            self.set_y(0.);
+        }
+    }
+}
+
+/// Furthest horizontal scroll that still shows a line `cols` wide plus the margin.
+pub fn max_x(cols: usize, cw: f32, width: f32) -> f32 {
+    ((cols as f32 + MARGIN_COLS + 1.) * cw - width).max(0.)
+}
+
+/// Display columns to draw for a view scrolled to `x`: the visible ones plus the margin.
+pub fn col_window(x: f32, cw: f32, width: f32) -> std::ops::Range<usize> {
+    let start = (x / cw - MARGIN_COLS).floor().max(0.) as usize;
+    start..((x + width) / cw + MARGIN_COLS).ceil() as usize
 }
 
 /// View top that shows a caret line at `caret_y`, or None if a view at `top` already does.
@@ -336,5 +368,66 @@ mod tests {
         assert_eq!(s.y, 300.);
         assert!(!s.tick(0.016, MAX));
         assert_eq!(s.y, 300.);
+    }
+
+    const CW: f32 = 10.;
+    const W: f32 = 400.; // 40 columns
+
+    #[test]
+    fn test_max_x_fits_longest_line_plus_margin() {
+        assert_eq!(max_x(10, CW, W), 0.);
+        let m = max_x(100, CW, W);
+        assert_eq!(m, (100. + MARGIN_COLS + 1.) * CW - W);
+        // A caret revealed at the end of that line is not pulled back by the clamp.
+        let mut s = Scroll::default();
+        s.reveal_x(100. * CW, CW, W, Reveal::Keyboard);
+        assert!(s.y <= m);
+        s.tick(0., m);
+        assert!(100. * CW + CW + 3. * CW <= s.y + W);
+    }
+
+    #[test]
+    fn test_reveal_x_scrolls_right_with_margin() {
+        let mut s = Scroll::default();
+        s.reveal_x(39. * CW, CW, W, Reveal::Keyboard);
+        assert_eq!(s.y, (40. + MARGIN_COLS) * CW - W);
+        let at = s.y;
+        s.reveal_x(30. * CW, CW, W, Reveal::Keyboard); // already in view
+        assert_eq!(s.y, at);
+    }
+
+    #[test]
+    fn test_reveal_x_leftwards_keeps_margin_or_snaps_home() {
+        let mut s = Scroll {
+            y: 2000.,
+            ..Default::default()
+        };
+        s.reveal_x(1500., CW, W, Reveal::Keyboard);
+        assert_eq!(s.y, 1500. - MARGIN_COLS * CW);
+        s.reveal_x(0., CW, W, Reveal::Keyboard); // Home
+        assert_eq!(s.y, 0.);
+        let mut s = Scroll {
+            y: 2000.,
+            ..Default::default()
+        };
+        s.reveal_x(200., CW, W, Reveal::Keyboard); // fits in the first screen
+        assert_eq!(s.y, 0.);
+    }
+
+    #[test]
+    fn test_reveal_x_drag_nudges_without_snapping_home() {
+        let mut s = Scroll {
+            y: 300.,
+            ..Default::default()
+        };
+        s.reveal_x(250., CW, W, Reveal::Drag);
+        assert_eq!(s.y, 250. - MARGIN_COLS * CW);
+    }
+
+    #[test]
+    fn test_col_window_covers_view_plus_margin() {
+        assert_eq!(col_window(0., CW, W), 0..44);
+        assert_eq!(col_window(1000., CW, W), 96..144);
+        assert_eq!(col_window(1005., CW, W), 96..145);
     }
 }
