@@ -64,6 +64,13 @@ impl Picker {
         self.selected
     }
 
+    /// Select the `n`th match, if there is one.
+    pub fn select(&mut self, n: usize) {
+        if n < self.matches.len() {
+            self.selected = n;
+        }
+    }
+
     pub fn select_next(&mut self) {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1) % self.matches.len();
@@ -164,6 +171,15 @@ mod tests {
             shown(&p),
             ["go to line", "save file", "open file", "Save As"]
         );
+    }
+
+    #[test]
+    fn select_picks_a_match_and_ignores_out_of_range() {
+        let mut p = Picker::new(vec!["a".into(), "b".into()]);
+        p.select(1);
+        assert_eq!(p.selected(), 1);
+        p.select(5);
+        assert_eq!(p.selected(), 1);
     }
 
     #[test]

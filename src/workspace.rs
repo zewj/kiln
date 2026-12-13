@@ -1055,6 +1055,15 @@ impl Workspace {
                     .justify_between()
                     .px_2()
                     .when(n == sel, |d| d.bg(themed(|s| s.selection, SELECTION)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(p) = &mut this.palette {
+                                p.picker.select(n);
+                            }
+                            this.picker_confirm(&PickerConfirm, window, cx);
+                        }),
+                    )
                     .child(StyledText::new(text).with_highlights(marks))
                     .child(div().text_color(rgb(GUTTER_FG)).child(key))
             });
