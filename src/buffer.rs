@@ -3,6 +3,7 @@
 
 use ropey::Rope;
 use std::{
+    cell::RefCell,
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -69,6 +70,10 @@ pub struct Buffer {
     extra: Vec<Selection>,
     /// Columns up/down movement tries to keep, aligned with `all()`; empty = none.
     goals: Vec<usize>,
+    /// What the last whole-line `copy_text` produced, so `paste` can recognise it.
+    /// shortcut: per buffer, so a line copy pasted into another buffer goes in
+    /// inline; move to editor/app state if cross-buffer line paste matters.
+    line_copy: RefCell<Option<String>>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     /// Whether the last edit may absorb the next typed character.
@@ -205,8 +210,11 @@ impl Buffer {
         if all.iter().all(|s| s.is_empty()) {
             let mut lines: Vec<usize> = all.iter().map(|s| self.line_of(s.head)).collect();
             lines.dedup();
-            return lines.iter().map(|&l| self.line_text(l) + "\n").collect();
+            let text: String = lines.iter().map(|&l| self.line_text(l) + "\n").collect();
+            *self.line_copy.borrow_mut() = Some(text.clone());
+            return text;
         }
+        *self.line_copy.borrow_mut() = None;
         all.iter()
             .filter(|s| !s.is_empty())
             .map(|s| self.slice(s.range()))
@@ -251,11 +259,20 @@ impl Buffer {
         v.sort_by_key(|(s, _, _)| s.range().start);
         let mut out: Vec<(Selection, usize, bool)> = Vec::with_capacity(n);
         for (s, g, p) in v {
-            if let Some((last, _, last_p)) = out.last_mut() {
+            if let Some((last, last_g, last_p)) = out.last_mut() {
                 let (a, b) = (last.range(), s.range());
                 if a.end > b.start || (a.end == b.start && (last.is_empty() || s.is_empty())) {
                     let (start, end) = (a.start, a.end.max(b.end));
-                    *last = if last.reversed() {
+                    // Direction comes from a non-empty side, the primary's when it has one.
+                    let rev = if (p || last.is_empty()) && !s.is_empty() {
+                        s.reversed()
+                    } else {
+                        last.reversed()
+                    };
+                    if p {
+                        *last_g = g;
+                    }
+                    *last = if rev {
                         Selection {
                             anchor: end,
                             head: start,
@@ -272,7 +289,7 @@ impl Buffer {
             }
             out.push((s, g, p));
         }
-        if keep && out.len() == n {
+        if keep {
             self.goals = out.iter().map(|(_, g, _)| *g).collect();
         }
         let pi = out.iter().position(|(_, _, p)| *p).unwrap_or(0);
@@ -383,9 +400,14 @@ impl Buffer {
     /// Replace `range` with `text`, leaving a caret after the insertion.
     /// Drops the extra cursors first (IME path edits one range).
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let (before, n) = (self.state(), self.undo.len());
         self.extra.clear();
         self.goals.clear();
         self.edit(vec![(range, text.to_string())]);
+        // Undo should bring back the cursors dropped above.
+        if self.undo.len() > n {
+            self.undo.last_mut().unwrap().before = before;
+        }
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -471,15 +493,48 @@ impl Buffer {
     }
 
     /// Paste: one line per cursor when the line count matches (and there
-    /// are several cursors), else the full text at each cursor.
+    /// are several cursors), else the full text at each cursor. Text from a
+    /// whole-line copy/cut goes in as whole lines above each caret's line.
     pub fn paste(&mut self, text: &str) {
+        let text = &text.replace("\r\n", "\n").replace('\r', "\n");
         let pieces: Vec<&str> = text
             .strip_suffix('\n')
             .unwrap_or(text)
             .split('\n')
             .collect();
         let all = self.all();
-        if all.len() > 1 && pieces.len() == all.len() {
+        let line_mode = self.line_copy.borrow().as_ref() == Some(text);
+        if line_mode && all.iter().all(|s| s.is_empty()) {
+            // One piece per distinct caret line (as copy_text made them), else
+            // the whole text; carets keep their place in the shifted text.
+            let lines: Vec<usize> = all.iter().map(|s| self.line_of(s.head)).collect();
+            let mut distinct = lines.clone();
+            distinct.dedup();
+            let split = distinct.len() > 1 && pieces.len() == distinct.len();
+            let (mut parts, mut carets) = (Vec::new(), Vec::new());
+            let (mut prev, mut k, mut shift) = (None, 0, 0);
+            for (s, &line) in all.iter().zip(&lines) {
+                let t = if prev.replace(line) == Some(line) {
+                    String::new()
+                } else if split {
+                    k += 1;
+                    format!("{}\n", pieces[k - 1])
+                } else {
+                    text.clone()
+                };
+                shift += t.chars().count();
+                carets.push(Selection::caret(s.head + shift));
+                let at = self.line_start(line);
+                parts.push((at..at, t));
+            }
+            let (pi, n) = (self.primary_index(&all), self.undo.len());
+            self.edit(parts);
+            self.set_all(carets, pi);
+            if self.undo.len() > n {
+                self.undo.last_mut().unwrap().after = self.state();
+            }
+        } else if all.len() > 1 && pieces.len() == all.len() && pieces.iter().any(|p| !p.is_empty())
+        {
             let parts = all
                 .into_iter()
                 .zip(pieces)
@@ -603,8 +658,18 @@ impl Buffer {
     /// primary's text (wrapping) as the new primary.
     pub fn add_next_occurrence(&mut self) {
         if self.sel.is_empty() {
+            // Each caret takes the word after it, else the word before it, else stays.
             return self.map(|b, s| {
-                let r = b.word_range(s.head);
+                if !s.is_empty() {
+                    return s;
+                }
+                let mut r = b.word_range(s.head);
+                if r.is_empty() && s.head > 0 {
+                    r = b.word_range(s.head - 1);
+                }
+                if r.is_empty() {
+                    return s;
+                }
                 Selection {
                     anchor: r.start,
                     head: r.end,
@@ -1293,6 +1358,103 @@ mod tests {
         let mut b = multi("a\nb\nc", &[c(4), c(2)], 4);
         b.insert("x");
         assert_eq!(b.take_edited_line(), Some(1));
+    }
+
+    #[test]
+    fn merge_takes_direction_of_primary_selection() {
+        let mut b = multi("abc", &[c(0), c(2)], 2);
+        b.doc_start(true);
+        assert_eq!(b.selections(), vec![s(2, 0)]);
+    }
+
+    #[test]
+    fn merge_caret_into_reversed_stays_reversed() {
+        let b = multi("abcdefgh", &[c(3), s(6, 3)], 6);
+        assert_eq!(b.selections(), vec![s(6, 3)]);
+    }
+
+    #[test]
+    fn add_next_occurrence_takes_word_before_caret() {
+        let mut b = buf("foo bar foo", 3);
+        b.add_next_occurrence();
+        assert_eq!(b.selections(), vec![s(0, 3)]);
+    }
+
+    #[test]
+    fn add_next_occurrence_without_word_leaves_caret() {
+        let mut b = buf("foo\n", 4);
+        b.add_next_occurrence();
+        assert_eq!(b.selections(), vec![c(4)]);
+    }
+
+    #[test]
+    fn add_next_occurrence_keeps_extra_selections() {
+        let mut b = multi("foo bar", &[c(5), s(0, 3)], 5);
+        b.add_next_occurrence();
+        assert_eq!(b.selections(), vec![s(0, 3), s(4, 7)]);
+    }
+
+    #[test]
+    fn merge_keeps_goals_of_surviving_cursors() {
+        let mut b = multi("a\nb\nabcdef\nxy\nabcdef", &[c(0), c(2), c(19)], 0);
+        b.vertical(-1, false);
+        b.vertical(-1, false);
+        assert_eq!(heads(&b), vec![0, 9]);
+    }
+
+    #[test]
+    fn undo_replace_restores_extra_cursors() {
+        let mut b = multi("abc", &[c(0), c(2)], 2);
+        b.replace(0..0, "x");
+        b.undo();
+        assert_eq!(b.text(), "abc");
+        assert_eq!(b.selections(), vec![c(0), c(2)]);
+    }
+
+    #[test]
+    fn line_cut_then_paste_restores_lines() {
+        let mut b = multi("a\nX\nb\nY\n", &[c(0), c(4)], 0);
+        let clip = b.cut();
+        assert_eq!(clip, "a\nb\n");
+        assert_eq!(b.text(), "X\nY\n");
+        b.paste(&clip);
+        assert_eq!(b.text(), "a\nX\nb\nY\n");
+    }
+
+    #[test]
+    fn line_paste_once_per_line() {
+        let mut b = multi("ab\ncd", &[c(3), c(4)], 3);
+        let clip = b.copy_text();
+        b.paste(&clip);
+        assert_eq!(b.text(), "ab\ncd\ncd");
+        assert_eq!(b.selections(), vec![c(6), c(7)]);
+    }
+
+    #[test]
+    fn line_paste_pairs_pieces_with_distinct_lines() {
+        let mut b = multi("ab\ncd\nef", &[c(0), c(1), c(6)], 0);
+        let clip = b.copy_text();
+        b.paste(&clip);
+        assert_eq!(b.text(), "ab\nab\ncd\nef\nef");
+        assert_eq!(b.selections(), vec![c(3), c(4), c(12)]);
+        b.undo();
+        assert_eq!(b.selections(), vec![c(0), c(1), c(6)]);
+        b.redo();
+        assert_eq!(b.selections(), vec![c(3), c(4), c(12)]);
+    }
+
+    #[test]
+    fn paste_blank_lines_is_not_a_no_op() {
+        let mut b = multi("ab\ncd", &[c(1), c(4)], 1);
+        b.paste("\n\n");
+        assert_eq!(b.text(), "a\n\nb\nc\n\nd");
+    }
+
+    #[test]
+    fn paste_normalizes_line_endings() {
+        let mut b = buf("x", 0);
+        b.paste("a\r\nb\rc");
+        assert_eq!(b.text(), "a\nb\ncx");
     }
 
     #[test]
