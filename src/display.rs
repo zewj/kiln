@@ -80,6 +80,73 @@ pub fn cols(line: impl Iterator<Item = char>, tab_width: usize) -> usize {
     })
 }
 
+/// Display columns of `line`'s leading whitespace, reading at most `max` chars; `None` if blank.
+pub fn leading_cols(
+    line: impl Iterator<Item = char>,
+    tab_width: usize,
+    max: usize,
+) -> Option<usize> {
+    let tab_width = tab_width.max(1);
+    let (mut col, mut n) = (0, 0);
+    for ch in line.take(max) {
+        match ch {
+            '\t' => col += tab_width - col % tab_width,
+            c if c.is_whitespace() => col += 1,
+            _ => return Some(col),
+        }
+        n += 1;
+    }
+    (n == max).then_some(col)
+}
+
+/// Indent-guide depth per line from `leading_cols`: a blank line takes the smaller indent of the
+/// nearest non-blank lines above and below it (0 if one side has none in the slice).
+pub fn guide_indents(lines: &[Option<usize>]) -> Vec<usize> {
+    let mut prev = None;
+    let mut out: Vec<usize> = lines
+        .iter()
+        .map(|l| {
+            prev = l.or(prev);
+            l.or(prev).unwrap_or(0)
+        })
+        .collect();
+    let mut next = None;
+    for (o, l) in out.iter_mut().zip(lines).rev() {
+        match l {
+            Some(n) => next = Some(*n),
+            None => *o = (*o).min(next.unwrap_or(0)),
+        }
+    }
+    out
+}
+
+/// Line char nearest display column `col` (a tab snaps to its closer edge), and whether the line
+/// reaches `col`. Past the end gives the line's char count.
+pub fn char_at_col(
+    line: impl Iterator<Item = char>,
+    tab_width: usize,
+    col: usize,
+) -> (usize, bool) {
+    let tab_width = tab_width.max(1);
+    let (mut c, mut n) = (0, 0);
+    for ch in line {
+        if c >= col {
+            return (n, true);
+        }
+        let w = if ch == '\t' {
+            tab_width - c % tab_width
+        } else {
+            1
+        };
+        if c + w > col {
+            return (if 2 * (col - c) >= w { n + 1 } else { n }, true);
+        }
+        c += w;
+        n += 1;
+    }
+    (n, c >= col)
+}
+
 impl DisplayLine {
     /// Byte of line char `col` in `text`; chars outside the window clamp to its ends.
     pub fn byte_for_char(&self, col: usize) -> usize {
@@ -237,5 +304,36 @@ mod tests {
     fn cols_counts_tab_stops() {
         assert_eq!(cols("a\tb".chars(), 4), 5);
         assert_eq!(cols("".chars(), 4), 0);
+    }
+
+    #[test]
+    fn leading_cols_expands_tabs_and_blank_is_none() {
+        assert_eq!(leading_cols("    x".chars(), 4, 100), Some(4));
+        assert_eq!(leading_cols("\t  x".chars(), 4, 100), Some(6));
+        assert_eq!(leading_cols("x".chars(), 4, 100), Some(0));
+        assert_eq!(leading_cols("   ".chars(), 4, 100), None);
+        assert_eq!(leading_cols("".chars(), 4, 100), None);
+        // The scan stops at `max` chars.
+        assert_eq!(leading_cols("          x".chars(), 4, 3), Some(3));
+    }
+
+    #[test]
+    fn blank_lines_take_the_smaller_neighbour_indent() {
+        let got = guide_indents(&[Some(4), None, None, Some(8), None, Some(0)]);
+        assert_eq!(got, vec![4, 4, 4, 8, 0, 0]);
+        // A blank run at either end has nothing on that side: no guides.
+        assert_eq!(guide_indents(&[None, Some(4), None]), vec![0, 4, 0]);
+    }
+
+    #[test]
+    fn char_at_col_snaps_tabs_and_reports_short_lines() {
+        assert_eq!(char_at_col("abcd".chars(), 4, 2), (2, true));
+        assert_eq!(char_at_col("abcd".chars(), 4, 4), (4, true));
+        assert_eq!(char_at_col("ab".chars(), 4, 5), (2, false));
+        // "\tx": the tab covers cols 0..4; col 1 snaps left, col 3 right.
+        assert_eq!(char_at_col("\tx".chars(), 4, 1), (0, true));
+        assert_eq!(char_at_col("\tx".chars(), 4, 3), (1, true));
+        assert_eq!(char_at_col("\tx".chars(), 4, 5), (2, true));
+        assert_eq!(char_at_col("".chars(), 4, 0), (0, true));
     }
 }

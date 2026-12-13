@@ -1,7 +1,7 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
-use crate::buffer::{Buffer, SavedSelections, Selection};
-use crate::display::{DisplayLine, cols, expand_cols};
+use crate::buffer::{Buffer, SavedSelections, Selection, word_hits};
+use crate::display::{DisplayLine, cols, expand_cols, guide_indents, leading_cols};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::minimap::{Minimap, colored_blocks};
 use crate::minimap_view::MinimapView;
@@ -178,6 +178,10 @@ pub(crate) const STATUS_BG: u32 = 0x18191c;
 pub(crate) const ACCENT: u32 = 0xe5c07b;
 /// Lines longer than this many chars shape only the columns in view.
 const WINDOW_FROM: usize = 1000;
+/// Lines a blank line looks up and down for the indent its guides continue.
+const GUIDE_LOOK: usize = 50;
+/// Leading chars read per line for indent guides.
+const GUIDE_SCAN: usize = 400;
 
 /// Columns of a line the minimap draws.
 const MINI_COLS: usize = 100;
@@ -236,6 +240,8 @@ struct Layout {
     lines: Vec<(Pixels, ShapedLine, DisplayLine)>,
     /// Horizontal scroll limit from the lines in view, for the wheel.
     max_x: f32,
+    /// Width of one display column in px.
+    char_w: f32,
     viewport_lines: usize,
     /// Text area size in px, for the minimap.
     height: f32,
@@ -252,6 +258,8 @@ pub struct Editor {
     layout: Option<Layout>,
     autoscroll: Option<Reveal>,
     selecting: bool,
+    /// Display (line, column) where an Alt or middle-button column drag started.
+    column_from: Option<(usize, usize)>,
     status: Option<SharedString>,
     highlighter: Highlighter,
     epoch: std::time::Instant,
@@ -321,6 +329,7 @@ impl Editor {
             layout: None,
             autoscroll: Some(Reveal::Keyboard),
             selecting: false,
+            column_from: None,
             status: None,
             epoch: std::time::Instant::now(),
             mini_drag: Rc::default(),
@@ -498,8 +507,29 @@ impl Editor {
         start + dl.char_for_byte(byte)
     }
 
+    /// Display (line, column) under `pos`, counting columns past a line's end (monospace).
+    fn line_col_for_point(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let Some(l) = &self.layout else { return (0, 0) };
+        let row = l.first_line as f32 + ((pos.y - l.text_origin.y) / l.line_height).floor();
+        let col = ((pos.x - l.text_origin.x) / px(1.) + self.hscroll.y) / l.char_w;
+        let last = self.buffer.len_lines() - 1;
+        (
+            (row.max(0.) as usize).min(last),
+            col.round().max(0.) as usize,
+        )
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if ev.modifiers.alt || ev.button == MouseButton::Middle {
+            let at = self.line_col_for_point(ev.position);
+            let tab = crate::settings::get(cx).tab_size;
+            self.buffer.tracked(|b| b.column_select(at, at, tab));
+            self.column_from = Some(at);
+            self.marked = None;
+            cx.notify();
+            return;
+        }
         let at = self.index_for_point(ev.position);
         let plain = ev.click_count < 2 && !ev.modifiers.control;
         self.buffer.tracked(|b| match ev.click_count {
@@ -524,7 +554,18 @@ impl Editor {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting {
+        if let Some(from) = self.column_from {
+            // The button came up where no mouse-up reached us.
+            if ev.pressed_button.is_none() {
+                self.column_from = None;
+                return;
+            }
+            let to = self.line_col_for_point(ev.position);
+            let tab = crate::settings::get(cx).tab_size;
+            self.buffer.column_select(from, to, tab);
+            self.autoscroll = Some(Reveal::Drag);
+            cx.notify();
+        } else if self.selecting {
             let at = self.index_for_point(ev.position);
             self.buffer.move_to(at, true);
             self.autoscroll = Some(Reveal::Drag);
@@ -534,6 +575,7 @@ impl Editor {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.column_from = None;
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -717,9 +759,19 @@ impl Render for Editor {
                 format!("Ln {}, Col {}", line + 1, col + 1).into()
             }
         });
-        let status_right = format!("{}   UTF-8", if self.buffer.crlf { "CRLF" } else { "LF" });
-
         let font = crate::settings::get(cx);
+        let status_right = format!(
+            "{}   UTF-8   {}: {}   {}",
+            if self.buffer.crlf { "CRLF" } else { "LF" },
+            if font.translate_tabs_to_spaces {
+                "Spaces"
+            } else {
+                "Tab Size"
+            },
+            font.tab_size,
+            self.highlighter.syntax_name(),
+        );
+
         let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
         let el = div()
             .key_context("Editor")
@@ -828,6 +880,9 @@ impl Render for Editor {
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .flex()
@@ -1182,6 +1237,28 @@ impl Element for TextArea {
             })
             .collect();
         let focused = ed.focus_handle.is_focused(window);
+        // Outline other occurrences of the word at the caret or selection, in view only.
+        let word = b.highlight_word();
+        let primary = b.sel.range();
+        let occurrence = themed(|s| s.selection_border.or(s.selection), SELECTION);
+        // Indent guides; blank lines look a bounded distance for their neighbours' indents.
+        let (look_from, look_to) = (
+            first.saturating_sub(GUIDE_LOOK),
+            (last + GUIDE_LOOK).min(total),
+        );
+        let indents = guide_indents(
+            &(look_from..look_to)
+                .map(|l| {
+                    let s = b.line_start(l);
+                    leading_cols(
+                        b.rope().chars_at(s).take(b.line_end(l) - s),
+                        tab_size,
+                        GUIDE_SCAN,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
 
         let mut out = Prepaint {
             text_bounds: Bounds::from_corners(point(text_x, bounds.top()), bounds.bottom_right()),
@@ -1240,6 +1317,31 @@ impl Element for TextArea {
             );
             out.gutter
                 .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
+
+            for col in (0..indents[line - look_from]).step_by(tab_size.max(1)) {
+                let x = text_x + px(col as f32 * cw - scroll_x);
+                out.quads
+                    .push(fill(Bounds::new(point(x, y), size(px(1.), lh)), guide));
+            }
+
+            // shortcut: searches the drawn text, so a word cut by a long line's window edge can
+            // match as whole; harmless, the window is wider than the view.
+            for h in word
+                .as_deref()
+                .map(|w| word_hits(&dl.text, w))
+                .unwrap_or_default()
+            {
+                let (s, e) = (ls + dl.char_for_byte(h.start), ls + dl.char_for_byte(h.end));
+                if s <= primary.start && primary.end <= e {
+                    continue;
+                }
+                let (x0, x1) = (shaped.x_for_index(h.start), shaped.x_for_index(h.end));
+                out.quads.push(gpui::outline(
+                    Bounds::from_corners(point(ox + x0, y), point(ox + x1, y + lh)),
+                    occurrence,
+                    gpui::BorderStyle::Solid,
+                ));
+            }
 
             // Selections on this line.
             for sel in sels.iter().map(|s| s.range()) {
@@ -1308,6 +1410,7 @@ impl Element for TextArea {
                 lines: shaped_lines,
                 viewport_lines,
                 max_x: mx,
+                char_w: cw,
                 height: bounds.size.height / px(1.),
                 width: bounds.size.width / px(1.),
             });
