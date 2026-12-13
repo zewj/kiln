@@ -861,7 +861,8 @@ impl Editor {
         }
         let (row, drawn) = self.row_at(pos);
         let b = &self.buffer;
-        if let Some(d) = drawn.map(|i| &l.rows[i]) {
+        // The last frame's rows may name lines an edit since then removed.
+        if let Some(d) = drawn.map(|i| &l.rows[i]).filter(|d| d.line < b.len_lines()) {
             let byte = d.shaped.closest_index_for_x(pos.x - d.x0);
             let at = b.line_start(d.line) + d.dl.char_for_byte(byte);
             // Past the end of a wrapped row: stay on it rather than start the next.
@@ -1641,8 +1642,13 @@ impl Element for TextArea {
         let want_wrap = self.editor.read(cx).wrapping(cx);
         // One column spare for the caret after a full row.
         let wrap_cols = ((text_w / cw).floor() as usize).saturating_sub(1).max(1);
+        let focused = self.editor.read(cx).focus_handle.is_focused(window);
         let (rows, spans, mx, first_row) = self.editor.update(cx, |ed, _| {
             ed.sync_edits();
+            // Focus went elsewhere (palette, find bar): the popup goes, or it would come back.
+            if !focused {
+                ed.close_completion();
+            }
             let lh_f = lh / px(1.);
             // Wrap turned on or off, or the width or tab size changed: keep the top line put.
             let stale = match &ed.wrap {
@@ -1762,7 +1768,6 @@ impl Element for TextArea {
                 (l, s.head - b.line_start(l))
             })
             .collect();
-        let focused = ed.focus_handle.is_focused(window);
         // Outline other occurrences of the word at the caret or selection, in view only.
         let word = b.highlight_word();
         let primary = b.sel.range();
