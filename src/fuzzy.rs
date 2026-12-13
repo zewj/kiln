@@ -8,6 +8,9 @@ const FILE_NAME: i64 = 200;
 const CONTIGUOUS: i64 = WORD_START + FILE_NAME;
 
 fn lower(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     c.to_lowercase().next().unwrap_or(c)
 }
 
@@ -18,62 +21,82 @@ pub fn score(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
     if q.is_empty() {
         return Some((0, vec![]));
     }
-    let c: Vec<char> = candidate.chars().collect();
-    let (n, m) = (q.len(), c.len());
-    let name_start = c
-        .iter()
-        .rposition(|&ch| ch == '/' || ch == '\\')
-        .map_or(0, |p| p + 1);
-    let bonus: Vec<i64> = (0..m)
-        .map(|j| {
-            let word = j == 0
-                || "/\\_-. ".contains(c[j - 1])
-                || (c[j - 1].is_lowercase() && c[j].is_uppercase());
-            (if word { WORD_START } else { 0 }) + (if j >= name_start { FILE_NAME } else { 0 })
-        })
-        .collect();
+    // Cheap rejection before building the tables: most candidates are not a subsequence.
+    let mut want = q.iter().peekable();
+    for ch in candidate.chars() {
+        if want.peek().is_some_and(|&&w| lower(ch) == w) {
+            want.next();
+        }
+    }
+    if want.peek().is_some() {
+        return None;
+    }
+    // Lowercased chars and per-char bonus in one pass.
+    let mut lc: Vec<char> = Vec::with_capacity(candidate.len());
+    let mut bonus: Vec<i64> = Vec::with_capacity(candidate.len());
+    let mut name_start = 0;
+    let mut prev: Option<char> = None;
+    for (j, ch) in candidate.chars().enumerate() {
+        let word = prev.is_none_or(|p| {
+            matches!(p, '/' | '\\' | '_' | '-' | '.' | ' ')
+                || (p.is_lowercase() && ch.is_uppercase())
+        });
+        bonus.push(if word { WORD_START } else { 0 });
+        lc.push(lower(ch));
+        if ch == '/' || ch == '\\' {
+            name_start = j + 1;
+        }
+        prev = Some(ch);
+    }
+    for b in &mut bonus[name_start..] {
+        *b += FILE_NAME;
+    }
+    let (n, m) = (q.len(), lc.len());
 
-    // dp[i][j]: best score with q[i] matched at c[j]; from[i][j]: where q[i-1] matched.
-    let mut dp = vec![vec![None::<i64>; m]; n];
-    let mut from = vec![vec![0usize; m]; n];
-    for (j, &ch) in c.iter().enumerate() {
-        if lower(ch) == q[0] {
-            dp[0][j] = Some(bonus[j]);
+    // dp[i*m + j]: best score with q[i] matched at char j (NONE: impossible);
+    // from[i*m + j]: where q[i-1] matched.
+    const NONE: i64 = i64::MIN;
+    let mut dp = vec![NONE; n * m];
+    let mut from = vec![0usize; if n > 1 { n * m } else { 0 }];
+    for (j, &ch) in lc.iter().enumerate() {
+        if ch == q[0] {
+            dp[j] = bonus[j];
         }
     }
     for i in 1..n {
-        let mut best: Option<(i64, usize)> = None; // best dp[i-1][k] for k <= j-2
+        let (done, rest) = dp.split_at_mut(i * m);
+        let (prev, cur) = (&done[(i - 1) * m..], &mut rest[..m]);
+        let mut best: Option<(i64, usize)> = None; // best prev[k] for k <= j-2
         for j in 1..m {
-            if j >= 2
-                && let Some(v) = dp[i - 1][j - 2]
-                && !matches!(best, Some((b, _)) if b >= v)
-            {
-                best = Some((v, j - 2));
+            if j >= 2 && prev[j - 2] != NONE && !matches!(best, Some((b, _)) if b >= prev[j - 2]) {
+                best = Some((prev[j - 2], j - 2));
             }
-            if lower(c[j]) != q[i] {
+            if lc[j] != q[i] {
                 continue;
             }
-            let consec = dp[i - 1][j - 1].map(|v| (v + CONSECUTIVE, j - 1));
+            let consec = (prev[j - 1] != NONE).then(|| (prev[j - 1] + CONSECUTIVE, j - 1));
             let pick = match (consec, best) {
                 (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
                 (a, b) => a.or(b),
             };
             if let Some((v, k)) = pick {
-                dp[i][j] = Some(v + bonus[j]);
-                from[i][j] = k;
+                cur[j] = v + bonus[j];
+                from[i * m + j] = k;
             }
         }
     }
 
+    let last = &dp[(n - 1) * m..];
     let (mut j, total) = (0..m)
-        .filter_map(|j| dp[n - 1][j].map(|v| (j, v)))
+        .filter(|&j| last[j] != NONE)
+        .map(|j| (j, last[j]))
         .max_by_key(|&(j, v)| (v, Reverse(j)))?;
 
     // A contiguous occurrence of the whole query starting at a word start outranks any
     // scattered alignment: the bonus exceeds the most a scatter can gain per char.
     // Mid-word runs get no bonus, so acronyms (fb -> foo_bar) still beat surfboard.
     let run = (0..=m - n)
-        .filter(|&s| bonus[s] >= WORD_START && (0..n).all(|k| lower(c[s + k]) == q[k]))
+        .filter(|&s| bonus[s] >= WORD_START && lc[s..s + n] == q[..])
         .map(|s| {
             let v = bonus[s..s + n].iter().sum::<i64>() + (n as i64 - 1) * CONSECUTIVE;
             (s, v + CONTIGUOUS * n as i64)
@@ -87,7 +110,7 @@ pub fn score(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
 
     let mut idx = vec![j];
     for i in (1..n).rev() {
-        j = from[i][j];
+        j = from[i * m + j];
         idx.push(j);
     }
     idx.reverse();
@@ -102,7 +125,8 @@ pub fn filter(query: &str, items: &[String]) -> Vec<(usize, i64, Vec<usize>)> {
         .enumerate()
         .filter_map(|(i, s)| score(query, s).map(|(sc, idx)| (i, sc, idx)))
         .collect();
-    out.sort_by_key(|&(i, sc, _)| (Reverse(sc), items[i].chars().count()));
+    // Cached: counting chars per comparison dominated large lists. The index keeps ties stable.
+    out.sort_by_cached_key(|&(i, sc, _)| (Reverse(sc), items[i].chars().count(), i));
     out
 }
 

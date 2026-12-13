@@ -50,11 +50,20 @@ fn matches<'t>(
 }
 
 /// Non-overlapping, non-empty match char ranges, at most `limit`.
+/// `find_iter` (no capture groups) with a running char count instead of per-match rope lookups.
 pub fn find_all(rope: &Rope, re: &Regex, limit: usize) -> Vec<Range<usize>> {
     let text = rope.to_string();
-    matches(rope, &text, re)
-        .map(|(r, _)| r)
+    let (mut byte, mut ch) = (0, 0);
+    re.find_iter(&text)
+        .filter(|m| !m.is_empty())
         .take(limit)
+        .map(|m| {
+            ch += text[byte..m.start()].chars().count();
+            let start = ch;
+            ch += m.as_str().chars().count();
+            byte = m.end();
+            start..ch
+        })
         .collect()
 }
 
