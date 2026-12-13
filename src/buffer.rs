@@ -9,6 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A buffer's selections, primary first.
+#[derive(Clone, Debug)]
+pub struct SavedSelections(Vec<Selection>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Selection {
     pub anchor: usize,
@@ -702,6 +706,35 @@ impl Buffer {
             .collect();
         self.goals.clear();
         self.set_all(v, 0);
+        self.can_merge = false;
+    }
+
+    /// Char index of 0-based `line`, `col` (both clamped); no `col` means the first non-blank.
+    pub fn goto_target(&self, line: usize, col: Option<usize>) -> usize {
+        let line = line.min(self.len_lines() - 1);
+        let start = self.line_start(line);
+        start
+            + match col {
+                Some(c) => c.min(self.line_end(line) - start),
+                None => self
+                    .line_text(line)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count(),
+            }
+    }
+
+    /// Every selection, for putting back later with `restore_selections` (e.g. after a preview).
+    pub fn save_selections(&self) -> SavedSelections {
+        let mut v = vec![self.sel];
+        v.extend_from_slice(&self.extra);
+        SavedSelections(v)
+    }
+
+    /// Put back what `save_selections` returned, clamped to the current text.
+    pub fn restore_selections(&mut self, saved: &SavedSelections) {
+        self.goals.clear();
+        self.set_all(saved.0.clone(), 0);
         self.can_merge = false;
     }
 
@@ -2400,5 +2433,46 @@ mod tests {
         let b = one_step(multi("a\nb\nc", &[c(0), c(1)], 0), Buffer::join_lines);
         assert_eq!(b.text(), "a b\nc");
         assert_eq!(b.selections(), vec![c(0), c(1)]);
+    }
+
+    #[test]
+    fn restore_selections_brings_back_every_cursor_and_the_primary() {
+        let mut b = multi("ab\ncd\nef", &[s(0, 1), c(4), c(7)], 4);
+        let saved = b.save_selections();
+        b.set_selection(c(2));
+        b.restore_selections(&saved);
+        assert_eq!(b.selections(), vec![s(0, 1), c(4), c(7)]);
+        assert_eq!(b.sel, c(4));
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn restore_selections_clamps_to_shorter_text() {
+        let mut b = Buffer::from_str("abcdef");
+        b.set_selection(c(6));
+        let saved = b.save_selections();
+        b.select_all();
+        b.replace(0..6, "ab");
+        b.restore_selections(&saved);
+        assert_eq!(b.selections(), vec![c(2)]);
+    }
+
+    #[test]
+    fn goto_target_clamps_line_and_column() {
+        let b = Buffer::from_str("ab\n    cd\n");
+        assert_eq!(b.goto_target(0, Some(1)), 1);
+        assert_eq!(b.goto_target(0, Some(9)), 2);
+        assert_eq!(b.goto_target(1, Some(0)), 3);
+        assert_eq!(b.goto_target(9, Some(0)), 10);
+        assert_eq!(b.goto_target(2, Some(5)), 10);
+    }
+
+    #[test]
+    fn goto_target_without_column_is_first_non_blank() {
+        let b = Buffer::from_str("ab\n    cd\n\t\n");
+        assert_eq!(b.goto_target(0, None), 0);
+        assert_eq!(b.goto_target(1, None), 7);
+        assert_eq!(b.goto_target(2, None), 11);
+        assert_eq!(b.goto_target(3, None), 12);
     }
 }

@@ -7,6 +7,8 @@ pub enum Reveal {
     Keyboard,
     /// Mouse drag: the caret is under the pointer, so only the current view matters.
     Drag,
+    /// Jumps (goto line/symbol): an off-screen caret lands mid-view instead of at an edge.
+    Center,
 }
 
 #[derive(Default)]
@@ -57,17 +59,28 @@ impl Scroll {
         self.target.is_some()
     }
 
+    /// Jump straight to view top `y`, dropping any glide.
+    pub fn set_y(&mut self, y: f32) {
+        self.y = y;
+        self.target = None;
+    }
+
     /// Bring a caret line at `caret_y` into a view `height` tall.
     pub fn reveal(&mut self, caret_y: f32, lh: f32, height: f32, kind: Reveal) {
         let top = match kind {
             Reveal::Keyboard => self.target.unwrap_or(self.y),
             Reveal::Drag => self.y,
+            Reveal::Center => self.target.unwrap_or(self.y),
         };
         if let Some(y) = fit(caret_y, lh, top, height) {
+            let y = match kind {
+                Reveal::Center => (caret_y + lh / 2. - height / 2.).max(0.),
+                _ => y,
+            };
             self.target = match kind {
                 // Keep the wheel glide going, shifted by the same nudge.
                 Reveal::Drag => self.target.map(|t| t + y - self.y),
-                Reveal::Keyboard => None,
+                Reveal::Keyboard | Reveal::Center => None,
             };
             self.y = y;
         }
@@ -289,5 +302,39 @@ mod tests {
         s.tick(10.000_005, max);
         assert!(s.y < 600_060., "snapped without easing");
         assert!(s.target.is_some());
+    }
+
+    #[test]
+    fn test_center_reveal_puts_offscreen_caret_mid_view() {
+        let mut s = Scroll::default();
+        s.reveal(1000., LH, H, Reveal::Center);
+        assert_eq!(s.y, 1000. + LH / 2. - H / 2.);
+    }
+
+    #[test]
+    fn test_center_reveal_leaves_visible_caret_alone() {
+        let mut s = Scroll::default();
+        s.reveal(60., LH, H, Reveal::Center);
+        assert_eq!(s.y, 0.);
+    }
+
+    #[test]
+    fn test_center_reveal_near_top_does_not_go_negative() {
+        let mut s = Scroll {
+            y: 500.,
+            ..Default::default()
+        };
+        s.reveal(20., LH, H, Reveal::Center);
+        assert_eq!(s.y, 0.);
+    }
+
+    #[test]
+    fn test_set_y_stops_glide() {
+        let mut s = Scroll::default();
+        s.wheel(-60., MAX, 0.);
+        s.set_y(300.);
+        assert_eq!(s.y, 300.);
+        assert!(!s.tick(0.016, MAX));
+        assert_eq!(s.y, 300.);
     }
 }

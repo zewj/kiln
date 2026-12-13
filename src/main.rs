@@ -16,6 +16,7 @@ mod panes;
 mod scroll;
 mod search;
 mod sidebar;
+mod symbols;
 mod tabbar;
 mod tabs;
 mod tree;
