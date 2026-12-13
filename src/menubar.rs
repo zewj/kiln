@@ -4,8 +4,8 @@
 use crate::editor::ui;
 use crate::workspace::Workspace;
 use gpui::{
-    Action, Context, FocusHandle, Focusable, KeyBinding, Modifiers, ModifiersChangedEvent,
-    MouseButton, PromptLevel, Window, actions, deferred, div, prelude::*, px,
+    Action, Context, FocusHandle, Focusable, KeyBinding, Modifiers, MouseButton, PromptLevel,
+    Window, actions, deferred, div, prelude::*, px,
 };
 use std::{collections::HashSet, path::PathBuf};
 
@@ -47,6 +47,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     use KeyBinding as K;
     let (w, m) = (Some("Workspace"), Some("MenuBar"));
     let mut v = vec![
+        // gpui sends a lone Alt press-and-release as the key "alt"; any key between cancels it.
+        K::new("alt", FocusMenuBar, w),
         K::new("f10", FocusMenuBar, w),
         K::new("up", MenuUp, m),
         K::new("down", MenuDown, m),
@@ -670,30 +672,6 @@ fn step(items: &[Item], from: Option<usize>, down: bool) -> Option<usize> {
         .find(|&i| ok(i))
 }
 
-/// Alt pressed and released with nothing in between.
-#[derive(Default)]
-pub struct AltTap {
-    prev: Modifiers,
-    armed: bool,
-}
-
-impl AltTap {
-    /// A modifiers change; true when it completes a tap.
-    pub fn modifiers(&mut self, m: &Modifiers) -> bool {
-        let none = Modifiers::default();
-        let alt_only = *m == Modifiers::alt();
-        let fire = self.armed && *m == none;
-        self.armed = alt_only && self.prev == none;
-        self.prev = *m;
-        fire
-    }
-
-    /// A key or click came between press and release.
-    pub fn cancel(&mut self) {
-        self.armed = false;
-    }
-}
-
 /// One keystroke as Sublime shows it: "Ctrl+Shift+P".
 pub fn stroke_text(m: &Modifiers, key: &str) -> String {
     let mut out = String::new();
@@ -734,7 +712,6 @@ pub struct MenuBar {
     back: Option<FocusHandle>,
     /// Built when the bar opens, with the recent lists of that moment.
     menus: Vec<Menu>,
-    alt: AltTap,
     /// `menu_visible`, flipped by View > Toggle Menu. Full screen and distraction-free mode hide
     /// the bar anyway; Alt and F10 still bring it up.
     shown: bool,
@@ -759,7 +736,6 @@ impl MenuBar {
             focus,
             back: None,
             menus: vec![],
-            alt: AltTap::default(),
             shown: crate::settings::get(cx).menu_visible,
         }
     }
@@ -790,26 +766,19 @@ fn hint(a: &dyn Action, target: &FocusHandle, window: &Window) -> String {
     pick(&all, is_default).map(keys_text).unwrap_or_default()
 }
 
-/// The bar's listeners on the workspace root: Alt tap, F10, Alt+letter, Toggle Menu, About.
+/// The bar's listeners on the workspace root: Alt / F10, Alt+letter, Toggle Menu, About.
 pub fn listen(d: gpui::Div, cx: &mut Context<Workspace>) -> gpui::Div {
-    d.on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, w, cx| {
-        if ws.menubar.alt.modifiers(&e.modifiers) {
-            ws.menu_toggle(w, cx)
-        }
-    }))
-    .capture_key_down(cx.listener(|ws, _, _, _| ws.menubar.alt.cancel()))
-    .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.menubar.alt.cancel()))
-    .on_action(cx.listener(|ws, _: &FocusMenuBar, w, cx| ws.menu_toggle(w, cx)))
-    .on_action(cx.listener(|ws, a: &OpenMenu, w, cx| ws.menu_open(a.0, true, w, cx)))
-    .on_action(cx.listener(|ws, _: &ToggleMenu, _, cx| {
-        ws.menubar.shown = !ws.menubar.shown;
-        cx.notify();
-    }))
-    .on_action(cx.listener(|_, _: &About, w, cx| {
-        let v = format!("kiln {}", env!("CARGO_PKG_VERSION"));
-        let detail = Some("A Sublime Text style editor");
-        drop(w.prompt(PromptLevel::Info, &v, detail, &["OK"], cx));
-    }))
+    d.on_action(cx.listener(|ws, _: &FocusMenuBar, w, cx| ws.menu_toggle(w, cx)))
+        .on_action(cx.listener(|ws, a: &OpenMenu, w, cx| ws.menu_open(a.0, true, w, cx)))
+        .on_action(cx.listener(|ws, _: &ToggleMenu, _, cx| {
+            ws.menubar.shown = !ws.menubar.shown;
+            cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &About, w, cx| {
+            let v = format!("kiln {}", env!("CARGO_PKG_VERSION"));
+            let detail = Some("A Sublime Text style editor");
+            drop(w.prompt(PromptLevel::Info, &v, detail, &["OK"], cx));
+        }))
 }
 
 impl Workspace {
@@ -853,12 +822,20 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Where items run: what had focus before the bar, if it is still drawn, else the editor.
+    fn menu_target(&self, window: &Window, cx: &Context<Self>) -> FocusHandle {
+        let back = self.menubar.back.clone();
+        let drawn = |f: &FocusHandle| window.is_action_available_in(&About, f, cx);
+        back.filter(drawn)
+            .unwrap_or_else(|| self.active_editor().focus_handle(cx))
+    }
+
     fn menu_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menubar.nav.take().is_none() {
+        if self.menubar.nav.is_none() {
             return;
         }
-        let back = self.menubar.back.take();
-        let back = back.unwrap_or_else(|| self.active_editor().focus_handle(cx));
+        let back = self.menu_target(window, cx);
+        (self.menubar.nav, self.menubar.back) = (None, None);
         window.focus(&back, cx);
         cx.notify();
     }
@@ -953,6 +930,17 @@ impl Workspace {
                 .border_b_1()
                 .border_color(ui(|u| u.border))
                 .text_color(ui(|u| u.fg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, w, cx| {
+                        // A click beside the titles: the bar's focus tracking took focus.
+                        cx.defer_in(w, |ws, w, cx| {
+                            if ws.menubar.nav.is_none() && ws.menubar.focus.is_focused(w) {
+                                w.focus(&ws.active_editor().focus_handle(cx), cx);
+                            }
+                        })
+                    }),
+                )
                 .on_action(cx.listener(|ws, _: &MenuUp, w, cx| ws.menu_key(Key::Up, w, cx)))
                 .on_action(cx.listener(|ws, _: &MenuDown, w, cx| ws.menu_key(Key::Down, w, cx)))
                 .on_action(cx.listener(|ws, _: &MenuLeft, w, cx| ws.menu_key(Key::Left, w, cx)))
@@ -970,11 +958,13 @@ impl Workspace {
         else {
             return div();
         };
-        let target = mb.back.clone();
-        let target = target.unwrap_or_else(|| self.active_editor().focus_handle(cx));
-        let (mut items, mut top, mut cols) = (&menu.items[..], 0., vec![]);
+        let target = self.menu_target(window, cx);
+        // Columns move up to stay in the window, as Windows' own menus do.
+        let room = window.viewport_size().height / px(1.) - BAR_H - 4.;
+        let (mut items, mut top, mut cols) = (&menu.items[..], 0f32, vec![]);
         for depth in 0..=nav.path.len() {
             let sel = nav.path.get(depth).copied();
+            top = top.min(room - offset(items, items.len())).max(0.);
             cols.push(menu_column(items, depth, sel, top, &target, window, cx));
             match sel.map(|i| (i, &items[i].kind)) {
                 Some((i, Kind::Sub(v))) => {
@@ -1011,7 +1001,7 @@ fn menu_column(
             ),
             Kind::Sub(_) => ("\u{25B8}".to_string(), true),
         };
-        let run = matches!(it.kind, Kind::Run(_)) && live;
+        let run = matches!(it.kind, Kind::Run(_));
         div()
             .id(("menu-row", depth * 10_000 + i))
             .h(px(ROW_H))
@@ -1315,28 +1305,6 @@ mod tests {
     }
 
     #[test]
-    fn alt_tap_fires_on_a_lone_alt_press_and_release() {
-        let mut t = AltTap::default();
-        assert!(!t.modifiers(&mods("a")));
-        assert!(t.modifiers(&mods("")));
-        // Alt+Shift+2 (a layout key), Alt+Q, Ctrl+Alt: no tap.
-        assert!(!t.modifiers(&mods("a")));
-        assert!(!t.modifiers(&mods("as")));
-        assert!(!t.modifiers(&mods("a")));
-        assert!(!t.modifiers(&mods("")));
-        t.modifiers(&mods("a"));
-        t.cancel();
-        assert!(!t.modifiers(&mods("")));
-        t.modifiers(&mods("c"));
-        assert!(!t.modifiers(&mods("ca")));
-        assert!(!t.modifiers(&mods("a")));
-        assert!(!t.modifiers(&mods("")));
-        // And it still works after all that.
-        t.modifiers(&mods("a"));
-        assert!(t.modifiers(&mods("")));
-    }
-
-    #[test]
     fn key_hints_read_like_sublimes() {
         assert_eq!(stroke_text(&mods("cs"), "p"), "Ctrl+Shift+P");
         assert_eq!(stroke_text(&mods(""), "f3"), "F3");
@@ -1350,19 +1318,25 @@ mod tests {
     fn access_keys_use_only_free_keys_and_alt_layouts_still_work() {
         let all = crate::settings::default_bindings();
         let text = |b: &KeyBinding| keys_text(b);
-        for b in all.iter().filter(|b| b.action().name() == "menubar::OpenMenu") {
+        for b in all
+            .iter()
+            .filter(|b| b.action().name() == "menubar::OpenMenu")
+        {
             let same = all.iter().filter(|o| text(o) == text(b)).count();
             assert_eq!(same, 1, "{} is bound elsewhere too", text(b));
         }
         let keymap = gpui::Keymap::new(all);
         let ctx = |c: &[&str]| -> Vec<gpui::KeyContext> {
-            c.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect()
+            c.iter()
+                .map(|c| gpui::KeyContext::parse(c).unwrap())
+                .collect()
         };
         let editor = ctx(&["Workspace", "Editor"]);
         for (keys, want) in [
             ("alt-f", "menubar::OpenMenu"),
             ("alt-i", "menubar::OpenMenu"),
             ("f10", "menubar::FocusMenuBar"),
+            ("alt", "menubar::FocusMenuBar"),
             ("ctrl-i", "workspace::IncrementalFind"),
             ("alt-shift-2", "workspace::LayoutColumns2"),
             ("alt-@", "workspace::LayoutColumns2"),

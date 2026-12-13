@@ -1287,6 +1287,12 @@ impl Workspace {
 
     fn on_find_event(&mut self, ev: &FindEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            FindEvent::QueryChanged(q) if q.text.is_empty() && self.incremental.is_some() => {
+                if let Some((ed, view, _)) = &self.incremental {
+                    ed.update(cx, |ed, cx| ed.restore_view(view, cx));
+                }
+                self.set_find_status("", cx)
+            }
             FindEvent::QueryChanged(q) => self.goto_match(q, Step::Here, true, cx),
             // Incremental find: Enter keeps the match (found now if a big buffer's search is
             // still running), Esc puts the selection back.
@@ -1386,6 +1392,9 @@ impl Workspace {
     /// newer search, an edit or another tab came first (`background` allows that). Incremental
     /// find searches from where it started instead of the selection.
     fn goto_match(&mut self, q: &Query, step: Step, background: bool, cx: &mut Context<Self>) {
+        if step != Step::Here {
+            self.find_task = None; // so incremental find's Enter keeps this step's match
+        }
         let Some(re) = self.compile(q, cx) else {
             return;
         };
@@ -1394,7 +1403,10 @@ impl Workspace {
         let b = ed.read(cx).buffer();
         let (asked_at, version) = (b.sel.range(), b.version());
         let sel = match &self.incremental {
-            Some((e, _, from)) if *e == ed && step == Step::Here => from.clone(),
+            Some((e, _, from)) if *e == ed && step == Step::Here => {
+                let len = b.len_chars(); // the buffer may have been edited since
+                from.start.min(len)..from.end.min(len)
+            }
             _ => asked_at.clone(),
         };
         if background && step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {

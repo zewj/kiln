@@ -315,7 +315,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
-    // The menu bar. Alt or F10 shows it while it is hidden; "View: Toggle Menu" flips it.
+    // Whether the menu bar is shown when a window opens; "View: Toggle Menu" flips it, and Alt
+    // or F10 shows it while it is hidden.
     "menu_visible": true,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
