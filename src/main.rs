@@ -69,7 +69,10 @@ pub(crate) fn all_workspaces(cx: &App) -> Vec<gpui::Entity<Workspace>> {
 }
 
 fn main() {
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let path = std::env::args_os()
+        .nth(1)
+        .filter(|a| !a.is_empty())
+        .map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
         let config_errors = settings::reload(settings::config_dir(), cx);
