@@ -48,11 +48,22 @@ impl Selection {
     }
 }
 
+/// Most edit parts kept for the folds between two `take_line_edits` (a background tab's
+/// Replace All may never be taken); past it the folds fall back to one changed span.
+const MAX_LINE_PARTS: usize = 1 << 20;
+
 /// One replaced range of an edit; `at` is in pre-edit coordinates.
 struct Part {
     at: usize,
     removed: String,
     inserted: String,
+}
+
+impl Part {
+    /// For `Buffer::mark_lines`.
+    fn lines(&self) -> (usize, &str, &str) {
+        (self.at, &self.removed, &self.inserted)
+    }
 }
 
 /// Primary selection plus the extra ones.
@@ -124,6 +135,10 @@ pub struct Buffer {
     edited_from: Option<usize>,
     /// Fewest trailing lines left untouched by the edits since the last `take_edited_tail`.
     edited_tail: Option<usize>,
+    /// Each edit since the last `take_line_edits` as its parts' lines, for the folds.
+    line_edits: Vec<Vec<(usize, usize, usize)>>,
+    /// Parts in `line_edits`; past `MAX_LINE_PARTS` they are dropped and this is `usize::MAX`.
+    line_parts: usize,
     /// The file's modified time at the last open, save or reload.
     pub disk_mtime: Option<std::time::SystemTime>,
     /// Bumped on every text change.
@@ -484,6 +499,7 @@ impl Buffer {
 
         self.mark_edited(stored[0].at);
         self.mark_tail(&stored[stored.len() - 1]);
+        self.mark_lines(stored.iter().map(Part::lines));
         // Descending, so each stored `at` is still valid when applied.
         for p in stored.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
@@ -561,6 +577,7 @@ impl Buffer {
         if let (Some(first), Some(last)) = (stored.first(), stored.last()) {
             self.mark_edited(first.at);
             self.mark_tail(last);
+            self.mark_lines(stored.iter().map(Part::lines));
         }
         for p in stored.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
@@ -856,6 +873,16 @@ impl Buffer {
     pub fn undo(&mut self) {
         let Some(e) = self.undo.pop() else { return };
         self.mark_edited(e.parts[0].at);
+        // The reverse edit, at where each part sits now.
+        let mut d = 0isize;
+        let back: Vec<_> = (e.parts.iter())
+            .map(|p| {
+                let at = p.at.saturating_add_signed(d);
+                d += p.inserted.chars().count() as isize - p.removed.chars().count() as isize;
+                (at, p.inserted.as_str(), p.removed.as_str())
+            })
+            .collect();
+        self.mark_lines(back.into_iter());
         // Ascending: parts below are already reverted, so `at` is valid.
         for p in &e.parts {
             self.splice(p.at, p.inserted.chars().count(), &p.removed);
@@ -872,6 +899,7 @@ impl Buffer {
         let Some(e) = self.redo.pop() else { return };
         self.mark_edited(e.parts[0].at);
         self.mark_tail(&e.parts[e.parts.len() - 1]);
+        self.mark_lines(e.parts.iter().map(Part::lines));
         for p in e.parts.iter().rev() {
             self.splice(p.at, p.removed.chars().count(), &p.inserted);
         }
@@ -921,6 +949,38 @@ impl Buffer {
 
     pub fn take_edited_line(&mut self) -> Option<usize> {
         self.edited_from.take()
+    }
+
+    /// Note an edit's parts `(at, removed, inserted)`, ascending in the current text, as the
+    /// lines each replaces: `(first, last, new last)`.
+    fn mark_lines<'a>(&mut self, parts: impl Iterator<Item = (usize, &'a str, &'a str)>) {
+        if self.line_parts == usize::MAX {
+            return;
+        }
+        let breaks = |s: &str| ropey::str_utils::byte_to_line_idx(s, s.len());
+        let g: Vec<_> = parts
+            .map(|(at, removed, inserted)| {
+                let first = self.line_of(at);
+                let last = self.line_of(at + removed.chars().count());
+                let new_last = (last + breaks(inserted)).saturating_sub(breaks(removed));
+                (first, last, new_last.max(first))
+            })
+            .collect();
+        self.line_parts += g.len();
+        if self.line_parts > MAX_LINE_PARTS {
+            self.line_edits = vec![];
+            self.line_parts = usize::MAX;
+        } else {
+            self.line_edits.push(g);
+        }
+    }
+
+    /// The edits since the last call, oldest first, as `FoldSet::map_edits` takes them; None
+    /// if there were too many to keep (use `take_edited_line`/`take_edited_tail`) or none.
+    pub fn take_line_edits(&mut self) -> Option<Vec<Vec<(usize, usize, usize)>>> {
+        let lost = std::mem::take(&mut self.line_parts) == usize::MAX;
+        let v = std::mem::take(&mut self.line_edits);
+        (!lost && !v.is_empty()).then_some(v)
     }
 
     /// Lines after `last` (the final part of an edit, in pre-edit coordinates) are untouched.

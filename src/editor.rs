@@ -389,6 +389,16 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
     }
 }
 
+/// The end of the last line not folded away: where a move past the last row stops.
+fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
+    let last = b.len_lines() - 1;
+    let shown = match f.is_hidden(last) {
+        true => f.header_of(last).unwrap_or(last),
+        false => last,
+    };
+    b.line_end(shown)
+}
+
 /// Rows each of `lines` wraps into (0 if folded away, 1 if `cols` is None), walking them in
 /// order (cheaper than looking up each); short lines skip finding the breaks.
 fn row_counts(
@@ -734,10 +744,13 @@ impl Editor {
         let mut from = edited;
         if let Some(line) = edited {
             self.highlighter.invalidate(line, &self.buffer);
-            let (b, tab) = (&self.buffer, self.tab);
-            let low = self
-                .folds
-                .map_edit(line, tail, b.len_lines(), |l| region(b, tab, l));
+            let parts = self.buffer.take_line_edits();
+            let (b, tab, f) = (&self.buffer, self.tab, &mut self.folds);
+            let at = |l| region(b, tab, l);
+            let low = match parts {
+                Some(p) => f.map_edits(&p, b.len_lines(), at),
+                None => f.map_edit(line, tail, b.len_lines(), at),
+            };
             from = low.map_or(from, |l| Some(l.min(line)));
         }
         if !self.folds.is_empty() {
@@ -915,7 +928,7 @@ impl Editor {
                 };
                 let (line, r) = w.locate(b, f, row);
                 if w.row_of_line(b, f, line) + r != row {
-                    return (b.len_chars(), goal);
+                    return (doc_end_shown(b, f), goal);
                 }
                 (w.char_at_x(b, line, r, goal), goal)
             })
@@ -2600,6 +2613,13 @@ mod tests {
         assert_eq!(w.locate(&b, &f, 4), (4, 0));
         assert_eq!(w.total(&b, &f), 5);
         assert_eq!(w.row_of_char(&b, &f, b.line_start(4) + 1), 4);
+    }
+
+    #[test]
+    fn a_move_past_the_end_stops_before_a_fold_reaching_it() {
+        let b = Buffer::from_str("a\nfn {\n  x\n  y");
+        assert_eq!(doc_end_shown(&b, &folds(&b, &[(1, 3)])), b.line_end(1));
+        assert_eq!(doc_end_shown(&b, &folds(&b, &[(1, 2)])), b.len_chars());
     }
 
     #[test]
