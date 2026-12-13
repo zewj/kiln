@@ -90,7 +90,16 @@ fn command_label(name: &str) -> String {
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
         "build::BuildWith" => "Build With...".into(),
         "workspace::GotoSymbolInProject" => "Goto Symbol in Project".into(),
-        _ => humanize(name),
+        _ => {
+            // "Fold Level2" -> "Fold Level 2"
+            let s = humanize(name);
+            match s.char_indices().last() {
+                Some((i, c)) if c.is_ascii_digit() && s[..i].ends_with(char::is_alphabetic) => {
+                    format!("{} {c}", &s[..i])
+                }
+                _ => s,
+            }
+        }
     }
 }
 
@@ -1785,9 +1794,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::build::PrevResult, w, cx| {
                 this.step_result(false, w, cx)
             }))
-            // Escape in the editor closes the build panel first, as in Sublime.
+            // Escape in the editor closes the build panel first, as in Sublime, unless the
+            // completion popup is open: that closes first.
             .capture_action(cx.listener(|this, _: &crate::editor::SingleCursor, _, cx| {
-                if this.show_build {
+                if this.show_build && !this.active_editor().read(cx).completion_open() {
                     this.show_build = false;
                     cx.stop_propagation();
                     cx.notify();
@@ -2477,6 +2487,7 @@ mod tests {
             "Close Other Tabs"
         );
         assert_eq!(command_label("workspace::OpenFolder"), "Open Folder");
+        assert_eq!(command_label("editor::FoldLevel2"), "Fold Level 2");
     }
 
     #[test]

@@ -990,6 +990,11 @@ impl Editor {
         true
     }
 
+    /// Whether the word completion popup is showing.
+    pub fn completion_open(&self) -> bool {
+        self.completion.is_some()
+    }
+
     /// Set Syntax's choice, if one is in force.
     pub fn forced_syntax(&self) -> Option<&'static str> {
         self.highlighter.forced_syntax()
