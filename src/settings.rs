@@ -34,6 +34,8 @@ pub struct Settings {
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
     pub hot_exit: bool,
+    /// Gutter marks of changes against the saved file, or git HEAD for "auto".
+    pub mini_diff: MiniDiff,
     /// User build systems; each replaces the built-ins for its extensions.
     pub build_systems: Vec<crate::build::UserBuildSystem>,
 }
@@ -56,7 +58,32 @@ impl Default for Settings {
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
+            mini_diff: MiniDiff::Saved,
             build_systems: vec![],
+        }
+    }
+}
+
+/// `mini_diff`: true (against the file as last loaded or saved), false (off), or "auto"
+/// (against git HEAD when the file is in a repository, else as true).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum MiniDiff {
+    Off,
+    Saved,
+    Git,
+}
+
+impl TryFrom<serde_json::Value> for MiniDiff {
+    type Error = String;
+    fn try_from(v: serde_json::Value) -> Result<Self, String> {
+        match v {
+            serde_json::Value::Bool(true) => Ok(Self::Saved),
+            serde_json::Value::Bool(false) => Ok(Self::Off),
+            serde_json::Value::String(s) if s == "auto" => Ok(Self::Git),
+            v => Err(format!(
+                "mini_diff: expected true, false or \"auto\", got {v}"
+            )),
         }
     }
 }
@@ -197,6 +224,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "word_wrap": false,
     // Underline misspelled words (comments and strings in code). F6 flips it per tab.
     "spell_check": false,
+    // Gutter marks for changed lines, against the file as last saved. "auto": against the
+    // git HEAD version when the file is in a git repository. false: off.
+    "mini_diff": true,
 }
 "#;
 
@@ -624,6 +654,15 @@ mod tests {
         assert!(!s.minimap);
         assert_eq!(s.font_family, "Consolas");
         assert_eq!(s.line_height, 22.);
+    }
+
+    #[test]
+    fn mini_diff_values() {
+        let md = |v: &str| parse_settings(&format!("{{\"mini_diff\": {v}}}")).map(|s| s.mini_diff);
+        assert_eq!(md("true"), Ok(MiniDiff::Saved));
+        assert_eq!(md("false"), Ok(MiniDiff::Off));
+        assert_eq!(md("\"auto\""), Ok(MiniDiff::Git));
+        assert!(md("\"yes\"").is_err());
     }
 
     #[test]
