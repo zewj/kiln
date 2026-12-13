@@ -3,8 +3,9 @@
 //! Each prints first / median / min over several runs. A shared lock keeps them serial.
 
 use crate::buffer::{Buffer, Selection};
-use crate::highlight::{Budget, Highlighter, MAX_FILE_CHARS, THEME};
-use crate::{brackets, display, files, fuzzy, minimap, search};
+use crate::highlight::{self, Budget, Highlighter, MAX_FILE_CHARS, THEME};
+use crate::plugins::Plugins;
+use crate::{brackets, display, files, fuzzy, minimap, search, session, settings};
 use std::{
     hint::black_box,
     path::{Path, PathBuf},
@@ -162,6 +163,121 @@ fn bench_open() {
     std::fs::remove_file(path).ok();
 }
 
+/// The headless part of `main` before the window opens, then opening `path` and highlighting
+/// its first screen, as the first frame does. Prints each step's time from `t0`. Process-wide
+/// lazies make only the first call in a process meaningful: run each caller alone.
+fn startup(t0: Instant, path: &Path) {
+    let step = |name: &str, last: &mut Duration| {
+        let now = t0.elapsed();
+        println!(
+            "  {name:<46} {:>8.3} ms  (at {:>8.3} ms)",
+            ms(now - *last),
+            ms(now)
+        );
+        *last = now;
+    };
+    let mut last = t0.elapsed();
+    step("(warm threads spawned)", &mut last);
+    let dir = std::env::temp_dir().join(format!("kiln-bench-cfg-{}", std::process::id()));
+    for f in [settings::SETTINGS_FILE, settings::KEYMAP_FILE] {
+        settings::ensure_file(&dir, f).unwrap();
+    }
+    last = t0.elapsed();
+    let (s, _) = settings::load(&dir);
+    let keymap = std::fs::read_to_string(dir.join(settings::KEYMAP_FILE)).unwrap();
+    black_box(settings::parse_keymap(&keymap));
+    step("settings + keymap parse (default files)", &mut last);
+    let real = settings::config_dir();
+    black_box(real.as_deref().map(|d| Plugins::load(&d.join("plugins"))));
+    step("Plugins::load (user's plugins dir)", &mut last);
+    black_box(real.as_deref().and_then(session::load));
+    step("session::load (user's session)", &mut last);
+    highlight::set_theme(&s.theme);
+    step("set_theme (loads bundled themes)", &mut last);
+    let b = Buffer::open(path).unwrap();
+    step("Buffer::open", &mut last);
+    let mut h = Highlighter::for_buffer(&b);
+    step("Highlighter::for_buffer (loads syntaxes)", &mut last);
+    // The first frame, with the real per-frame parse budget.
+    let mut budget = highlight::FRAME_BUDGET;
+    let shown = (0..SCREEN)
+        .filter(|&l| h.line_within(&b, l, &mut budget).is_some())
+        .count();
+    step(
+        &format!("first frame: {shown}/{SCREEN} lines highlighted"),
+        &mut last,
+    );
+    screen(&mut h, &b, 0);
+    step("rest of the first screen (unlimited budget)", &mut last);
+    println!(
+        "  total to first highlighted screen: {:.3} ms",
+        ms(t0.elapsed())
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// `src/editor.rs`: a real, mid-sized Rust file.
+fn editor_rs() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/editor.rs"))
+}
+
+/// Run alone: `cargo test --release bench_startup_cold -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_startup_cold() {
+    let t0 = Instant::now();
+    println!("\n== startup, everything on the calling thread");
+    startup(t0, &editor_rs());
+}
+
+/// Run alone: `cargo test --release bench_startup_warm -- --ignored --nocapture`.
+/// `main` starts `highlight::warm` before the window is created; joining it here stands in for
+/// platform and window setup taking at least as long (not measurable headless).
+#[test]
+#[ignore]
+fn bench_startup_warm() {
+    let t0 = Instant::now();
+    let warm = highlight::warm(vec![editor_rs()]).unwrap();
+    warm.join().unwrap();
+    println!("\n== startup after highlight::warm finished");
+    println!("  warm thread wall time: {:.3} ms", ms(t0.elapsed()));
+    startup(Instant::now(), &editor_rs());
+}
+
+/// Run alone: costs of syntect's bundled data, each in a cold process state where it matters.
+#[test]
+#[ignore]
+fn bench_syntect_load() {
+    let _s = serial();
+    println!("\n== syntect bundled data");
+    report("SyntaxSet::load_defaults_newlines", 5, || {
+        timed(|| black_box(syntect::parsing::SyntaxSet::load_defaults_newlines())).1
+    });
+    report("SyntaxSet::load_defaults_nonewlines", 5, || {
+        timed(|| black_box(syntect::parsing::SyntaxSet::load_defaults_nonewlines())).1
+    });
+    report("ThemeSet::load_defaults", 5, || {
+        timed(|| black_box(syntect::highlighting::ThemeSet::load_defaults())).1
+    });
+    let b = Buffer::open(&editor_rs()).unwrap();
+    // Each run loads a fresh SyntaxSet, so its Rust regexes are compiled again.
+    report("first Rust screen in a fresh SyntaxSet", 5, || {
+        use syntect::easy::HighlightLines;
+        let ss = syntect::parsing::SyntaxSet::load_defaults_newlines();
+        let syntax = ss.find_syntax_by_extension("rs").unwrap();
+        let mut hl = HighlightLines::new(syntax, &THEME);
+        timed(|| {
+            for l in 0..SCREEN {
+                black_box(
+                    hl.highlight_line(&format!("{}\n", b.line_text(l)), &ss)
+                        .unwrap(),
+                );
+            }
+        })
+        .1
+    });
+}
+
 #[test]
 #[ignore]
 fn bench_highlight() {
@@ -186,6 +302,15 @@ fn bench_highlight() {
     });
     let mut h = Highlighter::for_buffer(&b);
     wait_done(&h);
+    println!(
+        "    {} checkpoints of CHECKPOINT_LINES = {}, {} bytes each plus their stacks",
+        h.bench_checkpoints(),
+        highlight::CHECKPOINT_LINES,
+        size_of::<(
+            syntect::parsing::ParseState,
+            syntect::highlighting::HighlightState
+        )>()
+    );
     // A jump to an unseen place: parse from the nearest checkpoint.
     let mut mid = b.len_lines() / 2 + 77;
     report("line_within: one screen after a jump, parsed", 9, || {

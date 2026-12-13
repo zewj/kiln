@@ -53,6 +53,10 @@ fn main() {
         let restore = settings::get(cx).hot_exit && path.is_none();
         let owns_session = restore || !stored.as_ref().is_some_and(Session::has_unsaved);
         let session = stored.filter(|_| restore).map(Session::sanitized);
+        // Load the syntaxes of the files the first frame shows while the window is created.
+        let shown = session.iter().flat_map(|s| &s.panes);
+        let shown = shown.filter_map(|p| p.tabs.get(p.active)?.path.clone());
+        highlight::warm(path.iter().cloned().chain(shown).collect());
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         cx.open_window(
