@@ -586,4 +586,42 @@ mod tests {
         assert!(!p.move_tab(0, 0, 2, None));
         assert_eq!((names(&p, 0), names(&p, 1)), ("a".into(), "x".into()));
     }
+
+    #[test]
+    fn dragging_a_selected_tab_out_shrinks_its_group_and_lands_alone() {
+        let mut p = groups(&[&['a', 'b', 'c'], &['x', 'y']]);
+        let g0 = p.get_mut(0).unwrap();
+        g0.select_only(0);
+        g0.toggle(1);
+        g0.toggle(2);
+        p.get_mut(1).unwrap().toggle(0);
+        assert!(p.move_tab(0, 1, 1, Some(1)));
+        assert_eq!(p.get(0).unwrap().shown(), vec![0, 1]);
+        assert_eq!(p.get(1).unwrap().shown(), vec![1]);
+        assert_eq!(names(&p, 1), "xby");
+    }
+
+    #[test]
+    fn moving_the_focused_selected_tab_within_its_group_keeps_the_set() {
+        let mut p = groups(&[&['a', 'b', 'c', 'd']]);
+        let g = p.get_mut(0).unwrap();
+        g.select_only(1);
+        g.toggle(3);
+        assert!(p.move_tab(0, 3, 0, Some(2)));
+        assert_eq!(names(&p, 0), "abdc");
+        assert_eq!(p.get(0).unwrap().shown(), vec![1, 2]);
+        assert_eq!(p.get(0).unwrap().active(), Some(2));
+    }
+
+    #[test]
+    fn relayout_keeps_selections_and_never_changes_the_layout_on_its_own() {
+        let mut p = groups(&[&['a', 'b'], &['x', 'y']]);
+        p.get_mut(0).unwrap().toggle(0);
+        let before = p.layout().clone();
+        assert_eq!(p.get(0).unwrap().shown(), vec![0, 1]);
+        assert_eq!(p.layout(), &before);
+        p.relayout(Layout::columns(1), |_| false);
+        assert_eq!(names(&p, 0), "abxy");
+        assert_eq!(p.get(0).unwrap().shown(), vec![3]);
+    }
 }
