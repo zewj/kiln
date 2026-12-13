@@ -140,6 +140,114 @@ pub fn regions_at_depth(
     out
 }
 
+/// Every line's indent and whether it only closes brackets, as Fold Level reads them, from one
+/// pass over the bytes: `leading_cols` of the line with its break (`Rope::lines`), and
+/// `is_closer` of its first `max` chars trimmed. None if lines break at anything but '\n'
+/// (ropey counts those too).
+pub fn line_heads(
+    rope: &ropey::Rope,
+    tab_width: usize,
+    max: usize,
+) -> Option<Vec<(Option<usize>, bool)>> {
+    use crate::display::leading_cols;
+    /// Where the pass is in a line.
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        /// In the leading whitespace: its columns and chars so far.
+        Lead(usize, usize),
+        /// Past a leading closing bracket, with this many chars of the first `max` left.
+        Closer(usize),
+        /// Nothing more to read on this line.
+        Done,
+        /// A non-ASCII char in the leading whitespace: left to `leading_cols`.
+        Slow,
+    }
+    let tab_width = tab_width.max(1);
+    let mut out = Vec::with_capacity(rope.len_lines());
+    let mut slow = vec![];
+    let (mut at, mut head) = (At::Lead(0, 0), (None, false));
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(at, At::Done | At::Slow) {
+                // `i` is on a char boundary here.
+                match chunk[i..].find('\n') {
+                    Some(p) => i += p,
+                    None => break,
+                }
+            }
+            let b = bytes[i];
+            match at {
+                At::Lead(col, n) => {
+                    let col = match b {
+                        b'\t' => col + tab_width - col % tab_width,
+                        b'\n' | b' ' | 0x0b..=0x0d => col + 1,
+                        0x80.. => {
+                            // Search on from the char's first byte.
+                            at = At::Slow;
+                            continue;
+                        }
+                        _ => {
+                            head.0 = Some(col);
+                            at = match b {
+                                b'}' | b')' | b']' => At::Closer(max - n - 1),
+                                _ => At::Done,
+                            };
+                            head.1 = at != At::Done;
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    at = At::Lead(col, n + 1);
+                    if n + 1 == max {
+                        head.0 = Some(col);
+                        at = At::Done;
+                    }
+                }
+                At::Closer(left) if b != b'\n' => {
+                    // A UTF-8 continuation byte is not a char of its own.
+                    if b & 0xc0 != 0x80 {
+                        if left == 0 {
+                            at = At::Done;
+                        } else if matches!(b, b'{' | b'(' | b'[') {
+                            head.1 = false;
+                            at = At::Done;
+                        } else {
+                            at = At::Closer(left - 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if b == b'\n' {
+                if at == At::Slow {
+                    slow.push(out.len());
+                }
+                out.push(head);
+                (at, head) = (At::Lead(0, 0), (None, false));
+            }
+            i += 1;
+        }
+    }
+    if at == At::Slow {
+        slow.push(out.len());
+    }
+    out.push(head);
+    if out.len() != rope.len_lines() {
+        return None;
+    }
+    for l in slow {
+        let line = rope.line(l);
+        let first: String = line.chars().take(max).collect();
+        out[l] = (
+            leading_cols(line.chars(), tab_width, max),
+            is_closer(first.trim()),
+        );
+    }
+    Some(out)
+}
+
 /// The folded regions of a document; folds may nest.
 #[derive(Debug, Default)]
 pub struct FoldSet {
@@ -399,6 +507,45 @@ impl FoldSet {
 mod tests {
     use super::*;
     use crate::display::leading_cols;
+
+    #[test]
+    fn line_heads_match_reading_each_line() {
+        let long = " ".repeat(398);
+        for text in [
+            String::new(),
+            "a\n".into(),
+            "  x\n\t y\n   \n\n\t\n z".into(),
+            "\u{a0}\u{a0}a\n \u{3000}}\n é\n\r\n  \r\nq\n".into(),
+            "}\n  });\n\t) {\n]é(\n})]\r\n} // (\n  }é\n)".into(),
+            // Runs and closers reaching the limit, with and without the line break counted.
+            format!("{long}\n{long} \n{long}  \n{long}x\n{long}\t\n{long}}}\n{long}}}{{\n"),
+            format!(
+                "}}{}(\n}}{}(\n}}{}(\n",
+                "x".repeat(397),
+                "x".repeat(398),
+                "x".repeat(399)
+            ),
+            "x\n".repeat(5000) + "    deep\n" + &"\t".repeat(700),
+        ] {
+            let b = crate::buffer::Buffer::from_str(&text);
+            let rope = b.rope();
+            for (tab, max) in [(4, 400), (3, 2), (1, 400)] {
+                let want: Vec<_> = (rope.lines().enumerate())
+                    .map(|(i, l)| {
+                        let first = b.line_prefix(i, max);
+                        (leading_cols(l.chars(), tab, max), is_closer(first.trim()))
+                    })
+                    .collect();
+                assert_eq!(line_heads(rope, tab, max), Some(want), "{text:?} {max}");
+            }
+        }
+        // Other line breaks: left to the caller.
+        assert_eq!(line_heads(&ropey::Rope::from_str("a\rb\n"), 4, 400), None);
+        assert_eq!(
+            line_heads(&ropey::Rope::from_str("a\u{2028}b"), 4, 400),
+            None
+        );
+    }
 
     /// (lines, indent, closer) accessors over `text`.
     fn doc(

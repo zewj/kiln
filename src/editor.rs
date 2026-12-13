@@ -416,6 +416,10 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
 
 /// The regions `level` deep (1: the outermost), for Fold Level.
 fn level_regions(b: &Buffer, tab: usize, level: usize) -> Vec<Region> {
+    if let Some(heads) = crate::fold::line_heads(b.rope(), tab, GUIDE_SCAN) {
+        let n = b.len_lines();
+        return crate::fold::regions_at_depth(level - 1, n, |l| heads[l].0, |l| heads[l].1);
+    }
     // One walk down the rope rather than a lookup per line.
     let indents: Vec<Option<usize>> = (b.rope().lines())
         .map(|l| leading_cols(l.chars(), tab, GUIDE_SCAN))
