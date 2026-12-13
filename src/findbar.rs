@@ -174,7 +174,7 @@ impl FindBar {
             Field::Replace => ("fb-replace", &self.replace_focus, &self.replace, "Replace"),
         };
         let focused = focus.is_focused(window);
-        let selected = focused && self.selected == Some(field);
+        let selected = focused && self.selected == Some(field) && !text.is_empty();
         // Typed text reaches the field through this input handler while it has focus.
         let (handle, entity) = (focus.clone(), cx.entity());
         let input = canvas(
