@@ -177,6 +177,8 @@ pub struct Editor {
     status: Option<SharedString>,
     title: String,
     highlighter: Highlighter,
+    scroll_target: Option<Pixels>,
+    last_frame: std::time::Instant,
 }
 
 /// Byte offset of char `c` in `s`.
@@ -219,6 +221,8 @@ impl Editor {
             selecting: false,
             status,
             title: String::new(),
+            scroll_target: None,
+            last_frame: std::time::Instant::now(),
         }
     }
 
@@ -302,7 +306,16 @@ impl Editor {
         let lh = window.line_height();
         let dy = ev.delta.pixel_delta(lh).y;
         let max = lh * self.buffer.len_lines().saturating_sub(1) as f32;
-        self.scroll_y = (self.scroll_y - dy).clamp(px(0.), max);
+        if ev.delta.precise() {
+            // Touchpads already send smooth pixel deltas.
+            self.scroll_y = (self.scroll_y - dy).clamp(px(0.), max);
+            self.scroll_target = None;
+        } else {
+            // Wheel notches: glide there over the next frames (see prepaint).
+            let from = self.scroll_target.unwrap_or(self.scroll_y);
+            self.scroll_target = Some((from - dy).clamp(px(0.), max));
+            self.last_frame = std::time::Instant::now();
+        }
         self.autoscroll = false;
         cx.notify();
     }
@@ -747,6 +760,17 @@ struct Prepaint {
     caret: Option<gpui::PaintQuad>,
 }
 
+/// One frame of eased scrolling from `cur` toward `target`; `dt` in seconds.
+fn scroll_step(cur: f32, target: f32, dt: f32) -> f32 {
+    const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
+    let next = target - (target - cur) * (-dt / TAU).exp();
+    if (target - next).abs() < 0.5 {
+        target
+    } else {
+        next
+    }
+}
+
 fn visible_lines(
     scroll_y: Pixels,
     lh: Pixels,
@@ -812,8 +836,21 @@ impl Element for TextArea {
                 ed.highlighter.invalidate(line);
             }
             let max = lh * ed.buffer.len_lines().saturating_sub(1) as f32;
+            if let Some(target) = ed.scroll_target.map(|t| t.clamp(px(0.), max)) {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(ed.last_frame).as_secs_f32();
+                ed.last_frame = now;
+                ed.scroll_y = px(scroll_step(ed.scroll_y / px(1.), target / px(1.), dt));
+                if ed.scroll_y == target {
+                    ed.scroll_target = None;
+                } else {
+                    let e = self.editor.clone();
+                    window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
+                }
+            }
             if ed.autoscroll {
                 ed.autoscroll = false;
+                ed.scroll_target = None; // keyboard moves scroll instantly
                 let caret_y = lh * ed.buffer.line_of(ed.buffer.sel.head) as f32;
                 if caret_y < ed.scroll_y {
                     ed.scroll_y = caret_y;
@@ -982,5 +1019,23 @@ impl Element for TextArea {
                 window.paint_quad(c);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scroll_step_moves_partway_without_overshoot() {
+        let y = scroll_step(0., 100., 0.016);
+        assert!(y > 0. && y < 100.);
+        assert!(scroll_step(100., 0., 0.016) < 100.);
+    }
+
+    #[test]
+    fn test_scroll_step_snaps_when_close_or_slow_frame() {
+        assert_eq!(scroll_step(99.8, 100., 0.016), 100.);
+        assert_eq!(scroll_step(0., 100., 5.0), 100.);
     }
 }
