@@ -17,3 +17,9 @@ walkdir = "2.5"
 # Optimise dependencies in debug builds: syntax highlighting is ~10x slower unoptimised.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Thin LTO + one codegen unit: 13.6% smaller exe (15.39 -> 13.30 MB), runtime within noise
+# (src/bench.rs). No panic = "abort": a highlight-worker panic would then crash the editor.
+[profile.release]
+lto = "thin"
+codegen-units = 1
