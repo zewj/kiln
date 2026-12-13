@@ -26,14 +26,15 @@ impl<T> Panes<T> {
 
     /// Inserts `item` right of the focused pane, halving the focused pane's
     /// width, and focuses it. Returns the new index, or `None` at `MAX_PANES`
+    /// or when either half would be under `MIN_PANE_PX` of the usable `width`
     /// (then nothing changes and `item` is dropped; check `len()` first if it
     /// is costly to build).
-    pub fn split(&mut self, item: T) -> Option<usize> {
-        if self.items.len() >= MAX_PANES {
-            return None;
-        }
+    pub fn split(&mut self, item: T, width: f32) -> Option<usize> {
         let f = self.focused;
         let half = self.ratios[f] / 2.0;
+        if self.items.len() >= MAX_PANES || half * width < MIN_PANE_PX {
+            return None;
+        }
         self.ratios[f] = half;
         self.ratios.insert(f + 1, half);
         self.items.insert(f + 1, item);
@@ -113,7 +114,9 @@ impl<T> Panes<T> {
         for (i, r) in self.ratios.iter().enumerate() {
             // The last pane absorbs rounding so the right edge lands on `width`.
             let w = if i + 1 == n { width - x } else { usable * r };
-            out.push((x, w));
+            // Dividers alone can overflow a tiny width: squeeze the overflow to 0-wide panes.
+            let px = x.min(width);
+            out.push((px, w.min(width - px).max(0.0)));
             x += w + divider;
         }
         out
@@ -128,10 +131,10 @@ impl<T> Panes<T> {
         }
         let min = MIN_PANE_PX / width;
         let pair = self.ratios[d] + self.ratios[d + 1];
-        if pair < 2.0 * min {
-            return;
-        }
-        let left = (self.ratios[d] + dx / width).clamp(min, pair - min);
+        // A pane already under min (window shrank) may grow but never shrink further.
+        let lo = self.ratios[d].min(min);
+        let hi = (pair - self.ratios[d + 1].min(min)).max(lo); // rounding must not make clamp panic
+        let left = (self.ratios[d] + dx / width).clamp(lo, hi);
         self.ratios[d] = left;
         self.ratios[d + 1] = pair - left;
     }
@@ -148,6 +151,8 @@ impl<T> Panes<T> {
 mod tests {
     use super::*;
 
+    const W: f32 = 1000.0;
+
     fn assert_sum_one<T>(p: &Panes<T>) {
         let sum: f32 = p.ratios.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "ratios {:?} sum {sum}", p.ratios);
@@ -157,8 +162,8 @@ mod tests {
     /// Three panes 'a' 'b' 'c' with ratios 0.5 0.25 0.25.
     fn abc() -> Panes<char> {
         let mut p = Panes::new('a');
-        p.split('b');
-        p.split('c');
+        p.split('b', W);
+        p.split('c', W);
         p
     }
 
@@ -174,11 +179,11 @@ mod tests {
     #[test]
     fn split_halves_focused_and_focuses_new() {
         let mut p = Panes::new('a');
-        assert_eq!(p.split('b'), Some(1));
+        assert_eq!(p.split('b', W), Some(1));
         assert_eq!(p.ratios, vec![0.5, 0.5]);
         assert_eq!(*p.focused_item(), 'b');
         p.focus(0);
-        assert_eq!(p.split('c'), Some(1));
+        assert_eq!(p.split('c', W), Some(1));
         assert_eq!(p.items(), &['a', 'c', 'b']);
         assert_eq!(p.ratios, vec![0.25, 0.25, 0.5]);
         assert_eq!(*p.focused_item(), 'c');
@@ -188,13 +193,56 @@ mod tests {
     #[test]
     fn split_caps_at_max_panes() {
         let mut p = abc();
-        assert_eq!(p.split('d'), Some(3));
+        assert_eq!(p.split('d', W), Some(3));
         let ratios = p.ratios.clone();
-        assert_eq!(p.split('e'), None);
+        assert_eq!(p.split('e', 1e6), None); // wide enough: refused by the cap alone
         assert_eq!(p.len(), MAX_PANES);
         assert_eq!(p.ratios, ratios);
         assert_eq!(p.focused(), 3);
         assert_eq!(p.items(), &['a', 'b', 'c', 'd']);
+    }
+
+    #[test]
+    fn split_refuses_panes_under_min_width() {
+        let mut p = Panes::new('a');
+        assert_eq!(p.split('b', 2.0 * MIN_PANE_PX - 1.0), None);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.split('b', 2.0 * MIN_PANE_PX), Some(1));
+        assert_eq!(p.split('c', 2.0 * MIN_PANE_PX), None);
+        assert_eq!(p.ratios, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn drag_can_widen_an_undersized_pane() {
+        let mut p = Panes::new('a');
+        p.split('b', W);
+        // 200px usable: 150 | 50, pair below 2 * min after a window shrink
+        p.ratios = vec![0.75, 0.25];
+        p.drag_divider(0, -20.0, 200.0);
+        assert!((p.ratios[1] * 200.0 - 70.0).abs() < 1e-3, "{:?}", p.ratios);
+        // shrinking the small pane further is refused
+        p.drag_divider(0, 10.0, 200.0);
+        assert!((p.ratios[1] * 200.0 - 70.0).abs() < 1e-3, "{:?}", p.ratios);
+        // the big pane may not be pushed under min while growing the small one
+        p.drag_divider(0, -100.0, 200.0);
+        assert!(
+            (p.ratios[0] * 200.0 - MIN_PANE_PX).abs() < 1e-3,
+            "{:?}",
+            p.ratios
+        );
+        assert_sum_one(&p);
+    }
+
+    #[test]
+    fn layout_narrower_than_dividers_stays_in_bounds() {
+        let mut p = abc();
+        p.split('d', W);
+        for width in [0.0, 2.0, 5.0, 9.0] {
+            for &(x, w) in &p.layout(width, 3.0) {
+                assert!(w >= 0.0 && x >= 0.0 && x <= width, "{width}: {x} {w}");
+                assert!(x + w <= width + 1e-3, "{width}: {x} {w}");
+            }
+        }
     }
 
     #[test]
@@ -287,7 +335,7 @@ mod tests {
     #[test]
     fn layout_sums_to_width_exactly() {
         let mut p = abc();
-        p.split('d');
+        p.split('d', W);
         for width in [1000.0, 997.3, 641.0, 333.33] {
             let l = p.layout(width, 3.0);
             assert_eq!(l.len(), 4);
@@ -303,7 +351,7 @@ mod tests {
     #[test]
     fn layout_right_edge_exact_when_last_pane_widest() {
         let mut p = Panes::new('a');
-        p.split('b');
+        p.split('b', W);
         p.drag_divider(0, -300.0, 1000.0);
         for width in [1000.0, 997.3, 641.0, 333.33] {
             let (x, w) = p.layout(width, 3.0)[1];
@@ -332,7 +380,7 @@ mod tests {
     #[test]
     fn drag_clamps_at_min_width_both_ways() {
         let mut p = Panes::new('a');
-        p.split('b');
+        p.split('b', W);
         p.drag_divider(0, 10_000.0, 1000.0);
         assert!((p.ratios[1] * 1000.0 - MIN_PANE_PX).abs() < 1e-3);
         assert_sum_one(&p);
@@ -372,7 +420,7 @@ mod tests {
         for step in 0..40 {
             match step % 5 {
                 0 | 1 => {
-                    p.split(step);
+                    p.split(step, width);
                 }
                 2 => p.drag_divider(step % p.len(), 37.5 - step as f32 * 3.0, width),
                 3 => p.focus_left(),
