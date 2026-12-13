@@ -5,6 +5,7 @@ mod bench;
 mod brackets;
 mod buffer;
 mod build;
+mod cli;
 mod commands2;
 mod comment;
 mod completion;
@@ -22,6 +23,7 @@ mod git;
 mod highlight;
 mod hover;
 mod index;
+mod instance;
 mod jumps;
 mod lsp;
 mod menubar;
@@ -76,10 +78,8 @@ pub(crate) fn all_workspaces(cx: &App) -> Vec<gpui::Entity<Workspace>> {
 }
 
 fn main() {
-    let path = std::env::args_os()
-        .nth(1)
-        .filter(|a| !a.is_empty())
-        .map(PathBuf::from);
+    let launch = instance::startup();
+    let path = launch.first.clone();
 
     application().run(move |cx: &mut App| {
         let config_errors = settings::reload(settings::config_dir(), cx);
@@ -114,8 +114,9 @@ fn main() {
             .try_global::<settings::Config>()
             .and_then(|c| c.dir.clone());
         let stored = dir.as_deref().and_then(session::load);
-        let restore = settings::get(cx).hot_exit && path.is_none();
-        let owns_session = restore || !stored.as_ref().is_some_and(session::Windows::has_unsaved);
+        let restore = settings::get(cx).hot_exit && launch.restores();
+        let owns_session = !launch.alone
+            && (restore || !stored.as_ref().is_some_and(session::Windows::has_unsaved));
         let sessions: Vec<Option<Session>> = match stored.filter(|_| restore) {
             Some(w) => w.sanitized().windows.into_iter().map(Some).collect(),
             None => vec![None],
@@ -142,6 +143,7 @@ fn main() {
         if let Some(saver) = saver {
             autosave(saver, cx);
         }
+        instance::serve(launch, cx);
         cx.activate(true);
     });
 }
@@ -170,6 +172,7 @@ pub fn open_window(
             }
             let id = window.window_handle().window_id();
             cx.global_mut::<Open>().windows.push((id, ws.downgrade()));
+            instance::track_focus(&ws, window, cx);
             let w = ws.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 w.upgrade().is_none_or(|ws| should_close(&ws, window, cx))
