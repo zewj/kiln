@@ -3,8 +3,8 @@
 use crate::buffer::{Buffer, SavedSelections, Selection, word_hits};
 use crate::completion::{CompletionState, WordIndex, is_word_text, prefix_at, should_open};
 use crate::display::{
-    DisplayLine, RowMap, Wrap, char_at_col, cols, expand_cols, expand_row, guide_indents,
-    leading_cols, wrap_str,
+    DisplayLine, RowMap, Wrap, char_at_col, cols, expand_cols, expand_from, expand_row,
+    guide_indents, leading_cols, wrap_str,
 };
 use crate::fold::{FoldSet, Region};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
@@ -450,15 +450,41 @@ fn sync_edits(
     }
 }
 
+/// Whether chars `r` hold a tab. Tab-free, a char's display column is its index in the line,
+/// which lets long lines skip walking their chars.
+fn has_tab(b: &Buffer, r: Range<usize>) -> bool {
+    b.rope().slice(r).chunks().any(|c| c.contains('\t'))
+}
+
 /// Display columns of `line`, tabs expanded.
 fn line_cols(b: &Buffer, line: usize, tab: usize) -> usize {
+    let (s, e) = (b.line_start(line), b.line_end(line));
+    if e - s > WINDOW_FROM && !has_tab(b, s..e) {
+        return e - s;
+    }
     cols(line_chars(b, line), tab)
 }
 
 /// Display column of char `at` within its line.
 fn col_of(b: &Buffer, at: usize, tab: usize) -> usize {
     let s = b.line_start(b.line_of(at));
+    if at - s > WINDOW_FROM && !has_tab(b, s..at) {
+        return at - s;
+    }
     cols(b.rope().chars_at(s).take(at - s), tab)
+}
+
+/// `expand_cols` of `line` over display columns `window`; a line without tabs starts at the
+/// window rather than walking up to it.
+fn expand_line(b: &Buffer, line: usize, tab: usize, window: Range<usize>) -> DisplayLine {
+    let (s, e) = (b.line_start(line), b.line_end(line));
+    if window.start > 0 && !has_tab(b, s..e) {
+        let c = (s + window.start).min(e);
+        let byte = b.rope().char_to_byte(c) - b.rope().char_to_byte(s);
+        let chars = b.rope().chars_at(c).take(e - c);
+        return expand_from(chars, tab, window, (c - s, byte, c - s));
+    }
+    expand_cols(line_chars(b, line), tab, window)
 }
 
 /// The end of the last line not folded away: where a move past the last row stops.
@@ -2581,7 +2607,7 @@ impl Element for TextArea {
                     } else {
                         0..usize::MAX
                     };
-                    let dl = expand_cols(line_chars(b, line), tab_size, window_cols);
+                    let dl = expand_line(b, line, tab_size, window_cols);
                     let ox = text_x + px(dl.start_col as f32 * cw - scroll_x);
                     (ls, le, true, dl, ox)
                 }
@@ -3089,7 +3115,7 @@ impl FrameSim {
                     } else {
                         0..usize::MAX
                     };
-                    (ls, le, expand_cols(line_chars(b, line), tab, window_cols))
+                    (ls, le, expand_line(b, line, tab, window_cols))
                 }
             };
             let line_bytes = b.rope().char_to_byte(le) - b.rope().char_to_byte(ls);
@@ -3133,6 +3159,45 @@ impl FrameSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_line_shortcuts_match_walking_the_line() {
+        let plain = "ab\u{e9}c(d)".repeat(400);
+        let tabbed = format!("{}\tx", "ab\u{e9}c".repeat(500));
+        let b = Buffer::from_str(&format!("{plain}\n{tabbed}\nshort\tline"));
+        for line in 0..3 {
+            let (s, e) = (b.line_start(line), b.line_end(line));
+            assert_eq!(line_cols(&b, line, 4), cols(line_chars(&b, line), 4));
+            for at in [s, s + 1, s + 1500, s + 1999, e] {
+                let at = at.min(e);
+                let walked = cols(b.rope().chars_at(s).take(at - s), 4);
+                assert_eq!(col_of(&b, at, 4), walked, "line {line} at {at}");
+            }
+            for w in [
+                0..usize::MAX,
+                0..150,
+                1..9,
+                1000..1150,
+                1997..2150,
+                5000..5100,
+            ] {
+                let (fast, slow) = (
+                    expand_line(&b, line, 4, w.clone()),
+                    expand_cols(line_chars(&b, line), 4, w.clone()),
+                );
+                assert_eq!(fast.text, slow.text, "line {line} {w:?}");
+                assert_eq!(fast.start_col, slow.start_col, "line {line} {w:?}");
+                for c in 0..e - s + 1 {
+                    assert_eq!(fast.byte_for_char(c), slow.byte_for_char(c));
+                }
+                for by in 0..fast.text.len() {
+                    assert_eq!(fast.char_for_byte(by), slow.char_for_byte(by));
+                }
+                let spans = [(3, 'a'), (5000, 'b'), (9000, 'c')];
+                assert_eq!(fast.spans(&spans), slow.spans(&spans));
+            }
+        }
+    }
 
     #[test]
     fn wrap_view_maps_chars_rows_and_columns() {
