@@ -7,6 +7,8 @@ use crate::editor::{
 use crate::files::list_files;
 use crate::findbar::{FindBar, FindEvent};
 use crate::findinfiles::{self, Generation, Hit};
+use crate::index::{self, Entry, Index};
+use crate::jumps::Jumps;
 use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
 use crate::search::{self, Query};
@@ -16,10 +18,10 @@ use crate::symbols::{self, Symbol};
 use crate::tabbar::{TabInfo, tab_bar};
 use crate::tabs::Tabs;
 use gpui::{
-    Action, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathPromptOptions, Pixels, Point, PromptLevel, SharedString, StyledText, UTF16Selection,
-    Window, actions, canvas, div, prelude::*, px, rgb,
+    Action, Bounds, Context, ElementInputHandler, Entity, EntityId, EntityInputHandler,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel, SharedString, StyledText,
+    UTF16Selection, Window, actions, canvas, div, prelude::*, px, rgb,
 };
 use regex::Regex;
 use std::{
@@ -67,6 +69,10 @@ actions!(
         CopyFilePath,
         RevealInSideBar,
         SideBarCollapseAll,
+        GotoSymbolInProject,
+        GotoDefinition,
+        JumpBack,
+        JumpForward,
     ]
 );
 
@@ -81,6 +87,7 @@ fn command_label(name: &str) -> String {
         "workspace::CloseTabsToTheRight" => "Close Tabs to the Right".into(),
         "workspace::RevealInSideBar" => "Reveal in Side Bar".into(),
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
+        "workspace::GotoSymbolInProject" => "Goto Symbol in Project".into(),
         _ => humanize(name),
     }
 }
@@ -138,6 +145,13 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("escape", PickerClose, p),
         K::new("backspace", PickerBackspace, p),
         K::new("ctrl-shift-f", FindInFiles, c),
+        K::new("ctrl-shift-r", GotoSymbolInProject, c),
+        K::new("f12", GotoDefinition, c),
+        K::new("alt--", JumpBack, c),
+        K::new("alt-shift--", JumpForward, c),
+        // Windows may report shift+minus as the shifted symbol, like alt-@ above.
+        K::new("alt-_", JumpForward, c),
+        K::new("alt-shift-_", JumpForward, c),
     ]
 }
 
@@ -152,6 +166,8 @@ enum PickerKind {
     Symbols(Vec<Symbol>),
     /// Find in Files: the query's hits under the workspace root, and whether more were cut.
     FindInFiles(Vec<Hit>, bool),
+    /// Goto Symbol in Project, or Goto Definition's candidates: paths are under the root.
+    ProjectSymbols(Vec<Entry>),
 }
 
 struct Palette {
@@ -202,6 +218,23 @@ pub struct Workspace {
     fif: Generation,
     /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
     closed: Vec<(PathBuf, ViewState)>,
+    /// Symbols of the files under `root`; `None` while the first walk runs.
+    index: Option<Index>,
+    /// Bumped per walk; a walk for an older root is dropped.
+    index_gen: Generation,
+    /// Files saved while the walk ran, re-read once it lands.
+    index_stale: Vec<String>,
+    /// Positions left by Goto jumps, for Jump Back / Jump Forward.
+    jumps: Jumps<Spot>,
+}
+
+/// A caret position a jump left, in an open editor or a file that may since have closed.
+#[derive(Clone, PartialEq)]
+struct Spot {
+    editor: EntityId,
+    path: Option<PathBuf>,
+    line: usize,
+    col: usize,
 }
 
 /// Most closed tabs ctrl-shift-t remembers.
@@ -275,7 +308,12 @@ impl Workspace {
             files_request: 0,
             fif: Generation::default(),
             closed: Vec::new(),
+            index: None,
+            index_gen: Generation::default(),
+            index_stale: Vec::new(),
+            jumps: Jumps::default(),
         };
+        ws.reindex(cx);
         if let Some(s) = session {
             ws.restore(s, window, cx);
         }
@@ -406,8 +444,18 @@ impl Workspace {
 
     /// Hook a new editor up to the workspace (redraws, duplicate-path check, pane focus).
     fn watch(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
-        // Redraw (title, tabs) whenever an editor changes.
-        cx.observe(editor, |_, _, cx| cx.notify()).detach();
+        // Redraw (title, tabs) whenever an editor changes; re-index its file once it is written.
+        let file = |ed: &Editor| (ed.path().map(Path::to_path_buf), ed.buffer().disk_mtime);
+        let mut seen = file(editor.read(cx));
+        cx.observe(editor, move |this, ed, cx| {
+            let now = file(ed.read(cx));
+            if now != seen {
+                seen = now;
+                this.index_saved(&ed, cx);
+            }
+            cx.notify()
+        })
+        .detach();
         let (ws, me) = (cx.entity().downgrade(), editor.entity_id());
         editor.update(cx, |ed, _| {
             ed.path_taken = Some(std::rc::Rc::new(move |path, cx| {
@@ -1129,6 +1177,7 @@ impl Workspace {
         self.files_request += 1;
         self.fif.next();
         self.root = dir.clone();
+        self.reindex(cx);
         self.sidebar.update(cx, |s, cx| s.set_root(dir, cx));
         self.reveal_active(false, cx);
         let msg = format!("Folder: {}", self.root.display());
@@ -1275,7 +1324,8 @@ impl Workspace {
         }
     }
 
-    fn symbol_palette(&self, anything: bool, cx: &Context<Self>) -> Palette {
+    /// Goto Symbol's symbols of the active editor.
+    fn buffer_symbols(&self, cx: &Context<Self>) -> Vec<Symbol> {
         let ed = self.active_editor().read(cx);
         let ext = ed.path().and_then(Path::extension).unwrap_or_default();
         let lines = ed
@@ -1284,7 +1334,14 @@ impl Workspace {
             .lines()
             .map(|l| l.to_string())
             .enumerate();
-        let syms = symbols::symbols(lines, &ext.to_string_lossy());
+        symbols::symbols(lines, &ext.to_string_lossy())
+    }
+
+    fn symbol_palette(&self, anything: bool, cx: &Context<Self>) -> Palette {
+        self.symbols_palette(self.buffer_symbols(cx), anything, cx)
+    }
+
+    fn symbols_palette(&self, syms: Vec<Symbol>, anything: bool, cx: &Context<Self>) -> Palette {
         Palette {
             picker: Picker::new(syms.iter().map(|s| s.name.clone()).collect()),
             kind: PickerKind::Symbols(syms),
@@ -1426,12 +1483,22 @@ impl Workspace {
         let Some(p) = self.palette.take() else { return };
         self.close_palette(window, cx);
         let Some(i) = p.picker.confirm() else { return };
+        // The preview has already moved a Line/Symbols caret: where it was is the origin.
+        let from = match &p.origin {
+            Some((ed, view)) => Some(spot(ed, view.parts().0.as_slice()[0].head, cx)),
+            None if matches!(p.kind, PickerKind::Commands(_)) => None,
+            None => Some(self.here(cx)),
+        };
+        if let Some(from) = from {
+            self.jumps.push(from);
+        }
         match p.kind {
             PickerKind::Files(root) => self.open_path(root.join(p.picker.item(i)), window, cx),
             // Deferred, and sent to the editor that close_palette just focused.
             PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
             PickerKind::Line(_) | PickerKind::Symbols(_) => {}
             PickerKind::FindInFiles(hits, _) => self.open_hit(&hits[i], window, cx),
+            PickerKind::ProjectSymbols(entries) => self.open_entry(&entries[i], window, cx),
         }
     }
 
@@ -1453,7 +1520,11 @@ impl Workspace {
             .skip(start)
             .take(ROWS)
             .map(|(n, (i, hits))| {
-                let text = p.picker.item(*i).to_string();
+                let mut text = p.picker.item(*i).to_string();
+                if let PickerKind::ProjectSymbols(e) = &p.kind {
+                    // Matched on the name alone, so the hit indices still fit this prefix.
+                    text = format!("{text}  \u{2014}  {}:{}", e[*i].path, e[*i].line + 1);
+                }
                 let marks: Vec<_> = text
                     .char_indices()
                     .enumerate()
@@ -1489,11 +1560,16 @@ impl Workspace {
             PickerKind::Line(_) => "Go to line",
             PickerKind::Symbols(_) => "Go to symbol",
             PickerKind::FindInFiles(..) => "Find in files",
+            PickerKind::ProjectSymbols(_) => "Go to symbol in project",
         };
         let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
         let empty = match &p.kind {
             PickerKind::Line(n) => format!("Line 1-{n}"),
             PickerKind::Symbols(s) if s.is_empty() => "No symbols".into(),
+            PickerKind::ProjectSymbols(s) if s.is_empty() && self.index.is_none() => {
+                "Indexing the project\u{2026}".into()
+            }
+            PickerKind::ProjectSymbols(s) if s.is_empty() => "No symbols".into(),
             _ => "No matches".into(),
         };
         // Typed text reaches the query through this input handler while the picker has focus.
@@ -1615,6 +1691,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::find_in_files))
+            .on_action(cx.listener(Self::goto_symbol_in_project))
+            .on_action(cx.listener(Self::goto_definition))
+            .on_action(cx.listener(|this, _: &JumpBack, w, cx| this.jump_history(true, w, cx)))
+            .on_action(cx.listener(|this, _: &JumpForward, w, cx| this.jump_history(false, w, cx)))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
@@ -1876,6 +1956,205 @@ impl Workspace {
                 })
             })
         });
+    }
+}
+
+// ---- project symbols, goto definition, jump history ----
+impl Workspace {
+    /// Index the root's files in the background, dropping any walk of an older root.
+    fn reindex(&mut self, cx: &mut Context<Self>) {
+        let n = self.index_gen.next();
+        self.index = None;
+        self.index_stale.clear();
+        let (root, generation) = (self.root.clone(), self.index_gen.clone());
+        let built = cx.background_spawn(async move { Index::build(&root, &generation, n) });
+        cx.spawn(async move |this, cx| {
+            let Some(mut ix) = built.await else { return };
+            this.update(cx, |this, cx| {
+                if !this.index_gen.is_current(n) {
+                    return;
+                }
+                // The walk may have read these before they were saved.
+                for rel in this.index_stale.drain(..) {
+                    let text = std::fs::read_to_string(this.root.join(&rel)).unwrap_or_default();
+                    ix.replace_file(&rel, &text);
+                }
+                this.index = Some(ix);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `ed`'s file was written (or renamed, or reloaded): index its text if it is under the root.
+    fn index_saved(&mut self, ed: &Entity<Editor>, cx: &mut Context<Self>) {
+        let ed = ed.read(cx);
+        let Some(path) = ed.path() else { return };
+        let Ok(rel) = canonical(path)
+            .strip_prefix(canonical(&self.root))
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
+        let rel = rel.join("/");
+        match &mut self.index {
+            Some(ix) => ix.replace_file(&rel, &ed.buffer().rope().to_string()),
+            None => self.index_stale.push(rel),
+        }
+    }
+
+    fn goto_symbol_in_project(
+        &mut self,
+        _: &GotoSymbolInProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.index.as_ref().map_or(vec![], |ix| ix.entries.clone());
+        self.show_project_symbols(entries, window, cx);
+    }
+
+    fn show_project_symbols(
+        &mut self,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = Palette {
+            picker: Picker::new(entries.iter().map(|e| e.name.clone()).collect()),
+            kind: PickerKind::ProjectSymbols(entries),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    /// F12: the definition of the word at the caret, in this file first, then in the project.
+    fn goto_definition(&mut self, _: &GotoDefinition, window: &mut Window, cx: &mut Context<Self>) {
+        let b = self.active_editor().read(cx).buffer();
+        let sel = b.selected_text();
+        let word = if sel.is_empty() || sel.contains('\n') {
+            let (line, col) = b.cursor_pos();
+            index::word_at(&b.line_text(line), col)
+        } else {
+            Some(sel.trim().to_string())
+        };
+        let Some(word) = word.filter(|w| !w.is_empty()) else {
+            return self.set_status("No word at the caret".into(), cx);
+        };
+        let mut local = self.buffer_symbols(cx);
+        local.retain(|s| symbols::ident(&s.name) == Some(&*word));
+        if let [s] = &local[..] {
+            let (here, line) = (self.here(cx), s.line);
+            self.jumps.push(here);
+            self.active_editor().update(cx, |ed, cx| {
+                ed.jump(cx, |b| {
+                    b.set_selection(Selection::caret(b.goto_target(line, None)))
+                })
+            });
+            return;
+        }
+        if !local.is_empty() {
+            self.restore_origin(cx);
+            let p = self.symbols_palette(local, false, cx);
+            self.show_palette(p, window, cx);
+            return self.preview(cx);
+        }
+        let found: Vec<Entry> = self
+            .index
+            .as_ref()
+            .map_or(vec![], |ix| ix.exact(&word).into_iter().cloned().collect());
+        match &found[..] {
+            [] if self.index.is_none() => self.set_status(
+                format!("No definition found for `{word}` (still indexing)"),
+                cx,
+            ),
+            [] => self.set_status(format!("No definition found for `{word}`"), cx),
+            [e] => {
+                let here = self.here(cx);
+                self.jumps.push(here);
+                self.open_entry(e, window, cx);
+            }
+            _ => self.show_project_symbols(found, window, cx),
+        }
+    }
+
+    /// Open an index entry's file with the caret on its line, mid-view.
+    fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.root.join(&e.path);
+        self.open_at(&path, e.line, None, window, cx);
+    }
+
+    /// Show `path` with the caret at `line` (and `col`, else the first non-blank); false if the
+    /// file could not be opened.
+    fn open_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.open_path(path.to_path_buf(), window, cx);
+        let ed = self.active_editor().clone();
+        let want = canonical(path);
+        if ed.read(cx).path().is_none_or(|p| canonical(p) != want) {
+            return false;
+        }
+        ed.update(cx, |ed, cx| {
+            ed.jump(cx, |b| {
+                b.set_selection(Selection::caret(b.goto_target(line, col)))
+            })
+        });
+        true
+    }
+
+    /// The active editor's caret.
+    fn here(&self, cx: &Context<Self>) -> Spot {
+        let ed = self.active_editor();
+        let b = ed.read(cx).buffer();
+        let (line, col) = b.cursor_pos();
+        spot(ed, b.line_start(line) + col, cx)
+    }
+
+    /// Jump Back (`back`) or Jump Forward through the jump history.
+    fn jump_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.here(cx);
+        let to = if back {
+            self.jumps.back(here)
+        } else {
+            self.jumps.forward(here)
+        };
+        let Some(to) = to else { return };
+        if let Some((p, i)) = self.find(|e| e.entity_id() == to.editor) {
+            self.activate_in(p, i, window, cx);
+            let ed = self.active_editor().clone();
+            ed.update(cx, |ed, cx| {
+                ed.jump(cx, |b| {
+                    b.set_selection(Selection::caret(b.goto_target(to.line, Some(to.col))))
+                })
+            });
+        } else if !to
+            .path
+            .as_ref()
+            .is_some_and(|p| self.open_at(p, to.line, Some(to.col), window, cx))
+        {
+            self.set_status("That tab was closed".into(), cx);
+        }
+    }
+}
+
+/// Where char offset `at` of `ed` is, as a jump history entry.
+fn spot(ed: &Entity<Editor>, at: usize, cx: &gpui::App) -> Spot {
+    let e = ed.read(cx);
+    let b = e.buffer();
+    let line = b.line_of(at);
+    Spot {
+        editor: ed.entity_id(),
+        path: e.path().map(Path::to_path_buf),
+        line,
+        col: at - b.line_start(line),
     }
 }
 
