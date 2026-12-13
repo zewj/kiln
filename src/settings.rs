@@ -64,6 +64,8 @@ pub struct Settings {
     /// With `vintage`, yanks and deletes go to the system clipboard and `p` pastes from it;
     /// off, they use vi's own register.
     pub vintage_use_clipboard: bool,
+    /// The menu bar under the title bar; "View: Toggle Menu" flips it per window.
+    pub menu_visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -153,6 +155,7 @@ impl Default for Settings {
             vintage: false,
             vintage_start_in_command_mode: false,
             vintage_use_clipboard: false,
+            menu_visible: true,
         }
     }
 }
@@ -312,6 +315,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
+    // Whether the menu bar is shown when a window opens; "View: Toggle Menu" flips it, and Alt
+    // or F10 shows it while it is hidden.
+    "menu_visible": true,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
@@ -807,6 +813,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     v.extend(crate::sidebar::key_bindings());
     v.extend(crate::findbar::key_bindings());
     v.extend(crate::lsp::key_bindings());
+    v.extend(crate::menubar::key_bindings());
     v.extend(key_bindings());
     v
 }

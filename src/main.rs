@@ -22,6 +22,7 @@ mod highlight;
 mod index;
 mod jumps;
 mod lsp;
+mod menubar;
 mod minimap;
 mod minimap_view;
 mod palette;

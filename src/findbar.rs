@@ -99,6 +99,8 @@ pub struct FindBar {
     replace_focus: FocusHandle,
     /// Field whose whole text is selected (ctrl-a); the next edit replaces or clears it.
     selected: Option<Field>,
+    /// Set by the owner for incremental find (Ctrl+I); only the placeholder shows it.
+    pub incremental: bool,
 }
 
 impl EventEmitter<FindEvent> for FindBar {}
@@ -122,6 +124,7 @@ impl FindBar {
             find_focus: cx.focus_handle(),
             replace_focus: cx.focus_handle(),
             selected: None,
+            incremental: false,
         }
     }
 
@@ -276,6 +279,9 @@ impl FindBar {
 
     fn field(&self, field: Field, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (id, focus, text, placeholder) = match field {
+            Field::Find if self.incremental => {
+                ("fb-find", &self.find_focus, &self.find, "Incremental Find")
+            }
             Field::Find => ("fb-find", &self.find_focus, &self.find, "Find"),
             Field::Replace => ("fb-replace", &self.replace_focus, &self.replace, "Replace"),
         };

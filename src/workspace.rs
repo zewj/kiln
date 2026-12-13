@@ -104,6 +104,7 @@ actions!(
         CloseProject,
         SwitchProject,
         AddFolderToProject,
+        IncrementalFind,
     ]
 );
 
@@ -187,6 +188,8 @@ fn command_label(name: &str) -> String {
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
         "build::BuildWith" => "Build With...".into(),
         "workspace::GotoSymbolInProject" => "Goto Symbol in Project".into(),
+        "menubar::ToggleMenu" => "View: Toggle Menu".into(),
+        "menubar::About" => "Help: About kiln".into(),
         "editor::SpellingSuggestions" => "Spelling: Suggestions".into(),
         "editor::ToggleSpellCheck" => "Spelling: Toggle Spell Check".into(),
         "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
@@ -332,6 +335,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-shift-pagedown", MoveTabRight, c),
         K::new("ctrl-f", Find, c),
         K::new("ctrl-h", Replace, c),
+        K::new("ctrl-i", IncrementalFind, c),
         K::new("f3", FindNextMatch, c),
         K::new("shift-f3", FindPrevMatch, c),
         K::new("up", PickerUp, p),
@@ -493,6 +497,10 @@ pub struct Workspace {
     jumps: Jumps<Spot>,
     /// The window's place on screen, kept for the session.
     placement: session::Placement,
+    pub(crate) menubar: crate::menubar::MenuBar,
+    /// Incremental find (Ctrl+I): the editor, its view to go back to on Esc, and the selection
+    /// typing searches from.
+    incremental: Option<(Entity<Editor>, ViewState, Range<usize>)>,
 }
 
 /// A caret position a jump left, in an open editor or a file that may since have closed.
@@ -631,6 +639,8 @@ impl Workspace {
             index_started: false,
             jumps: Jumps::default(),
             placement: placement(window),
+            menubar: crate::menubar::MenuBar::new(window, cx),
+            incremental: None,
         };
         ws.shown_roots = ws.roots(cx);
         // Settings may change the exclude patterns: list the folders again then.
@@ -779,7 +789,7 @@ impl Workspace {
         }
     }
 
-    fn active_editor(&self) -> &Entity<Editor> {
+    pub(crate) fn active_editor(&self) -> &Entity<Editor> {
         self.tabs().active_item().expect("no pane is empty")
     }
 
@@ -1215,6 +1225,7 @@ impl Workspace {
     /// multi-line selection turns find-in-selection on (scoped to the selections), as Sublime
     /// does; any other opening turns it off, so stale ranges never linger.
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_incremental(None, cx);
         let b = self.active_editor().read(cx).buffer();
         let multiline = b
             .selections()
@@ -1242,7 +1253,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Ctrl+I: the find bar searches from where it opened while typing; Enter keeps the match,
+    /// Esc goes back to the selection from before.
+    fn incremental_find(&mut self, _: &IncrementalFind, w: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.active_editor().clone();
+        let (view, from) = (ed.read(cx).view_state(), ed.read(cx).buffer().sel.range());
+        self.open_find(false, w, cx);
+        self.set_incremental(Some((ed, view, from)), cx);
+    }
+
+    fn set_incremental(
+        &mut self,
+        mode: Option<(Entity<Editor>, ViewState, Range<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let on = mode.is_some();
+        self.incremental = mode;
+        self.find.update(cx, |f, cx| {
+            f.incremental = on;
+            cx.notify()
+        });
+    }
+
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_incremental(None, cx);
         self.show_find = false;
         // A search still running in the background must not select its match now.
         self.find_task = None;
@@ -1253,14 +1287,35 @@ impl Workspace {
 
     fn on_find_event(&mut self, ev: &FindEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            FindEvent::QueryChanged(q) => self.goto_match(q, Step::Here, cx),
+            FindEvent::QueryChanged(q) if q.text.is_empty() && self.incremental.is_some() => {
+                if let Some((ed, view, _)) = &self.incremental {
+                    ed.update(cx, |ed, cx| ed.restore_view(view, cx));
+                }
+                self.set_find_status("", cx)
+            }
+            FindEvent::QueryChanged(q) => self.goto_match(q, Step::Here, true, cx),
+            // Incremental find: Enter keeps the match (found now if a big buffer's search is
+            // still running), Esc puts the selection back.
+            FindEvent::Next if self.incremental.is_some() => {
+                let q = self.find.read(cx).query();
+                if self.find_task.take().is_some() {
+                    self.goto_match(&q, Step::Here, false, cx);
+                }
+                self.close_find(window, cx)
+            }
+            FindEvent::Close if self.incremental.is_some() => {
+                if let Some((ed, view, _)) = self.incremental.take() {
+                    ed.update(cx, |ed, cx| ed.restore_view(&view, cx));
+                }
+                self.close_find(window, cx)
+            }
             FindEvent::Next => {
                 let q = self.find.read(cx).query();
-                self.goto_match(&q, Step::Next, cx)
+                self.goto_match(&q, Step::Next, false, cx)
             }
             FindEvent::Prev => {
                 let q = self.find.read(cx).query();
-                self.goto_match(&q, Step::Prev, cx)
+                self.goto_match(&q, Step::Prev, false, cx)
             }
             FindEvent::FindAll => self.select_all_matches(window, cx),
             FindEvent::InSelection(on) => {
@@ -1334,19 +1389,30 @@ impl Workspace {
     /// Select the match `step` picks relative to the primary selection (see `search::locate`).
     /// Literal forward searches count "N of M" on a background thread afterwards. In a big
     /// buffer the search while typing runs there too, and its match shows once found unless a
-    /// newer search, an edit or another tab came first.
-    fn goto_match(&mut self, q: &Query, step: Step, cx: &mut Context<Self>) {
+    /// newer search, an edit or another tab came first (`background` allows that). Incremental
+    /// find searches from where it started instead of the selection.
+    fn goto_match(&mut self, q: &Query, step: Step, background: bool, cx: &mut Context<Self>) {
+        if step != Step::Here {
+            self.find_task = None; // so incremental find's Enter keeps this step's match
+        }
         let Some(re) = self.compile(q, cx) else {
             return;
         };
         let ed = self.active_editor().clone();
         let scopes = self.find_scopes(cx);
         let b = ed.read(cx).buffer();
-        let (sel, version) = (b.sel.range(), b.version());
-        if step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {
+        let (asked_at, version) = (b.sel.range(), b.version());
+        let sel = match &self.incremental {
+            Some((e, _, from)) if *e == ed && step == Step::Here => {
+                let len = b.len_chars(); // the buffer may have been edited since
+                from.start.min(len)..from.end.min(len)
+            }
+            _ => asked_at.clone(),
+        };
+        if background && step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {
             self.find_count += 1;
             let request = self.find_count;
-            let (rope, literal, asked_at) = (b.rope().clone(), !q.regex, sel.clone());
+            let (rope, literal) = (b.rope().clone(), !q.regex);
             let found = cx.background_spawn(async move {
                 let s = scopes.as_deref();
                 let found = search::locate(&rope, &re, &sel, step, literal, s, MATCH_LIMIT);
@@ -1512,7 +1578,7 @@ impl Workspace {
             let edits = self.cased(vec![edit], cx);
             self.apply_replacements(edits, cx);
         }
-        self.goto_match(&q, Step::Next, cx);
+        self.goto_match(&q, Step::Next, false, cx);
     }
 
     fn replace_all(&mut self, with: &str, cx: &mut Context<Self>) {
@@ -2332,7 +2398,10 @@ impl Workspace {
         let mut cmds: Vec<(Box<dyn Action>, String)> = window
             .available_actions(cx)
             .into_iter()
-            .filter(|a| !a.name().contains("::Picker") && !a.name().ends_with("CommandPalette"))
+            .filter(|a| {
+                let n = a.name();
+                !n.contains("::Picker") && !n.ends_with("CommandPalette") && !n.contains("::Menu")
+            })
             .map(|a| {
                 let key = window.keystroke_text_for(&*a, cx);
                 let key = if key == a.name() { String::new() } else { key };
@@ -3138,19 +3207,21 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.focus_pane(3, w, cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| this.open_find(false, w, cx)))
             .on_action(cx.listener(|this, _: &Replace, w, cx| this.open_find(true, w, cx)))
+            .on_action(cx.listener(Self::incremental_find))
+            .map(|d| crate::menubar::listen(d, cx))
             .on_action(cx.listener(|this, _: &FindNextMatch, _, cx| {
                 let q = this.find.update(cx, |f, _| {
                     f.record(false);
                     f.query()
                 });
-                this.goto_match(&q, Step::Next, cx)
+                this.goto_match(&q, Step::Next, false, cx)
             }))
             .on_action(cx.listener(|this, _: &FindPrevMatch, _, cx| {
                 let q = this.find.update(cx, |f, _| {
                     f.record(false);
                     f.query()
                 });
-                this.goto_match(&q, Step::Prev, cx)
+                this.goto_match(&q, Step::Prev, false, cx)
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 let Some((vertical, i)) = this.divider_drag else {
@@ -3174,34 +3245,47 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.divider_drag = None),
             )
-            .when(self.sidebar_shown(), |d| d.child(self.sidebar.clone()))
+            .flex_col()
+            .children(self.render_menubar(self.distraction_free, window, cx))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .child({
-                        let area = self.pane_area.clone();
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .relative()
-                            .child(
-                                canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
-                                    .absolute()
-                                    .size_full(),
-                            )
-                            .children(self.render_panes(window, cx))
-                    })
-                    .when(self.show_build, |d| d.child(self.build.clone()))
-                    .when(self.show_console, |d| d.child(self.console.clone()))
-                    .when(self.show_find, |d| d.child(self.find.clone())),
+                    .when(self.sidebar_shown(), |d| d.child(self.sidebar.clone()))
+                    .child(self.render_main(window, cx)),
             )
             .children(self.render_palette(cx))
             .children(self.render_file_palette(cx))
             .children(self.render_tab_menu(cx))
+    }
+}
+
+impl Workspace {
+    /// The panes with the panels under them.
+    fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child({
+                let area = self.pane_area.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .children(self.render_panes(window, cx))
+            })
+            .when(self.show_build, |d| d.child(self.build.clone()))
+            .when(self.show_console, |d| d.child(self.console.clone()))
+            .when(self.show_find, |d| d.child(self.find.clone()))
     }
 }
 
