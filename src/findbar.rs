@@ -1,0 +1,433 @@
+#![allow(dead_code)] // shortcut: wired in next
+
+//! Sublime-style find/replace panel. Owns only its text fields and toggles; the owner
+//! listens for `FindEvent`s and runs `search.rs` against the active buffer.
+
+use crate::editor::{ACCENT, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, themed};
+use crate::search::Query;
+use gpui::{
+    Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
+    MouseButton, Pixels, Point, SharedString, UTF16Selection, Window, actions, canvas, div,
+    prelude::*, px, rgb,
+};
+use std::ops::Range;
+
+actions!(
+    findbar,
+    [
+        FindNext,
+        FindPrev,
+        FindAllMatches,
+        CloseFind,
+        ReplaceNext,
+        ReplaceAllMatches,
+        SwitchField,
+        ToggleRegex,
+        ToggleCase,
+        ToggleWord,
+        FieldBackspace,
+        FieldPaste,
+    ]
+);
+
+pub fn key_bindings() -> Vec<gpui::KeyBinding> {
+    use gpui::KeyBinding as K;
+    let c = Some("FindBar");
+    vec![
+        K::new("enter", FindNext, c),
+        K::new("shift-enter", FindPrev, c),
+        K::new("alt-enter", FindAllMatches, c),
+        K::new("escape", CloseFind, c),
+        K::new("tab", SwitchField, c),
+        K::new("ctrl-alt-enter", ReplaceAllMatches, c),
+        K::new("ctrl-shift-h", ReplaceNext, c),
+        K::new("alt-r", ToggleRegex, c),
+        K::new("alt-c", ToggleCase, c),
+        K::new("alt-w", ToggleWord, c),
+        K::new("backspace", FieldBackspace, c),
+        K::new("ctrl-v", FieldPaste, c),
+    ]
+}
+
+pub enum FindEvent {
+    QueryChanged(Query),
+    Next,
+    Prev,
+    /// Select every match as a cursor (alt-enter).
+    FindAll,
+    Replace(String),
+    ReplaceAll(String),
+    Close,
+}
+
+pub struct FindBar {
+    find: String,
+    replace: String,
+    regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    show_replace: bool,
+    status: SharedString,
+    find_focus: FocusHandle,
+    replace_focus: FocusHandle,
+}
+
+impl EventEmitter<FindEvent> for FindBar {}
+
+impl FindBar {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            find: String::new(),
+            replace: String::new(),
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            show_replace: true,
+            status: SharedString::default(),
+            find_focus: cx.focus_handle(),
+            replace_focus: cx.focus_handle(),
+        }
+    }
+
+    /// The current query; the owner also needs `.regex` for `replace_one`/`replace_all`.
+    pub fn query(&self) -> Query {
+        Query {
+            text: self.find.clone(),
+            regex: self.regex,
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+        }
+    }
+
+    /// Counter text ("3 of 12", "No results", or a regex error; only its last line is shown).
+    pub fn set_status(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.status = status_line(&text).to_string().into();
+        cx.notify();
+    }
+
+    /// Hiding the replace row while it has focus: the find field takes focus on next render.
+    pub fn show_replace(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_replace = on;
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        window.focus(&self.find_focus, cx);
+    }
+
+    /// Prefill from the editor selection; emits `QueryChanged`.
+    pub fn set_query_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.find = text.to_string();
+        self.query_changed(cx);
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(FindEvent::QueryChanged(self.query()));
+        cx.notify();
+    }
+
+    fn edit_field(&mut self, window: &Window, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
+        if self.show_replace && self.replace_focus.is_focused(window) {
+            f(&mut self.replace);
+            cx.notify();
+        } else {
+            f(&mut self.find);
+            self.query_changed(cx);
+        }
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self)) {
+        f(self);
+        self.query_changed(cx);
+    }
+
+    fn field(
+        &self,
+        id: &'static str,
+        focus: &FocusHandle,
+        text: &str,
+        placeholder: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focused = focus.is_focused(window);
+        // Typed text reaches the field through this input handler while it has focus.
+        let (handle, entity) = (focus.clone(), cx.entity());
+        let input = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                window.handle_input(&handle, ElementInputHandler::new(bounds, entity), cx)
+            },
+        )
+        .absolute()
+        .size_full();
+        let shown = if text.is_empty() && !focused {
+            div().text_color(rgb(GUTTER_FG)).child(placeholder)
+        } else {
+            // shortcut: caret is always at the end; add caret movement when the field needs editing.
+            div().child(format!("{text}{}", if focused { "|" } else { "" }))
+        };
+        div()
+            .id(id)
+            .track_focus(focus)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .px_2()
+            .border_1()
+            .border_color(rgb(if focused { ACCENT } else { GUTTER_FG }))
+            .child(shown)
+            .child(input)
+    }
+}
+
+fn button(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    cx: &mut Context<FindBar>,
+    f: impl Fn(&mut FindBar, &mut Context<FindBar>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .border_1()
+        .border_color(rgb(GUTTER_FG))
+        .when(on, |d| d.bg(themed(|s| s.selection, SELECTION)))
+        // Keep focus in the field instead of a focus-tracking ancestor.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+        .child(label)
+}
+
+/// Regex errors span several lines (pattern, caret, message); the bar has room for the message.
+fn status_line(text: &str) -> &str {
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+}
+
+/// Fields are single-line: keep the clipboard's first line.
+fn first_line(text: &str) -> &str {
+    text.split('\n').next().unwrap_or("").trim_end_matches('\r')
+}
+
+impl Render for FindBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.show_replace && self.replace_focus.is_focused(window) {
+            window.focus(&self.find_focus, cx);
+        }
+        let toggles = div()
+            .flex()
+            .gap_1()
+            .child(button("fb-regex", ".*", self.regex, cx, |t, cx| {
+                t.toggle(cx, |t| t.regex = !t.regex)
+            }))
+            .child(button("fb-case", "Aa", self.case_sensitive, cx, |t, cx| {
+                t.toggle(cx, |t| t.case_sensitive = !t.case_sensitive)
+            }))
+            .child(button(
+                "fb-word",
+                "\u{201C}ab\u{201D}",
+                self.whole_word,
+                cx,
+                |t, cx| t.toggle(cx, |t| t.whole_word = !t.whole_word),
+            ));
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(toggles)
+            .child(self.field("fb-find", &self.find_focus, &self.find, "Find", window, cx))
+            .child(
+                div()
+                    .w(px(220.))
+                    .flex_none()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(GUTTER_FG))
+                    .child(self.status.clone()),
+            )
+            .child(button("fb-find-btn", "Find", false, cx, |_, cx| {
+                cx.emit(FindEvent::Next)
+            }))
+            .child(button("fb-prev-btn", "Prev", false, cx, |_, cx| {
+                cx.emit(FindEvent::Prev)
+            }))
+            .child(button("fb-all-btn", "Find All", false, cx, |_, cx| {
+                cx.emit(FindEvent::FindAll)
+            }));
+        let replace_row = self.show_replace.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(118.)).flex_none().child("Replace"))
+                .child(self.field(
+                    "fb-replace",
+                    &self.replace_focus,
+                    &self.replace,
+                    "Replace",
+                    window,
+                    cx,
+                ))
+                .child(button("fb-replace-btn", "Replace", false, cx, |t, cx| {
+                    cx.emit(FindEvent::Replace(t.replace.clone()))
+                }))
+                .child(button(
+                    "fb-replace-all-btn",
+                    "Replace All",
+                    false,
+                    cx,
+                    |t, cx| cx.emit(FindEvent::ReplaceAll(t.replace.clone())),
+                ))
+        });
+        div()
+            .key_context("FindBar")
+            .on_action(cx.listener(|_, _: &FindNext, _, cx| cx.emit(FindEvent::Next)))
+            .on_action(cx.listener(|_, _: &FindPrev, _, cx| cx.emit(FindEvent::Prev)))
+            .on_action(cx.listener(|_, _: &FindAllMatches, _, cx| cx.emit(FindEvent::FindAll)))
+            .on_action(cx.listener(|_, _: &CloseFind, _, cx| cx.emit(FindEvent::Close)))
+            .on_action(cx.listener(|this, _: &ReplaceNext, _, cx| {
+                cx.emit(FindEvent::Replace(this.replace.clone()))
+            }))
+            .on_action(cx.listener(|this, _: &ReplaceAllMatches, _, cx| {
+                cx.emit(FindEvent::ReplaceAll(this.replace.clone()))
+            }))
+            .on_action(cx.listener(|this, _: &SwitchField, window, cx| {
+                let to = if this.show_replace && this.find_focus.is_focused(window) {
+                    &this.replace_focus
+                } else {
+                    &this.find_focus
+                };
+                window.focus(to, cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleRegex, _, cx| this.toggle(cx, |t| t.regex = !t.regex)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleCase, _, cx| {
+                this.toggle(cx, |t| t.case_sensitive = !t.case_sensitive)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWord, _, cx| {
+                this.toggle(cx, |t| t.whole_word = !t.whole_word)
+            }))
+            .on_action(cx.listener(|this, _: &FieldBackspace, window, cx| {
+                this.edit_field(window, cx, |s| {
+                    s.pop();
+                })
+            }))
+            .on_action(cx.listener(|this, _: &FieldPaste, window, cx| {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    this.edit_field(window, cx, |s| s.push_str(first_line(&text)));
+                }
+            }))
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .bg(rgb(STATUS_BG))
+            .border_t_1()
+            .border_color(rgb(GUTTER_FG))
+            .font_family("Consolas")
+            .text_size(px(14.))
+            .text_color(themed(|s| s.foreground, TEXT_FG))
+            .child(find_row)
+            .children(replace_row)
+    }
+}
+
+/// Only plain typed text is taken, into whichever field has focus.
+// shortcut: IME compositions and caret placement are ignored, like the picker query; give the
+// fields a real text input when they need editing beyond type, backspace and paste.
+impl EntityInputHandler for FindBar {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_field(window, cx, |s| s.push_str(text));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_keeps_last_line_of_regex_error() {
+        let err = "regex parse error:\n    (\n    ^\nerror: unclosed group\n";
+        assert_eq!(status_line(err), "error: unclosed group");
+        assert_eq!(status_line("3 of 12"), "3 of 12");
+        assert_eq!(status_line(""), "");
+    }
+
+    #[test]
+    fn paste_keeps_first_line() {
+        assert_eq!(first_line("foo\r\nbar"), "foo");
+        assert_eq!(first_line("foo"), "foo");
+        assert_eq!(first_line(""), "");
+    }
+}
