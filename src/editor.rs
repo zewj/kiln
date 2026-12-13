@@ -2,7 +2,7 @@
 
 use crate::buffer::{Buffer, Selection};
 use crate::display::{DisplayLine, expand};
-use crate::highlight::{Highlighter, Span, THEME};
+use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::scroll::{Reveal, Scroll};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -768,15 +768,28 @@ impl Element for TextArea {
                 ed.scroll
                     .reveal(caret_y, lh_f, bounds.size.height / px(1.), kind);
             }
-            if ed.scroll.tick(ed.epoch.elapsed().as_secs_f64(), max) {
+            let mut more = ed.scroll.tick(ed.epoch.elapsed().as_secs_f64(), max);
+            let (first, last) =
+                visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
+            // Parse at most a frame's worth of lines; the rest draw plain (an empty span list
+            // falls back to plain text) until later frames catch up.
+            let mut budget = FRAME_BUDGET;
+            let spans = (first..last)
+                .map(
+                    |l| match ed.highlighter.line_within(&ed.buffer, l, &mut budget) {
+                        Some(s) => s.to_vec(),
+                        None => {
+                            more = true;
+                            vec![]
+                        }
+                    },
+                )
+                .collect();
+            if more {
                 let e = self.editor.clone();
                 window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
-            let (first, last) =
-                visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
-            (first..last)
-                .map(|l| ed.highlighter.line(&ed.buffer, l).to_vec())
-                .collect()
+            spans
         });
 
         let ed = self.editor.read(cx);

@@ -40,7 +40,6 @@ pub const MAX_FILE_CHARS: usize = 5_000_000;
 /// ~22k lines/s, so 300 lines is ~14 ms, under one 60 Hz frame; debug ~2.1k lines/s (~140 ms).
 /// Counts lines, not bytes: lines near MAX_LINE_BYTES cost more.
 // shortcut: allow until editor.rs calls line_within/cached/pending; remove when wired.
-#[allow(dead_code)]
 pub const FRAME_BUDGET: usize = 300;
 
 impl Highlighter {
@@ -82,6 +81,7 @@ impl Highlighter {
 
     /// Spans for `line`, parsing every uncached line before it now. Can stall on big files;
     /// prefer `line_within` when drawing.
+    #[cfg(test)]
     pub fn line(&mut self, buf: &Buffer, line: usize) -> &[Span] {
         let mut unlimited = usize::MAX;
         self.line_within(buf, line, &mut unlimited)
@@ -112,14 +112,14 @@ impl Highlighter {
     }
 
     /// Spans for `line` if already parsed; never parses (for the minimap).
-    #[allow(dead_code)] // shortcut: remove once editor.rs uses it
+    #[allow(dead_code)] // shortcut: remove once the minimap uses it
     pub fn cached(&self, line: usize) -> Option<&[Span]> {
         self.spans.get(line).map(Vec::as_slice)
     }
 
     /// Whether the most recent `line_within` call ran out of budget. Describes that call only:
     /// a later call that hits the cache clears it.
-    #[allow(dead_code)] // shortcut: remove once editor.rs uses it
+    #[cfg(test)]
     pub fn pending(&self) -> bool {
         self.ran_out
     }
