@@ -16,7 +16,10 @@ pub struct Selection {
 
 impl Selection {
     pub fn caret(at: usize) -> Self {
-        Self { anchor: at, head: at }
+        Self {
+            anchor: at,
+            head: at,
+        }
     }
     pub fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
@@ -141,8 +144,7 @@ impl Buffer {
         self.rope.char_to_utf16_cu(c.min(self.len_chars()))
     }
     pub fn utf16_to_char(&self, u: usize) -> usize {
-        self.rope
-            .utf16_cu_to_char(u.min(self.rope.len_utf16_cu()))
+        self.rope.utf16_cu_to_char(u.min(self.rope.len_utf16_cu()))
     }
     pub fn len_utf16(&self) -> usize {
         self.rope.len_utf16_cu()
@@ -164,16 +166,21 @@ impl Buffer {
 
         let merge = typed_char
             && self.can_merge
-            && self
-                .undo
-                .last()
-                .is_some_and(|e| e.removed.is_empty() && e.at + e.inserted.chars().count() == range.start);
+            && self.undo.last().is_some_and(|e| {
+                e.removed.is_empty() && e.at + e.inserted.chars().count() == range.start
+            });
         if merge {
             let last = self.undo.last_mut().unwrap();
             last.inserted.push_str(text);
             last.after = after;
         } else {
-            self.undo.push(Edit { at: range.start, removed, inserted: text.to_string(), before, after });
+            self.undo.push(Edit {
+                at: range.start,
+                removed,
+                inserted: text.to_string(),
+                before,
+                after,
+            });
         }
         self.redo.clear();
         self.can_merge = typed_char;
@@ -253,7 +260,10 @@ impl Buffer {
 
     pub fn set_selection(&mut self, sel: Selection) {
         let len = self.len_chars();
-        self.sel = Selection { anchor: sel.anchor.min(len), head: sel.head.min(len) };
+        self.sel = Selection {
+            anchor: sel.anchor.min(len),
+            head: sel.head.min(len),
+        };
         self.can_merge = false;
         self.goal_col = None;
     }
@@ -261,7 +271,14 @@ impl Buffer {
     /// Move the head to `to`; keep the anchor if `extend`.
     pub fn move_to(&mut self, to: usize, extend: bool) {
         let to = to.min(self.len_chars());
-        self.sel = if extend { Selection { anchor: self.sel.anchor, head: to } } else { Selection::caret(to) };
+        self.sel = if extend {
+            Selection {
+                anchor: self.sel.anchor,
+                head: to,
+            }
+        } else {
+            Selection::caret(to)
+        };
         self.can_merge = false;
     }
 
@@ -302,8 +319,16 @@ impl Buffer {
         self.goal_col = None;
         let line = self.line_of(self.sel.head);
         let start = self.line_start(line);
-        let blank = self.line_text(line).chars().take_while(|c| c.is_whitespace()).count();
-        let to = if self.sel.head == start + blank { start } else { start + blank };
+        let blank = self
+            .line_text(line)
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .count();
+        let to = if self.sel.head == start + blank {
+            start
+        } else {
+            start + blank
+        };
         self.move_to(to, extend);
     }
 
@@ -325,7 +350,10 @@ impl Buffer {
 
     pub fn select_all(&mut self) {
         self.goal_col = None;
-        self.sel = Selection { anchor: 0, head: self.len_chars() };
+        self.sel = Selection {
+            anchor: 0,
+            head: self.len_chars(),
+        };
         self.can_merge = false;
     }
 
@@ -341,7 +369,8 @@ impl Buffer {
         }
         if i > 0 {
             let w = is_word(self.char_at(i - 1));
-            while i > 0 && !self.char_at(i - 1).is_whitespace() && is_word(self.char_at(i - 1)) == w {
+            while i > 0 && !self.char_at(i - 1).is_whitespace() && is_word(self.char_at(i - 1)) == w
+            {
                 i -= 1;
             }
         }
@@ -368,7 +397,13 @@ impl Buffer {
     pub fn select_word_at(&mut self, at: usize) {
         let len = self.len_chars();
         let at = at.min(len);
-        let probe = if at < len { at } else if at > 0 { at - 1 } else { return self.move_to(0, false) };
+        let probe = if at < len {
+            at
+        } else if at > 0 {
+            at - 1
+        } else {
+            return self.move_to(0, false);
+        };
         let w = is_word(self.char_at(probe));
         let same = |c: char| is_word(c) == w && (w || !c.is_whitespace()) && c != '\n';
         let mut s = probe;
@@ -379,7 +414,10 @@ impl Buffer {
         while e < len && same(self.char_at(e)) {
             e += 1;
         }
-        self.set_selection(Selection { anchor: s, head: e.max(s) });
+        self.set_selection(Selection {
+            anchor: s,
+            head: e.max(s),
+        });
     }
 }
 
@@ -433,12 +471,21 @@ mod tests {
     #[test]
     fn replace_selection_and_undo_restores_selection() {
         let mut b = buf("hello world", 0);
-        b.set_selection(Selection { anchor: 6, head: 11 });
+        b.set_selection(Selection {
+            anchor: 6,
+            head: 11,
+        });
         b.insert("there");
         assert_eq!(b.text(), "hello there");
         b.undo();
         assert_eq!(b.text(), "hello world");
-        assert_eq!(b.sel, Selection { anchor: 6, head: 11 });
+        assert_eq!(
+            b.sel,
+            Selection {
+                anchor: 6,
+                head: 11
+            }
+        );
     }
 
     #[test]

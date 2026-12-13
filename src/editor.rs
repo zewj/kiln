@@ -13,10 +13,43 @@ use std::{ops::Range, path::PathBuf};
 actions!(
     editor,
     [
-        Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown,
-        WordLeft, WordRight, SelectWordLeft, SelectWordRight, Home, End, SelectHome, SelectEnd,
-        DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectPageUp,
-        SelectPageDown, SelectAll, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Open, Save, SaveAs,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        DocStart,
+        DocEnd,
+        SelectDocStart,
+        SelectDocEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
+        SelectAll,
+        Newline,
+        Tab,
+        Copy,
+        Cut,
+        Paste,
+        Undo,
+        Redo,
+        Open,
+        Save,
+        SaveAs,
     ]
 );
 
@@ -104,7 +137,11 @@ fn byte_of(s: &str, c: usize) -> usize {
 
 /// Text as drawn: tabs become one space so char/byte offsets stay aligned.
 fn display(s: String) -> SharedString {
-    if s.contains('\t') { s.replace('\t', " ").into() } else { s.into() }
+    if s.contains('\t') {
+        s.replace('\t', " ").into()
+    } else {
+        s.into()
+    }
 }
 
 impl Editor {
@@ -149,7 +186,9 @@ impl Editor {
     }
 
     fn page_lines(&self) -> isize {
-        self.layout.as_ref().map_or(20, |l| l.viewport_lines.saturating_sub(1).max(1)) as isize
+        self.layout
+            .as_ref()
+            .map_or(20, |l| l.viewport_lines.saturating_sub(1).max(1)) as isize
     }
 
     fn index_for_point(&self, pos: Point<Pixels>) -> usize {
@@ -163,7 +202,9 @@ impl Editor {
             return self.buffer.len_chars();
         }
         let start = self.buffer.line_start(row);
-        let Some(shaped) = l.lines.get(row - l.first_line) else { return start };
+        let Some(shaped) = l.lines.get(row - l.first_line) else {
+            return start;
+        };
         let byte = shaped.closest_index_for_x(pos.x - l.text_origin.x);
         start + shaped.text[..byte].chars().count()
     }
@@ -176,7 +217,10 @@ impl Editor {
             n if n >= 3 => {
                 let line = self.buffer.line_of(at);
                 let end = (self.buffer.line_end(line) + 1).min(self.buffer.len_chars());
-                self.buffer.set_selection(Selection { anchor: self.buffer.line_start(line), head: end });
+                self.buffer.set_selection(Selection {
+                    anchor: self.buffer.line_start(line),
+                    head: end,
+                });
             }
             _ => {
                 self.buffer.move_to(at, ev.modifiers.shift);
@@ -226,7 +270,10 @@ impl Editor {
             if b.sel.is_empty() {
                 let line = b.line_of(b.sel.head);
                 let end = (b.line_end(line) + 1).min(b.len_chars());
-                b.set_selection(Selection { anchor: b.line_start(line), head: end });
+                b.set_selection(Selection {
+                    anchor: b.line_start(line),
+                    head: end,
+                });
             }
             b.insert("");
         });
@@ -240,12 +287,6 @@ impl Editor {
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
         let confirm = self.confirm_discard(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -253,8 +294,22 @@ impl Editor {
             {
                 return;
             }
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(paths) = cx.update(|_, cx| {
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                })
+            }) else {
+                return;
+            };
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
             this.update(cx, |this, cx| {
                 match Buffer::open(&path) {
                     Ok(b) => {
@@ -263,7 +318,9 @@ impl Editor {
                         this.marked = None;
                         this.status = None;
                     }
-                    Err(e) => this.status = Some(format!("Could not open {}: {e}", path.display()).into()),
+                    Err(e) => {
+                        this.status = Some(format!("Could not open {}: {e}", path.display()).into())
+                    }
                 }
                 this.autoscroll = true;
                 cx.notify();
@@ -275,13 +332,27 @@ impl Editor {
 
     /// If there are unsaved changes, ask before throwing them away.
     /// Returns a receiver where 0 means "discard".
-    fn confirm_discard(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<futures::channel::oneshot::Receiver<usize>> {
+    fn confirm_discard(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         self.buffer.dirty.then(|| {
-            window.prompt(PromptLevel::Warning, "Discard unsaved changes?", None, &["Discard", "Cancel"], cx)
+            window.prompt(
+                PromptLevel::Warning,
+                "Discard unsaved changes?",
+                None,
+                &["Discard", "Cancel"],
+                cx,
+            )
         })
     }
 
-    pub fn ask_close(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<futures::channel::oneshot::Receiver<usize>> {
+    pub fn ask_close(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         self.confirm_discard(window, cx)
     }
 
@@ -301,7 +372,12 @@ impl Editor {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .or_else(dirs_home)
             .unwrap_or_else(|| PathBuf::from("."));
-        let name = self.buffer.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let name = self
+            .buffer
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
         let rx = cx.prompt_for_new_path(&dir, name.as_deref());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
@@ -332,7 +408,9 @@ impl Editor {
 }
 
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
 }
 
 /// Wires a movement action that has a plain and a select variant.
@@ -344,7 +422,11 @@ macro_rules! movement {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("{}{} \u{2014} kiln", if self.buffer.dirty { "\u{25CF} " } else { "" }, self.file_name());
+        let title = format!(
+            "{}{} \u{2014} kiln",
+            if self.buffer.dirty { "\u{25CF} " } else { "" },
+            self.file_name()
+        );
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
@@ -378,10 +460,22 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.act(cx, Buffer::undo)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.act(cx, Buffer::redo)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| { let n = this.page_lines(); this.act(cx, |b| b.vertical(-n, false)) }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| { let n = this.page_lines(); this.act(cx, |b| b.vertical(n, false)) }))
-            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| { let n = this.page_lines(); this.act(cx, |b| b.vertical(-n, true)) }))
-            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| { let n = this.page_lines(); this.act(cx, |b| b.vertical(n, true)) }))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                let n = this.page_lines();
+                this.act(cx, |b| b.vertical(-n, false))
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                let n = this.page_lines();
+                this.act(cx, |b| b.vertical(n, false))
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
+                let n = this.page_lines();
+                this.act(cx, |b| b.vertical(-n, true))
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
+                let n = this.page_lines();
+                this.act(cx, |b| b.vertical(n, true))
+            }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
@@ -412,7 +506,9 @@ impl Render for Editor {
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_scroll(cx.listener(Self::on_scroll))
-                .child(TextArea { editor: cx.entity() }),
+                .child(TextArea {
+                    editor: cx.entity(),
+                }),
         )
         .child(
             div()
@@ -450,15 +546,31 @@ impl EntityInputHandler for Editor {
         Some(b.slice(range))
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
         let b = &self.buffer;
         let r = b.sel.range();
-        Some(UTF16Selection { range: b.char_to_utf16(r.start)..b.char_to_utf16(r.end), reversed: b.sel.reversed() })
+        Some(UTF16Selection {
+            range: b.char_to_utf16(r.start)..b.char_to_utf16(r.end),
+            reversed: b.sel.reversed(),
+        })
     }
 
-    fn set_selected_text_range(&mut self, range_utf16: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let b = &mut self.buffer;
-        let (s, e) = (b.utf16_to_char(range_utf16.start), b.utf16_to_char(range_utf16.end));
+        let (s, e) = (
+            b.utf16_to_char(range_utf16.start),
+            b.utf16_to_char(range_utf16.end),
+        );
         b.set_selection(Selection { anchor: s, head: e });
         cx.notify();
     }
@@ -469,7 +581,9 @@ impl EntityInputHandler for Editor {
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let b = &self.buffer;
-        self.marked.as_ref().map(|r| b.char_to_utf16(r.start)..b.char_to_utf16(r.end))
+        self.marked
+            .as_ref()
+            .map(|r| b.char_to_utf16(r.start)..b.char_to_utf16(r.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -477,7 +591,13 @@ impl EntityInputHandler for Editor {
         cx.notify();
     }
 
-    fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let range = self.input_range(range_utf16);
         // Enter and Tab arrive as actions; anything else typed is plain text.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -509,7 +629,13 @@ impl EntityInputHandler for Editor {
         cx.notify();
     }
 
-    fn bounds_for_range(&mut self, range_utf16: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
         let l = self.layout.as_ref()?;
         let at = self.buffer.utf16_to_char(range_utf16.start);
         let line = self.buffer.line_of(at);
@@ -520,11 +646,24 @@ impl EntityInputHandler for Editor {
         Some(Bounds::new(point(x, y), size(px(2.), l.line_height)))
     }
 
-    fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>, b: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, b, w, cx).into_iter().collect()
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        b: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        self.bounds_for_range(range_utf16, b, w, cx)
+            .into_iter()
+            .collect()
     }
 
-    fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
         let at = self.index_for_point(p);
         Some(self.buffer.char_to_utf16(at))
     }
@@ -625,7 +764,14 @@ impl Element for TextArea {
 
         let ts = window.text_system().clone();
         let digits = total.to_string().len().max(3);
-        let digit_w = ts.shape_line("0".repeat(digits).into(), font_size, &[run(digits, rgb(TEXT_FG).into(), window)], None).width;
+        let digit_w = ts
+            .shape_line(
+                "0".repeat(digits).into(),
+                font_size,
+                &[run(digits, rgb(TEXT_FG).into(), window)],
+                None,
+            )
+            .width;
         let gutter_w = digit_w + px(28.);
         let text_x = bounds.left() + gutter_w;
         let space_w = digit_w / digits as f32;
@@ -634,22 +780,45 @@ impl Element for TextArea {
         let sel = b.sel.range();
         let focused = ed.focus_handle.is_focused(window);
 
-        let mut out = Prepaint { gutter: vec![], lines: vec![], quads: vec![], caret: None };
+        let mut out = Prepaint {
+            gutter: vec![],
+            lines: vec![],
+            quads: vec![],
+            caret: None,
+        };
         let mut shaped_lines = Vec::with_capacity(last - first);
 
         for (row, line) in (first..last).enumerate() {
             let y = offset_y + lh * row as f32;
             let text = display(b.line_text(line));
-            let shaped = ts.shape_line(text.clone(), font_size, &[run(text.len(), rgb(TEXT_FG).into(), window)], None);
+            let shaped = ts.shape_line(
+                text.clone(),
+                font_size,
+                &[run(text.len(), rgb(TEXT_FG).into(), window)],
+                None,
+            );
 
             if line == cur_line && sel.is_empty() {
-                out.quads.push(fill(Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)), rgb(CURRENT_LINE)));
+                out.quads.push(fill(
+                    Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)),
+                    rgb(CURRENT_LINE),
+                ));
             }
 
             let num: SharedString = (line + 1).to_string().into();
-            let color = if line == cur_line { GUTTER_ACTIVE } else { GUTTER_FG };
-            let num_shaped = ts.shape_line(num.clone(), font_size, &[run(num.len(), rgb(color).into(), window)], None);
-            out.gutter.push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
+            let color = if line == cur_line {
+                GUTTER_ACTIVE
+            } else {
+                GUTTER_FG
+            };
+            let num_shaped = ts.shape_line(
+                num.clone(),
+                font_size,
+                &[run(num.len(), rgb(color).into(), window)],
+                None,
+            );
+            out.gutter
+                .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
 
             // Selection on this line.
             let ls = b.line_start(line);
@@ -663,14 +832,20 @@ impl Element for TextArea {
                     x1 += space_w; // show the selected newline
                 }
                 if x1 > x0 {
-                    out.quads.push(fill(Bounds::from_corners(point(text_x + x0, y), point(text_x + x1, y + lh)), rgb(SELECTION)));
+                    out.quads.push(fill(
+                        Bounds::from_corners(point(text_x + x0, y), point(text_x + x1, y + lh)),
+                        rgb(SELECTION),
+                    ));
                 }
             }
 
             if focused && line == cur_line {
                 let col = b.sel.head - ls;
                 let x = shaped.x_for_index(byte_of(&text, col));
-                out.caret = Some(fill(Bounds::new(point(text_x + x, y), size(px(2.), lh)), rgb(CARET)));
+                out.caret = Some(fill(
+                    Bounds::new(point(text_x + x, y), size(px(2.), lh)),
+                    rgb(CARET),
+                ));
             }
 
             // Underline text being composed by an IME.
@@ -680,7 +855,13 @@ impl Element for TextArea {
             {
                 let x0 = shaped.x_for_index(byte_of(&text, m.start.max(ls) - ls));
                 let x1 = shaped.x_for_index(byte_of(&text, m.end.min(le) - ls));
-                out.quads.push(fill(Bounds::from_corners(point(text_x + x0, y + lh - px(2.)), point(text_x + x1, y + lh - px(1.))), rgb(TEXT_FG)));
+                out.quads.push(fill(
+                    Bounds::from_corners(
+                        point(text_x + x0, y + lh - px(2.)),
+                        point(text_x + x1, y + lh - px(1.)),
+                    ),
+                    rgb(TEXT_FG),
+                ));
             }
 
             out.lines.push((point(text_x, y), shaped.clone()));
@@ -710,14 +891,19 @@ impl Element for TextArea {
         cx: &mut App,
     ) {
         let focus = self.editor.read(cx).focus_handle.clone();
-        window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.editor.clone()),
+            cx,
+        );
         let lh = window.line_height();
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             for q in p.quads.drain(..) {
                 window.paint_quad(q);
             }
             for (origin, line) in p.gutter.drain(..).chain(p.lines.drain(..)) {
-                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx).ok();
+                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
             }
             if let Some(c) = p.caret.take() {
                 window.paint_quad(c);
