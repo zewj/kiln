@@ -131,6 +131,11 @@ impl Buffer {
             .slice(self.line_start(line)..self.line_end(line))
             .to_string()
     }
+    /// At most the first `max` chars of a line.
+    pub fn line_prefix(&self, line: usize, max: usize) -> String {
+        let start = self.line_start(line);
+        self.slice(start..self.line_end(line).min(start + max))
+    }
     /// (line, column) of the head, both 0-based, column in chars.
     pub fn cursor_pos(&self) -> (usize, usize) {
         let line = self.line_of(self.sel.head);
@@ -602,6 +607,13 @@ mod tests {
         assert_eq!(b.take_edited_line(), Some(1));
         b.redo();
         assert_eq!(b.take_edited_line(), Some(1));
+    }
+
+    #[test]
+    fn test_line_prefix_caps_chars() {
+        let b = buf("abcdef\nxy", 0);
+        assert_eq!(b.line_prefix(0, 3), "abc");
+        assert_eq!(b.line_prefix(1, 3), "xy");
     }
 
     #[test]

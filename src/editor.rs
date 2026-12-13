@@ -110,6 +110,9 @@ const CURRENT_LINE: u32 = 0x26282d;
 const CARET: u32 = 0xaeafad;
 const STATUS_BG: u32 = 0x18191c;
 const TAB: &str = "    ";
+// shortcut: lines are cut at this many chars when drawn, fine while there is no horizontal
+// scroll; draw only the visible column range once horizontal scrolling exists.
+const MAX_DRAW_CHARS: usize = 1000;
 
 fn to_hsla(c: SynColor) -> Hsla {
     gpui::Rgba {
@@ -860,7 +863,7 @@ impl Element for TextArea {
 
         for (row, line) in (first..last).enumerate() {
             let y = offset_y + lh * row as f32;
-            let text = display(b.line_text(line));
+            let text = display(b.line_prefix(line, MAX_DRAW_CHARS));
             let shaped = ts.shape_line(
                 text.clone(),
                 font_size,

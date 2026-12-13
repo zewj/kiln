@@ -45,11 +45,12 @@ impl Highlighter {
     }
 
     pub fn for_path(path: Option<&Path>, first_line: &str) -> Self {
-        let ext = path
-            .and_then(|p| p.extension())
-            .map(|e| e.to_string_lossy());
-        let syntax = ext
-            .and_then(|e| SYNTAXES.find_syntax_by_extension(&e))
+        // Syntaxes list whole names like "Makefile" among their extensions, so try the name first.
+        let by = |part: Option<&std::ffi::OsStr>| {
+            part.and_then(|s| SYNTAXES.find_syntax_by_extension(&s.to_string_lossy()))
+        };
+        let syntax = by(path.and_then(|p| p.file_name()))
+            .or_else(|| by(path.and_then(|p| p.extension())))
             .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
             .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
         let styler = Styler::new(&THEME);
@@ -164,6 +165,12 @@ mod tests {
         let mut b = Buffer::from_str(&format!("fn x() {{}}\n{}", "a".repeat(MAX_FILE_CHARS)));
         b.path = Some("big.rs".into());
         assert_eq!(Highlighter::for_buffer(&b).line(&b, 0).len(), 1);
+    }
+
+    #[test]
+    fn test_for_path_matches_whole_file_name() {
+        let (mut h, b) = hl("Makefile", "all: build");
+        assert!(h.line(&b, 0).len() > 1);
     }
 
     #[test]
