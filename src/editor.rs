@@ -2,16 +2,13 @@
 
 use crate::buffer::{Buffer, Selection};
 use crate::display::{DisplayLine, expand};
-use crate::files::list_files;
 use crate::highlight::{Highlighter, Span, THEME};
-use crate::palette::{Picker, humanize};
 use crate::scroll::{Reveal, Scroll};
 use gpui::{
-    Action, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId,
-    HighlightStyle, Hsla, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, PromptLevel, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, Style, StyledText, TextRun, UTF16Selection, Window, actions, div, fill, point,
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point,
     prelude::*, px, relative, rgb, size,
 };
 use std::{
@@ -57,20 +54,12 @@ actions!(
         Paste,
         Undo,
         Redo,
-        Open,
         Save,
         SaveAs,
         SingleCursor,
         AddNextOccurrence,
         AddCursorAbove,
         AddCursorBelow,
-        GotoAnything,
-        CommandPalette,
-        PickerUp,
-        PickerDown,
-        PickerConfirm,
-        PickerClose,
-        PickerBackspace,
     ]
 );
 
@@ -114,33 +103,24 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-z", Undo, c),
         K::new("ctrl-y", Redo, c),
         K::new("ctrl-shift-z", Redo, c),
-        K::new("ctrl-o", Open, c),
         K::new("ctrl-s", Save, c),
         K::new("ctrl-shift-s", SaveAs, c),
         K::new("escape", SingleCursor, c),
         K::new("ctrl-d", AddNextOccurrence, c),
         K::new("ctrl-alt-up", AddCursorAbove, c),
         K::new("ctrl-alt-down", AddCursorBelow, c),
-        K::new("ctrl-p", GotoAnything, c),
-        K::new("ctrl-shift-p", CommandPalette, c),
-        // Last, so they win over the Editor bindings while a picker is open.
-        K::new("up", PickerUp, Some("Picker")),
-        K::new("down", PickerDown, Some("Picker")),
-        K::new("enter", PickerConfirm, Some("Picker")),
-        K::new("escape", PickerClose, Some("Picker")),
-        K::new("backspace", PickerBackspace, Some("Picker")),
     ]
 }
 
-const BG: u32 = 0x1e1f22;
-const GUTTER_FG: u32 = 0x6b6f76;
+pub(crate) const BG: u32 = 0x1e1f22;
+pub(crate) const GUTTER_FG: u32 = 0x6b6f76;
 const GUTTER_ACTIVE: u32 = 0xc8ccd4;
-const TEXT_FG: u32 = 0xd4d4d4;
-const SELECTION: u32 = 0x264f78;
+pub(crate) const TEXT_FG: u32 = 0xd4d4d4;
+pub(crate) const SELECTION: u32 = 0x264f78;
 const CURRENT_LINE: u32 = 0x26282d;
 const CARET: u32 = 0xaeafad;
-const STATUS_BG: u32 = 0x18191c;
-const ACCENT: u32 = 0xe5c07b;
+pub(crate) const STATUS_BG: u32 = 0x18191c;
+pub(crate) const ACCENT: u32 = 0xe5c07b;
 const TAB: &str = "    ";
 // shortcut: lines are cut at this many chars when drawn, fine while there is no horizontal
 // scroll; draw only the visible column range once horizontal scrolling exists.
@@ -157,7 +137,7 @@ fn to_hsla(c: SynColor) -> Hsla {
 }
 
 /// A colour from the syntax theme, or `fallback` if the theme leaves it out.
-fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
+pub(crate) fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
     pick(&THEME.settings).map_or_else(|| rgb(fallback).into(), to_hsla)
 }
 
@@ -198,21 +178,8 @@ struct Layout {
     viewport_lines: usize,
 }
 
-enum PickerKind {
-    /// Paths are relative to this folder.
-    Files(PathBuf),
-    /// Each action with the text of its key binding.
-    Commands(Vec<(Box<dyn Action>, String)>),
-}
-
-struct Palette {
-    picker: Picker,
-    kind: PickerKind,
-}
-
 pub struct Editor {
     buffer: Buffer,
-    palette: Option<Palette>,
     focus_handle: FocusHandle,
     scroll: Scroll,
     marked: Option<Range<usize>>,
@@ -220,7 +187,6 @@ pub struct Editor {
     autoscroll: Option<Reveal>,
     selecting: bool,
     status: Option<SharedString>,
-    title: String,
     highlighter: Highlighter,
     epoch: std::time::Instant,
 }
@@ -240,20 +206,34 @@ impl Editor {
             }
             None => Buffer::default(),
         };
+        let mut ed = Self::with_buffer(buffer, cx);
+        ed.status = status;
+        ed
+    }
+
+    pub fn with_buffer(buffer: Buffer, cx: &mut Context<Self>) -> Self {
         Self {
             highlighter: Highlighter::for_buffer(&buffer),
             buffer,
-            palette: None,
             focus_handle: cx.focus_handle(),
             scroll: Scroll::default(),
             marked: None,
             layout: None,
             autoscroll: Some(Reveal::Keyboard),
             selecting: false,
-            status,
-            title: String::new(),
+            status: None,
             epoch: std::time::Instant::now(),
         }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.buffer.path.as_deref()
+    }
+
+    /// Show `msg` in the status bar until the next edit.
+    pub fn set_status(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.status = Some(msg.into());
+        cx.notify();
     }
 
     fn reset_highlighter(&mut self) {
@@ -372,241 +352,6 @@ impl Editor {
         }
     }
 
-    fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
-        let confirm = self.confirm_discard(window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if let Some(confirm) = confirm
-                && confirm.await != Ok(0)
-            {
-                return;
-            }
-            let Ok(paths) = cx.update(|_, cx| {
-                cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: None,
-                })
-            }) else {
-                return;
-            };
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            this.update(cx, |this, cx| this.load(&path, cx)).ok();
-        })
-        .detach();
-    }
-
-    /// Open `path` after asking to discard unsaved changes.
-    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let confirm = self.confirm_discard(window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if let Some(confirm) = confirm
-                && confirm.await != Ok(0)
-            {
-                return;
-            }
-            this.update(cx, |this, cx| this.load(&path, cx)).ok();
-        })
-        .detach();
-    }
-
-    fn load(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match Buffer::open(path) {
-            Ok(b) => {
-                self.buffer = b;
-                self.reset_highlighter();
-                self.scroll = Scroll::default();
-                self.marked = None;
-                self.status = None;
-            }
-            Err(e) => self.status = Some(format!("Could not open {}: {e}", path.display()).into()),
-        }
-        self.autoscroll = Some(Reveal::Keyboard);
-        cx.notify();
-    }
-
-    fn goto_anything(&mut self, _: &GotoAnything, _: &mut Window, cx: &mut Context<Self>) {
-        let root = self
-            .buffer
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        self.palette = Some(Palette {
-            picker: Picker::new(vec![]),
-            kind: PickerKind::Files(root.clone()),
-        });
-        let files = cx.background_spawn(async move { list_files(&root, 50_000) });
-        cx.spawn(async move |this, cx| {
-            let files = files.await;
-            this.update(cx, |this, cx| {
-                if let Some(p) = &mut this.palette
-                    && matches!(p.kind, PickerKind::Files(_))
-                {
-                    let query = p.picker.query().to_string();
-                    p.picker = Picker::new(files);
-                    p.picker.set_query(&query);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
-        let mut cmds: Vec<(Box<dyn Action>, String)> = window
-            .available_actions(cx)
-            .into_iter()
-            .filter(|a| !a.name().contains("::Picker") && !a.name().ends_with("CommandPalette"))
-            .map(|a| {
-                let key = window.keystroke_text_for(&*a, cx);
-                let key = if key == a.name() { String::new() } else { key };
-                (a, key)
-            })
-            .collect();
-        cmds.sort_by_key(|(a, _)| humanize(a.name()));
-        cmds.dedup_by_key(|(a, _)| a.name());
-        self.palette = Some(Palette {
-            picker: Picker::new(cmds.iter().map(|(a, _)| humanize(a.name())).collect()),
-            kind: PickerKind::Commands(cmds),
-        });
-        cx.notify();
-    }
-
-    fn edit_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
-        if let Some(p) = &mut self.palette {
-            let mut q = p.picker.query().to_string();
-            f(&mut q);
-            p.picker.set_query(&q);
-            cx.notify();
-        }
-    }
-
-    fn picker_confirm(&mut self, _: &PickerConfirm, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.palette.take() else { return };
-        cx.notify();
-        let Some(i) = p.picker.confirm() else { return };
-        match p.kind {
-            PickerKind::Files(root) => self.open_path(root.join(p.picker.item(i)), window, cx),
-            PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
-        }
-    }
-
-    fn render_palette(&self) -> Option<impl IntoElement> {
-        const ROWS: usize = 12;
-        let p = self.palette.as_ref()?;
-        let sel = p.picker.selected();
-        let start = sel.saturating_sub(ROWS - 1);
-        let hit = HighlightStyle {
-            color: Some(rgb(ACCENT).into()),
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        };
-        let rows = p
-            .picker
-            .matches()
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(ROWS)
-            .map(|(n, (i, hits))| {
-                let text = p.picker.item(*i).to_string();
-                let marks: Vec<_> = text
-                    .char_indices()
-                    .enumerate()
-                    .filter(|(c, _)| hits.contains(c))
-                    .map(|(_, (b, ch))| (b..b + ch.len_utf8(), hit))
-                    .collect();
-                let key = match &p.kind {
-                    PickerKind::Commands(c) => c[*i].1.clone(),
-                    PickerKind::Files(_) => String::new(),
-                };
-                div()
-                    .flex()
-                    .justify_between()
-                    .px_2()
-                    .when(n == sel, |d| d.bg(themed(|s| s.selection, SELECTION)))
-                    .child(StyledText::new(text).with_highlights(marks))
-                    .child(div().text_color(rgb(GUTTER_FG)).child(key))
-            });
-        let query = p.picker.query();
-        let prompt = match p.kind {
-            PickerKind::Files(_) => "Go to file",
-            PickerKind::Commands(_) => "Run a command",
-        };
-        Some(
-            div()
-                .absolute()
-                .top(px(8.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(640.))
-                        .p_1()
-                        .bg(rgb(STATUS_BG))
-                        .border_1()
-                        .border_color(rgb(GUTTER_FG))
-                        .rounded_md()
-                        .shadow_lg()
-                        .occlude()
-                        .child(
-                            div()
-                                .px_2()
-                                .mb_1()
-                                .bg(themed(|s| s.background, BG))
-                                .when(query.is_empty(), |d| d.text_color(rgb(GUTTER_FG)))
-                                .child(if query.is_empty() {
-                                    prompt.to_string()
-                                } else {
-                                    format!("{query}\u{2502}")
-                                }),
-                        )
-                        .children(rows)
-                        .when(p.picker.matches().is_empty(), |d| {
-                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child("No matches"))
-                        }),
-                ),
-        )
-    }
-
-    /// If there are unsaved changes, ask before throwing them away.
-    /// Returns a receiver where 0 means "discard".
-    fn confirm_discard(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        self.buffer.dirty.then(|| {
-            window.prompt(
-                PromptLevel::Warning,
-                "Discard unsaved changes?",
-                None,
-                &["Discard", "Cancel"],
-                cx,
-            )
-        })
-    }
-
-    pub fn ask_close(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        self.confirm_discard(window, cx)
-    }
-
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         if self.buffer.path.is_none() {
             return self.save_as(&SaveAs, window, cx);
@@ -650,7 +395,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn file_name(&self) -> String {
+    pub fn file_name(&self) -> String {
         self.buffer
             .path
             .as_ref()
@@ -673,16 +418,7 @@ macro_rules! movement {
 }
 
 impl Render for Editor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!(
-            "{}{} \u{2014} kiln",
-            if self.buffer.dirty { "\u{25CF} " } else { "" },
-            self.file_name()
-        );
-        if title != self.title {
-            window.set_window_title(&title);
-            self.title = title;
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
             let n = self.buffer.selections().len();
@@ -698,11 +434,7 @@ impl Render for Editor {
         let status_right = format!("{}   UTF-8", if self.buffer.crlf { "CRLF" } else { "LF" });
 
         let el = div()
-            .key_context(if self.palette.is_some() {
-                "Editor Picker"
-            } else {
-                "Editor"
-            })
+            .key_context("Editor")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -749,33 +481,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::save_as))
-            .on_action(cx.listener(Self::goto_anything))
-            .on_action(cx.listener(Self::command_palette))
-            .on_action(cx.listener(Self::picker_confirm))
-            .on_action(cx.listener(|this, _: &PickerClose, _, cx| {
-                this.palette = None;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &PickerUp, _, cx| {
-                if let Some(p) = &mut this.palette {
-                    p.picker.select_prev();
-                }
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &PickerDown, _, cx| {
-                if let Some(p) = &mut this.palette {
-                    p.picker.select_next();
-                }
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &PickerBackspace, _, cx| {
-                this.edit_query(cx, |q| {
-                    q.pop();
-                })
-            }));
+            .on_action(cx.listener(Self::save_as));
         let el = movement!(el, cx,
             Left => |b| b.left(false), Right => |b| b.right(false),
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
@@ -817,7 +524,6 @@ impl Render for Editor {
                 .child(status_left)
                 .child(status_right),
         )
-        .children(self.render_palette())
     }
 }
 
@@ -893,9 +599,6 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette.is_some() {
-            return self.edit_query(cx, |q| q.push_str(text));
-        }
         // Enter and Tab arrive as actions; anything else typed is plain text.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if range_utf16.is_none() && self.marked.is_none() {

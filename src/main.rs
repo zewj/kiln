@@ -8,17 +8,19 @@ mod fuzzy;
 mod highlight;
 mod palette;
 mod scroll;
+mod workspace;
 
-use editor::Editor;
-use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 use std::{cell::Cell, path::PathBuf, rc::Rc};
+use workspace::Workspace;
 
 fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
+        cx.bind_keys(workspace::key_bindings());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
@@ -28,31 +30,30 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let editor = cx.new(|cx| Editor::new(path, cx));
-                window.focus(&editor.focus_handle(cx), cx);
+                let ws = cx.new(|cx| Workspace::new(path, window, cx));
 
                 // Ask before closing with unsaved changes.
                 let confirmed = Rc::new(Cell::new(false));
-                let ed = editor.clone();
+                let w = ws.clone();
                 window.on_window_should_close(cx, move |window, cx| {
-                    if confirmed.get() || !ed.read(cx).is_dirty() {
+                    if confirmed.get() {
                         return true;
                     }
-                    let rx = ed.update(cx, |ed, cx| ed.ask_close(window, cx));
+                    let Some(rx) = w.update(cx, |w, cx| w.ask_close(window, cx)) else {
+                        return true;
+                    };
                     let confirmed = confirmed.clone();
-                    if let Some(rx) = rx {
-                        window
-                            .spawn(cx, async move |cx| {
-                                if rx.await == Ok(0) {
-                                    confirmed.set(true);
-                                    cx.update(|window, _| window.remove_window()).ok();
-                                }
-                            })
-                            .detach();
-                    }
+                    window
+                        .spawn(cx, async move |cx| {
+                            if rx.await == Ok(0) {
+                                confirmed.set(true);
+                                cx.update(|window, _| window.remove_window()).ok();
+                            }
+                        })
+                        .detach();
                     false
                 });
-                editor
+                ws
             },
         )
         .detach_and_log_err(cx);
