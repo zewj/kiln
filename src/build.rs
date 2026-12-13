@@ -546,7 +546,7 @@ pub fn finished(elapsed: Duration, code: Option<i32>) -> String {
 
 // ---- the output panel ----
 
-use crate::editor::{BG, TEXT_FG, themed, ui};
+use crate::editor::{BG, SELECTION, TEXT_FG, themed, ui};
 use gpui::{
     Context, EventEmitter, IntoElement, MouseButton, ParentElement, Render, ScrollStrategy, Styled,
     UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
@@ -744,7 +744,9 @@ impl Render for BuildPanel {
                                         .px_2()
                                         .whitespace_nowrap()
                                         .overflow_hidden()
-                                        .when(current == Some(i), |d| d.bg(ui(|u| u.selection)))
+                                        .when(current == Some(i), |d| {
+                                            d.bg(themed(|s| s.selection, SELECTION))
+                                        })
                                         .when(err, |d| {
                                             d.text_color(ui(|u| u.accent))
                                                 .cursor_pointer()

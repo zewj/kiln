@@ -3,7 +3,7 @@
 //! Anything may `log`: plugin errors, language servers, settings. The panel takes new lines on
 //! its next tick.
 
-use crate::editor::{BG, TEXT_FG, themed, ui};
+use crate::editor::{BG, SELECTION, TEXT_FG, themed, ui};
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     Pixels, Point, ScrollStrategy, UTF16Selection, UniformListScrollHandle, Window, actions,
@@ -252,7 +252,7 @@ impl Render for Console {
                     .flex()
                     .border_t_1()
                     .border_color(ui(|u| u.border))
-                    .when(focused, |d| d.bg(ui(|u| u.selection)))
+                    .when(focused, |d| d.bg(themed(|s| s.selection, SELECTION)))
                     .child(div().text_color(ui(|u| u.dim)).child("> "))
                     .child(if focused {
                         format!("{}\u{2502}", self.input)

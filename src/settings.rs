@@ -18,8 +18,7 @@ pub const KEYMAP_FILE: &str = "keymap.json";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Sublime's name for it, `font_face`, works too.
-    #[serde(alias = "font_face")]
+    /// Sublime's name for it, `font_face`, works too and wins (`parse_with`).
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
@@ -429,7 +428,15 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<Str
         serde_json::from_str::<Value>(&strip_jsonc(text))
             .map_err(|e| format!("{SETTINGS_FILE}: {e}"))?
     };
-    let parse = |v: &Value| serde_json::from_value::<Settings>(v.clone());
+    let parse = |v: &Value| {
+        let mut v = v.clone();
+        if let Value::Object(m) = &mut v
+            && let Some(face) = m.remove("font_face")
+        {
+            m.insert("font_family".into(), face);
+        }
+        serde_json::from_value::<Settings>(v)
+    };
     let mut good = parse(&v).map_err(|e| format!("{SETTINGS_FILE}: {e}"))?;
     let (mut v, mut dropped) = (v, vec![]);
     // One key at a time, so a project value kiln can't use loses only that key.
@@ -620,9 +627,18 @@ pub fn set_key(text: &str, keys: &[&str], value: &serde_json::Value) -> String {
     }
 }
 
-/// The setting a picker sets: the colour scheme, and the font under either of its names.
+/// The setting a picker sets: the colour scheme, or the font under either of its names.
 pub const THEME_KEYS: &[&str] = &["theme"];
 pub const FONT_KEYS: &[&str] = &["font_family", "font_face"];
+
+/// The font key settings.json `text` reads its font from: `font_face` if it has one.
+fn font_key(text: &str) -> &'static str {
+    let v = serde_json::from_str::<serde_json::Value>(&strip_jsonc(text)).ok();
+    match v.as_ref().and_then(|v| v.get("font_face")) {
+        Some(_) => "font_face",
+        None => "font_family",
+    }
+}
 
 /// Show `value` for `keys` (`THEME_KEYS` or `FONT_KEYS`) at once, in memory only: a picker's
 /// preview, or putting back what was there before it.
@@ -656,6 +672,8 @@ pub fn write_value(keys: &[&str], value: &str, cx: &mut App) -> Result<(), Strin
     {
         return Err(format!("{SETTINGS_FILE} has errors: fix it first"));
     }
+    let font = [font_key(&text)];
+    let keys = if keys == FONT_KEYS { &font[..] } else { keys };
     std::fs::write(&path, set_key(&text, keys, &value.into())).map_err(err)?;
     reload(Some(dir), cx).map_or(Ok(()), Err)
 }
@@ -1343,6 +1361,18 @@ mod tests {
         let s = parse_settings("{\"font_face\": \"Cascadia Mono\"}").unwrap();
         assert_eq!(s.font_family, "Cascadia Mono");
         assert_eq!(zoomed(&s, 2).font_family, "Cascadia Mono");
+        // Both names in one file: font_face wins, nothing else is lost.
+        let both = r#"{"font_family": "Consolas", "font_face": "Cascadia Mono", "tab_size": 2}"#;
+        let s = parse_settings(both).unwrap();
+        assert_eq!((s.font_family.as_str(), s.tab_size), ("Cascadia Mono", 2));
+        // A project's font_face beats the user's font_family.
+        let o = serde_json::json!({ "font_face": "Mono" });
+        let (s, err) =
+            parse_with(r#"{"font_family": "Consolas"}"#, o.as_object().unwrap()).unwrap();
+        assert_eq!((s.font_family.as_str(), err), ("Mono", None));
+        assert_eq!(font_key(both), "font_face");
+        assert_eq!(font_key(r#"{"font_family": "X"}"#), "font_family");
+        assert_eq!(font_key(""), "font_family");
         assert!(Settings::default().highlight_line);
         assert!(
             !parse_settings("{\"highlight_line\": false}")

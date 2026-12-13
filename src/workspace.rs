@@ -2864,6 +2864,7 @@ impl Workspace {
     fn picker_frame(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .key_context("Picker")
+            .text_color(ui(|u| u.fg))
             .track_focus(&self.palette_focus)
             .on_action(cx.listener(Self::picker_confirm))
             .on_action(cx.listener(|this, _: &PickerClose, window, cx| {
