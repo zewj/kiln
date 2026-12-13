@@ -68,6 +68,8 @@ pub struct Settings {
     pub menu_visible: bool,
     /// Git branch in the status bar and file marks in the sidebar; off spawns no git.
     pub show_git_status: bool,
+    /// The sidebar lists the open tabs (OPEN FILES) above the folders.
+    pub show_open_files: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
 }
@@ -161,6 +163,7 @@ impl Default for Settings {
             vintage_use_clipboard: false,
             menu_visible: true,
             show_git_status: true,
+            show_open_files: false,
             show_definitions: true,
         }
     }
@@ -327,6 +330,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // The git branch in the status bar, and modified, new, staged and ignored files marked in
     // the sidebar. false: git is never run.
     "show_git_status": true,
+    // List the open files in the sidebar, above the folders.
+    "show_open_files": false,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.

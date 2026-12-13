@@ -29,6 +29,7 @@ mod lsp;
 mod menubar;
 mod minimap;
 mod minimap_view;
+mod open_files;
 mod palette;
 mod panes;
 mod plugin_glue;

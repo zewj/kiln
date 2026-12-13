@@ -3443,7 +3443,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(self.sidebar_shown(), |d| d.child(self.sidebar.clone()))
+                    .when(self.sidebar_shown(), |d| d.child(self.render_side(cx)))
                     .child(self.render_main(window, cx)),
             )
             .children(self.render_palette(cx))
@@ -3453,6 +3453,51 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    /// The sidebar, under the OPEN FILES section if `show_open_files` is on.
+    fn render_side(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if !crate::settings::get(cx).show_open_files {
+            return self.sidebar.clone().into_any_element();
+        }
+        let groups: Vec<_> = (self.panes.items().iter())
+            .map(|tabs| {
+                let list = (tabs.items().iter())
+                    .map(|e| crate::open_files::Tab {
+                        id: e.clone(),
+                        title: e.read(cx).file_name(),
+                        dirty: e.read(cx).is_dirty(),
+                    })
+                    .collect();
+                (list, tabs.active())
+            })
+            .collect();
+        let entries = crate::open_files::entries(&groups, self.panes.focused());
+        let (open, close) = (cx.entity().downgrade(), cx.entity().downgrade());
+        crate::open_files::column(
+            self.sidebar.clone(),
+            entries,
+            move |ed: &Entity<Editor>, window, cx| {
+                open.update(cx, |this, cx| {
+                    if let Some((p, i)) = this.find(|e| e == ed) {
+                        if let Some(t) = this.panes.get_mut(p) {
+                            t.select_only(i);
+                        }
+                        this.activate_in(p, i, window, cx);
+                    }
+                })
+                .ok();
+            },
+            move |ed, window, cx| {
+                close
+                    .update(cx, |this, cx| {
+                        if let Some((p, i)) = this.find(|e| e == ed) {
+                            this.close_tab(p, i, window, cx);
+                        }
+                    })
+                    .ok();
+            },
+        )
+    }
+
     /// The panes with the panels under them.
     fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         div()
