@@ -31,6 +31,7 @@ mod search;
 mod session;
 mod settings;
 mod sidebar;
+mod snippets;
 mod spell;
 mod symbols;
 mod tabbar;

@@ -81,6 +81,7 @@ actions!(
         NewWindow,
         Exit,
         CloseWindow,
+        NewSnippet,
     ]
 );
 
@@ -152,6 +153,7 @@ fn command_label(name: &str) -> String {
         "editor::ToggleSpellCheck" => "Spelling: Toggle Spell Check".into(),
         "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
         "editor::PrevMisspelling" => "Spelling: Prev Misspelling".into(),
+        "workspace::NewSnippet" => "Tools: New Snippet...".into(),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);
@@ -1740,6 +1742,18 @@ impl Workspace {
             labels.push(label);
             cmds.push((Box::new(FileFormat(f)), String::new()));
         }
+        for s in self.active_editor().read(cx).snippets() {
+            let name = if s.description.is_empty() {
+                &s.trigger
+            } else {
+                &s.description
+            };
+            labels.push(format!("Snippet: {name}"));
+            cmds.push((
+                Box::new(crate::snippets::InsertSnippet(s.content)),
+                String::new(),
+            ));
+        }
         let palette = Palette {
             picker: Picker::new(labels),
             kind: PickerKind::Commands(cmds),
@@ -2195,6 +2209,19 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowUnsavedChanges, window, cx| {
                 this.show_unsaved_changes(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewSnippet, window, cx| {
+                // Where kiln reads snippets from; the user saves the new one there.
+                if let Some(d) = crate::settings::config_dir() {
+                    std::fs::create_dir_all(d.join("Snippets")).ok();
+                }
+                let ed = cx.new(|cx| {
+                    let b = Buffer::from_str(crate::snippets::NEW_SNIPPET);
+                    let mut ed = Editor::with_buffer(b, cx);
+                    ed.set_syntax("XML", cx);
+                    ed
+                });
+                this.add(ed, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(i) = this.tabs().active() {

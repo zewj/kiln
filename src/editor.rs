@@ -618,6 +618,8 @@ pub struct Editor {
     diff_version: u64,
     diff_task: Option<Task<()>>,
     base_task: Option<Task<()>>,
+    /// Snippet field mode: Tab / Shift+Tab move between the fields.
+    snippet: Option<crate::snippets::Session>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -704,6 +706,7 @@ impl Editor {
             diff_version: 0,
             diff_task: None,
             base_task: None,
+            snippet: None,
         };
         ed.index_words(false, cx);
         ed.load_diff_base(cx);
@@ -825,9 +828,13 @@ impl Editor {
         }
         let (generation, version, start) = (self.suggest_gen, b.version(), from + col);
         let (words, prefix) = (self.words.clone(), prefix.to_string());
+        let triggers: Vec<String> = self.snippets().into_iter().map(|s| s.trigger).collect();
         // The fuzzy pass over a big index takes tens of ms: keep it off the UI thread.
         let found = cx.background_spawn(async move {
-            crate::completion::suggest(&words, &prefix, crate::completion::MAX_ITEMS)
+            let max = crate::completion::MAX_ITEMS;
+            let words = crate::completion::suggest(&words, &prefix, max);
+            let triggers: Vec<&str> = triggers.iter().map(String::as_str).collect();
+            crate::snippets::merge_items(&triggers, &prefix, words, max)
         });
         self.suggest_task = Some(cx.spawn(async move |this, cx| {
             let items = found.await;
@@ -848,8 +855,94 @@ impl Editor {
             return false;
         };
         let (range, word) = c.accept(self.buffer.sel.head);
-        self.act(cx, |b| b.replace_many(vec![(range, word)]));
+        match self.snippets().into_iter().find(|s| s.trigger == word) {
+            // Only the bare fragment is a trigger: `suggest` never lists it as a word.
+            Some(s) if self.buffer.slice(range.clone()) == word => {
+                self.expand_snippet(&s.content, vec![range], false, cx)
+            }
+            _ => self.act(cx, |b| b.replace_many(vec![(range, word)])),
+        }
         true
+    }
+
+    // ---- Snippets (logic in snippets.rs) ----
+
+    /// The snippets for this file's syntax (or extension).
+    pub(crate) fn snippets(&self) -> Vec<crate::snippets::Snippet> {
+        let ext = self
+            .path()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str());
+        let scope = crate::snippets::scope_for(self.highlighter.syntax_name(), ext);
+        crate::snippets::for_scope(&scope)
+    }
+
+    /// Put `body` in place of each of `ranges` (one undo step) and start its fields;
+    /// `selected`: the ranges are the selections `$SELECTION` stands for.
+    fn expand_snippet(
+        &mut self,
+        body: &str,
+        ranges: Vec<Range<usize>>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_snippet();
+        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        let name = (self.path().and_then(|p| p.file_name()))
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let mut s = None;
+        self.act(cx, |b| {
+            s = crate::snippets::expand(b, body, &ranges, &name, &unit, selected)
+        });
+        self.snippet = s;
+    }
+
+    /// Carry the fields through the edits since the last look; an edit outside the current
+    /// field ends field mode.
+    fn sync_snippet(&mut self) {
+        if let Some(s) = &mut self.snippet
+            && !self.buffer.take_edit_log().is_some_and(|log| s.sync(&log))
+        {
+            self.end_snippet();
+        }
+    }
+
+    fn end_snippet(&mut self) {
+        self.snippet = None;
+        self.buffer.log_edits(false);
+    }
+
+    /// Tab / Shift+Tab in field mode; false (field mode over) if no caret is in the field.
+    fn snippet_step(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        self.sync_snippet();
+        let Some(mut s) = self.snippet.take() else {
+            return false;
+        };
+        if !s.holds_carets(&self.buffer) {
+            self.end_snippet();
+            return false;
+        }
+        let mut more = false;
+        self.act(cx, |b| more = s.step(b, forward));
+        if more {
+            self.snippet = Some(s);
+        } else {
+            self.end_snippet();
+        }
+        true
+    }
+
+    /// Tab: accept a completion, else the next field, else expand a trigger, else indent.
+    fn tab_key(&mut self, cx: &mut Context<Self>) {
+        if self.accept_completion(cx) || self.snippet_step(true, cx) {
+            return;
+        }
+        let snips = self.snippets();
+        if let Some((s, ranges)) = crate::snippets::trigger_at(&self.buffer, &snips) {
+            return self.expand_snippet(&s.content, ranges, false, cx);
+        }
+        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        self.act(cx, |b| b.insert(&unit))
     }
 
     /// Up/Down: move the popup selection while it is open, else the carets.
@@ -1306,6 +1399,7 @@ impl Editor {
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         self.buffer.tracked(f);
+        self.sync_snippet();
         self.marked = None;
         // Any edit or caret move closes the popup; typing a word char reopens it.
         self.close_completion();
@@ -1884,12 +1978,18 @@ impl Render for Editor {
                     this.act(cx, Buffer::newline)
                 }
             }))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| {
-                if !this.accept_completion(cx) {
-                    let unit = this.buffer.indent_unit_for(crate::settings::get(cx));
-                    this.act(cx, |b| b.insert(&unit))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| this.tab_key(cx)))
+            .on_action(cx.listener(|this, _: &Outdent, _, cx| {
+                if !this.snippet_step(false, cx) {
+                    this.act(cx, Buffer::outdent)
                 }
             }))
+            .on_action(
+                cx.listener(|this, a: &crate::snippets::InsertSnippet, _, cx| {
+                    let ranges = this.buffer.selections().iter().map(|s| s.range()).collect();
+                    this.expand_snippet(&a.0, ranges, true, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &ShowCompletions, _, cx| this.request_completions(true, cx)),
             )
@@ -1905,8 +2005,12 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
             .on_action(cx.listener(|this, _: &SingleCursor, _, cx| {
+                this.sync_snippet();
                 if this.completion.is_some() {
                     this.close_completion();
+                    cx.notify();
+                } else if this.snippet.is_some() {
+                    this.end_snippet();
                     cx.notify();
                 } else {
                     this.act(cx, Buffer::collapse)
@@ -2005,7 +2109,7 @@ impl Render for Editor {
             DuplicateLine => |b| b.duplicate_lines(), DeleteLine => |b| b.delete_lines(),
             MoveLineUp => |b| b.move_lines(true), MoveLineDown => |b| b.move_lines(false),
             SelectLine => |b| b.select_lines(), SplitIntoLines => |b| b.split_into_lines(),
-            Indent => |b| b.indent(), Outdent => |b| b.outdent(), JoinLines => |b| b.join_lines(),
+            Indent => |b| b.indent(), JoinLines => |b| b.join_lines(),
             DeleteWordLeft => |b| b.delete_word_left(), DeleteWordRight => |b| b.delete_word_right(),
             InsertLineAfter => |b| b.insert_line_after(), InsertLineBefore => |b| b.insert_line_before(),
             DeleteToLineEnd => |b| b.delete_to_line_end(),

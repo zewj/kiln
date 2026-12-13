@@ -166,6 +166,9 @@ pub struct Buffer {
     bookmarks: Vec<usize>,
     /// Fewest undo steps held since the last `undo_mark`.
     undo_low: usize,
+    /// While `Some`, every splice as `(at, removed chars, inserted chars)`, in the order
+    /// applied: snippet fields follow edits through it.
+    edit_log: Option<Vec<(usize, usize, usize)>>,
 }
 
 /// Where an undo group starts; see `Buffer::group_undo`.
@@ -545,6 +548,9 @@ impl Buffer {
     fn splice(&mut self, at: usize, n: usize, text: &str) {
         self.rope.remove(at..at + n);
         self.rope.insert(at, text);
+        if let Some(log) = &mut self.edit_log {
+            log.push((at, n, text.chars().count()));
+        }
         if self.bookmarks.is_empty() {
             return;
         }
@@ -952,6 +958,16 @@ impl Buffer {
                 self.undo();
             }
         }
+    }
+
+    /// Start (or stop) logging splices for `take_edit_log`.
+    pub fn log_edits(&mut self, on: bool) {
+        self.edit_log = on.then(Vec::new);
+    }
+
+    /// The splices since the last call; None if logging is off (or a reload reset it).
+    pub fn take_edit_log(&mut self) -> Option<Vec<(usize, usize, usize)>> {
+        self.edit_log.as_mut().map(std::mem::take)
     }
 
     /// Bumped on every text change (restarts at 0 on reload).
