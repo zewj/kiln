@@ -50,6 +50,44 @@ static THEMES: LazyLock<Vec<(String, Theme)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Lines of each file `warm` parses: more than a first screen.
+const WARM_LINES: usize = 100;
+
+/// On a background thread, load the bundled themes and syntaxes and parse the first lines of
+/// each of `paths`, discarding the result. syntect loads a syntax's contexts and compiles each
+/// regex on first use (~15 ms for Rust's first screen), and both are shared, so the UI thread's
+/// first frame of these files finds them ready if this ran while the window was being created.
+/// The UI thread waits on whatever this is still loading, so it never does the work twice.
+pub fn warm(paths: Vec<PathBuf>) -> Option<JoinHandle<()>> {
+    let run = move || {
+        let theme: &Theme = &THEME;
+        let styler = Styler::new(theme);
+        for path in paths {
+            use std::io::BufRead;
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut lines = std::io::BufReader::new(file).lines().map_while(Result::ok);
+            let Some(first) = lines.next() else {
+                continue;
+            };
+            let syntax = syntax_for(Some(&path), &first);
+            let mut state = (
+                ParseState::new(syntax),
+                HighlightState::new(&styler, ScopeStack::new()),
+            );
+            for line in std::iter::once(first).chain(lines).take(WARM_LINES) {
+                parse_line(&line, &mut state, &styler);
+            }
+        }
+        LazyLock::force(&SYNTAXES); // for an empty `paths`
+    };
+    std::thread::Builder::new()
+        .name("highlight-warm".into())
+        .spawn(run)
+        .ok()
+}
+
 /// Index into `THEMES` of the current theme; `usize::MAX` means the default.
 static CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -141,8 +179,10 @@ fn complete_colours(s: &mut ThemeSettings) {
     s.gutter_foreground.get_or_insert(mix(0.45));
 }
 
-/// The background parser publishes a state every this many lines.
-pub const CHECKPOINT_LINES: usize = 128;
+/// The background parser publishes a state every this many lines. 64 rather than 128 halves
+/// how far a re-parse runs after a keystroke before it can converge (`bench_keystroke_highlight`),
+/// for ~150 bytes plus a parse stack per extra checkpoint (`bench_highlight`).
+pub const CHECKPOINT_LINES: usize = 64;
 
 /// What the background parser has published. Data at or below `fresh` may be stale: computed
 /// for an older text and shifted by the line-count change of each edit since. Stale spans are
@@ -297,15 +337,7 @@ impl Highlighter {
 
     /// `for_path` with a given theme.
     fn with_theme(path: Option<&Path>, first_line: &str, theme: &'static Theme) -> Self {
-        // Syntaxes list whole names like "Makefile" among their extensions, so try the name first.
-        let by = |part: Option<&std::ffi::OsStr>| {
-            part.and_then(|s| SYNTAXES.find_syntax_by_extension(&s.to_string_lossy()))
-        };
-        let syntax = by(path.and_then(|p| p.file_name()))
-            .or_else(|| by(path.and_then(|p| p.extension())))
-            .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
-            .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
-        Self::with_syntax(syntax, theme)
+        Self::with_syntax(syntax_for(path, first_line), theme)
     }
 
     fn with_syntax(syntax: &'static SyntaxReference, theme: &'static Theme) -> Self {
@@ -357,7 +389,7 @@ impl Highlighter {
     /// everything from `line` on stale, shifted by the change in line count, and restarts the
     /// background parser from the last checkpoint at or before `line`.
     pub fn invalidate(&mut self, line: usize, b: &Buffer) {
-        drop(self.lines.split_off(&line));
+        let dropped = self.lines.split_off(&line);
         let lines = b.len_lines();
         {
             let mut c = lock(&self.shared);
@@ -405,6 +437,18 @@ impl Highlighter {
                     c.spans.drain(at..end);
                 }
                 c.spans.resize(lines, Vec::new());
+                // Lines the UI parsed before the first background parse reached them: keep them
+                // as stale too, shifted the same way, so they aren't drawn plain. Only then:
+                // with no complete parse, the re-parse can't stop early and replaces them all.
+                let first_parse = c.base.is_none();
+                for (l, (spans, _)) in dropped.into_iter().filter(|_| first_parse) {
+                    if let Some(n) = l.checked_add_signed(delta).filter(|&n| n > line)
+                        && let Some(slot) = c.spans.get_mut(n)
+                        && slot.is_empty()
+                    {
+                        *slot = spans;
+                    }
+                }
             }
         }
         if self.worker.is_some() {
@@ -499,6 +543,23 @@ impl Highlighter {
         let c = lock(&self.shared);
         (c.done(), c.parsed)
     }
+
+    /// Number of stored checkpoints.
+    pub(crate) fn bench_checkpoints(&self) -> usize {
+        lock(&self.shared).states.len()
+    }
+}
+
+/// The syntax for a file at `path` starting with `first_line`; plain text if none fits.
+fn syntax_for(path: Option<&Path>, first_line: &str) -> &'static SyntaxReference {
+    // Syntaxes list whole names like "Makefile" among their extensions, so try the name first.
+    let by = |part: Option<&std::ffi::OsStr>| {
+        part.and_then(|s| SYNTAXES.find_syntax_by_extension(&s.to_string_lossy()))
+    };
+    by(path.and_then(|p| p.file_name()))
+        .or_else(|| by(path.and_then(|p| p.extension())))
+        .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
+        .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text())
 }
 
 /// `Buffer::line_text` on a rope, so both threads parse exactly the same text.
@@ -639,7 +700,7 @@ fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope, theme: &Th
         }
         c.fresh = i;
         if converged || i == lines {
-            // Converging off the grid leaves checkpoints close together (128, 129, ...); drop
+            // Converging off the grid leaves checkpoints close together (64, 65, ...); drop
             // those whose neighbours are close enough anyway, so repeated edits don't pile up.
             let mut j = from.saturating_sub(1).max(1);
             while j + 1 < c.states.len() {
@@ -924,6 +985,21 @@ mod tests {
         h.invalidate(b.take_edited_line().unwrap(), &b);
         let n = reparse(&h, &b);
         assert!(n <= 2 * CHECKPOINT_LINES, "{n} lines parsed");
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+    }
+
+    #[test]
+    fn test_edit_before_first_parse_keeps_ui_lines_coloured_shifted() {
+        let (mut h, mut b) = hl("a.rs", &generated(300));
+        // As `for_buffer` before its worker has published anything: an empty slot per line.
+        lock(&h.shared).spans = vec![Vec::new(); b.len_lines()];
+        let old = h.line(&b, 30).to_vec();
+        assert!(!old.is_empty());
+        edit_at(&mut h, &mut b, 5, "x\n");
+        assert_eq!(h.cached(31), Some(old), "stale, shifted by the new line");
+        assert_eq!(h.cached(40), None, "never parsed");
+        reparse(&h, &b);
         assert_store_matches_sequential(&h, &b);
         assert_matches_sequential(&mut h, &b);
     }
