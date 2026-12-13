@@ -1,9 +1,10 @@
 //! User settings and key bindings, read from `settings.json` and `keymap.json` in the config
 //! folder. Both are JSON with `//` and `/* */` comments and trailing commas, like Sublime's.
 
-use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate};
+use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, actions};
 use serde::Deserialize;
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::LazyLock,
@@ -12,25 +13,23 @@ use std::{
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const KEYMAP_FILE: &str = "keymap.json";
 
-// shortcut: tab_size and translate_tabs_to_spaces are not applied yet: the tab width is a
-// constant in display.rs, minimap.rs and editor.rs (TAB). Route them once those share one value.
-// shortcut: theme is not applied yet: highlight.rs loads one theme into a static at startup.
+// shortcut: tab_size does not reach the minimap (minimap.rs TAB) or Ctrl+] / Ctrl+[ (buffer.rs
+// indent/outdent, which use 4 spaces); pass Settings::indent_unit / tab_size there.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
-    #[allow(dead_code)]
     pub tab_size: usize,
-    #[allow(dead_code)]
     pub translate_tabs_to_spaces: bool,
-    #[allow(dead_code)]
     pub theme: String,
     pub minimap: bool,
     pub sidebar: bool,
     #[allow(dead_code)]
     pub word_wrap: bool,
+    pub trim_trailing_white_space_on_save: bool,
+    pub ensure_newline_at_eof_on_save: bool,
 }
 
 impl Default for Settings {
@@ -41,10 +40,12 @@ impl Default for Settings {
             line_height: 22.,
             tab_size: 4,
             translate_tabs_to_spaces: true,
-            theme: "base16-ocean.dark".into(),
+            theme: crate::highlight::DEFAULT_THEME.into(),
             minimap: true,
             sidebar: true,
             word_wrap: false,
+            trim_trailing_white_space_on_save: false,
+            ensure_newline_at_eof_on_save: false,
         }
     }
 }
@@ -62,13 +63,112 @@ impl Settings {
         }
         self
     }
+
+    /// What the Tab key inserts: `tab_size` spaces, or a tab character.
+    pub fn indent_unit(&self) -> String {
+        if self.translate_tabs_to_spaces {
+            " ".repeat(self.tab_size)
+        } else {
+            "\t".into()
+        }
+    }
+}
+
+/// `file` zoomed by `steps` points of font size, line height scaled to match.
+pub fn zoomed(file: &Settings, steps: i32) -> Settings {
+    let mut s = file.clone();
+    s.font_size = (file.font_size + steps as f32).clamp(6., 72.);
+    s.line_height = file.line_height * s.font_size / file.font_size;
+    s
+}
+
+/// Char-range edits (ascending, disjoint) that trim trailing spaces and tabs from every line
+/// and/or end a non-empty text with a newline. Nothing but spaces and tabs is ever removed.
+pub fn save_edits(text: &str, trim: bool, final_newline: bool) -> Vec<(Range<usize>, String)> {
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    let mut start = 0; // char index of the current line
+    let mut last_kept = 0; // chars the last line keeps
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        let blank = line
+            .chars()
+            .rev()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .count();
+        let end = start + len;
+        if trim && blank > 0 {
+            edits.push((end - blank..end, String::new()));
+        }
+        last_kept = if trim { len - blank } else { len };
+        start = end + 1;
+    }
+    let total = start - 1;
+    // An emptied last line means the text already ends in a newline, or is blank.
+    if final_newline && last_kept > 0 {
+        match edits.last_mut() {
+            Some((r, ins)) if r.end == total => ins.push('\n'),
+            _ => edits.push((total..total, "\n".into())),
+        }
+    }
+    edits
+}
+
+/// Where char position `pos` ends up after `edits` (as from `save_edits`). Positions inside a
+/// replaced range move to its start; text inserted at `pos` lands after it.
+pub fn map_offset(edits: &[(Range<usize>, String)], pos: usize) -> usize {
+    let mut out = pos;
+    for (r, ins) in edits {
+        if r.start < pos {
+            out -= pos.min(r.end) - r.start;
+            if r.end < pos {
+                out += ins.chars().count();
+            }
+        }
+    }
+    out
+}
+
+actions!(settings, [ZoomIn, ZoomOut, ZoomReset]);
+
+/// Zoom keys. Windows may report ctrl-+ as `ctrl-+`, `ctrl-=`, `ctrl-shift-=` or `ctrl-shift-+`.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+    ]
+}
+
+/// Zoom by `delta` steps, or back to settings.json's size for `None`. In memory only: the zoom
+/// survives a settings reload but not a restart, and settings.json is never written.
+fn zoom(delta: Option<i32>, cx: &mut App) {
+    let Some(c) = cx.try_global::<Config>() else {
+        return;
+    };
+    let steps = delta.map_or(0, |d| c.zoom + d);
+    let s = zoomed(&c.file, steps);
+    if delta.is_some() && s.font_size == c.settings.font_size {
+        return; // at a limit: don't pile up steps that would have to be undone
+    }
+    let c = cx.global_mut::<Config>();
+    c.zoom = steps;
+    c.settings = s;
+    cx.refresh_windows();
 }
 
 /// The config folder plus the settings read from it; a gpui Global.
 pub struct Config {
     /// None if no config folder could be found; defaults are used then.
     pub dir: Option<PathBuf>,
+    /// What the editor uses: `file` with the zoom applied.
     pub settings: Settings,
+    /// As read from settings.json.
+    file: Settings,
+    /// Font size steps from ctrl-= / ctrl--.
+    zoom: i32,
 }
 
 impl Global for Config {}
@@ -87,11 +187,17 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
+    // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
+    // InspiredGitHub, Solarized (dark) or Solarized (light).
+    "theme": "base16-ocean.dark",
+    // Tab width, and how many spaces the Tab key inserts.
+    "tab_size": 4,
+    // false: the Tab key inserts a tab character.
+    "translate_tabs_to_spaces": true,
+    "trim_trailing_white_space_on_save": false,
+    "ensure_newline_at_eof_on_save": false,
 
     // Not applied yet:
-    "tab_size": 4,
-    "translate_tabs_to_spaces": true,
-    "theme": "base16-ocean.dark",
     "word_wrap": false,
 }
 "#;
@@ -326,6 +432,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     v.extend(crate::workspace::key_bindings());
     v.extend(crate::sidebar::key_bindings());
     v.extend(crate::findbar::key_bindings());
+    v.extend(key_bindings());
     v
 }
 
@@ -405,11 +512,34 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
             Err(e) => errors.push(format!("{KEYMAP_FILE}: {e}")),
         }
     }
+    if !crate::highlight::set_theme(&settings.theme) {
+        errors.push(format!(
+            "{SETTINGS_FILE}: unknown theme {:?}, using {}; themes: {}",
+            settings.theme,
+            crate::highlight::DEFAULT_THEME,
+            crate::highlight::theme_names().join(", ")
+        ));
+    }
     let (bindings, errs) = build_bindings(user, cx);
     errors.extend(errs);
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
-    cx.set_global(Config { dir, settings });
+    let zoom = match cx.try_global::<Config>() {
+        Some(c) => c.zoom,
+        None => {
+            // First load: the zoom actions are global, so register their handlers once.
+            cx.on_action(|_: &ZoomIn, cx| zoom(Some(1), cx));
+            cx.on_action(|_: &ZoomOut, cx| zoom(Some(-1), cx));
+            cx.on_action(|_: &ZoomReset, cx| zoom(None, cx));
+            0
+        }
+    };
+    cx.set_global(Config {
+        dir,
+        settings: zoomed(&settings, zoom),
+        file: settings,
+        zoom,
+    });
     cx.refresh_windows();
     (!errors.is_empty()).then(|| errors.join("; "))
 }
@@ -676,5 +806,125 @@ mod tests {
                 .unwrap_err()
                 .contains("ambiguous")
         );
+    }
+
+    #[test]
+    fn zoom_keys_reach_zoom_actions_from_the_editor() {
+        let keymap = gpui::Keymap::new(default_bindings());
+        let stack = [
+            gpui::KeyContext::parse("Workspace").unwrap(),
+            gpui::KeyContext::parse("Editor").unwrap(),
+        ];
+        for (keys, want) in [
+            ("ctrl-=", "settings::ZoomIn"),
+            ("ctrl-+", "settings::ZoomIn"),
+            ("ctrl-shift-=", "settings::ZoomIn"),
+            ("ctrl-shift-+", "settings::ZoomIn"),
+            ("ctrl--", "settings::ZoomOut"),
+            ("ctrl-0", "settings::ZoomReset"),
+        ] {
+            let input = [gpui::Keystroke::parse(keys).unwrap()];
+            let (found, _) = keymap.bindings_for_input(&input, &stack);
+            assert_eq!(found[0].action().name(), want, "{keys}");
+        }
+    }
+
+    #[test]
+    fn zoom_scales_font_and_line_height_within_limits() {
+        let base = Settings::default(); // 15 / 22
+        let z = zoomed(&base, 3);
+        assert_eq!(z.font_size, 18.);
+        assert!((z.line_height - 22. * 18. / 15.).abs() < 1e-4);
+        assert_eq!(zoomed(&base, 0), base);
+        assert_eq!(zoomed(&base, -100).font_size, 6.);
+        assert_eq!(zoomed(&base, 100).font_size, 72.);
+        assert!(zoomed(&base, -100).line_height >= 6.);
+    }
+
+    #[test]
+    fn indent_unit_follows_tab_settings() {
+        let mut s = Settings::default();
+        assert_eq!(s.indent_unit(), "    ");
+        s.tab_size = 2;
+        assert_eq!(s.indent_unit(), "  ");
+        s.translate_tabs_to_spaces = false;
+        assert_eq!(s.indent_unit(), "\t");
+    }
+
+    #[test]
+    fn save_options_default_off_and_parse() {
+        let d = Settings::default();
+        assert!(!d.trim_trailing_white_space_on_save && !d.ensure_newline_at_eof_on_save);
+        let s = parse_settings(
+            "{\"trim_trailing_white_space_on_save\": true, \"ensure_newline_at_eof_on_save\": true}",
+        )
+        .unwrap();
+        assert!(s.trim_trailing_white_space_on_save && s.ensure_newline_at_eof_on_save);
+    }
+
+    /// Apply `save_edits` to `text` the way the buffer would.
+    fn tidy(text: &str, trim: bool, eof: bool) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        for (r, ins) in save_edits(text, trim, eof) {
+            assert!(r.start >= at && r.start <= r.end, "ascending, disjoint");
+            out.extend(&chars[at..r.start]);
+            out.push_str(&ins);
+            at = r.end;
+        }
+        out.extend(&chars[at..]);
+        out
+    }
+
+    #[test]
+    fn save_edits_trim_and_final_newline() {
+        assert!(save_edits("a  \nb\t", false, false).is_empty());
+        assert_eq!(tidy("a  \nb\t\n \t\nc", true, false), "a\nb\n\nc");
+        assert_eq!(tidy("a  \nb", false, true), "a  \nb\n");
+        assert_eq!(tidy("a  \nb  ", true, true), "a\nb\n");
+        assert_eq!(tidy("a\n", true, true), "a\n");
+        assert_eq!(tidy("a\n  ", true, true), "a\n");
+        assert_eq!(tidy("a\n  ", false, true), "a\n  \n");
+        assert!(save_edits("a\nb\n", true, true).is_empty());
+        // Empty and all-blank files get no newline added.
+        assert_eq!(tidy("", true, true), "");
+        assert_eq!(tidy(" \t", true, true), "");
+        // Only spaces and tabs go: other characters and non-ASCII text stay.
+        assert_eq!(
+            tidy("\u{e9} \u{3000}x \n\u{6F22}  ", true, true),
+            "\u{e9} \u{3000}x\n\u{6F22}\n"
+        );
+        assert_eq!(tidy("a\r  \nb", true, false), "a\r\nb");
+    }
+
+    #[test]
+    fn save_edits_apply_to_a_buffer_as_one_undo_step() {
+        use crate::buffer::Buffer;
+        for (text, trim, eof) in [
+            ("a  \nb\t\n \t\nc", true, false),
+            ("a  \nb", false, true),
+            ("a  \n\u{e9}\u{6F22} \t\nb  ", true, true),
+            ("x\t", true, true),
+        ] {
+            let mut b = Buffer::from_str(text);
+            b.replace_many(save_edits(text, trim, eof));
+            assert_eq!(b.text(), tidy(text, trim, eof), "{text:?}");
+            b.undo();
+            assert_eq!(b.text(), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn map_offset_moves_positions_through_edits() {
+        let text = "ab  \ncd  \n";
+        let edits = save_edits(text, true, false); // removes 2..4 and 7..9
+        let m = |p| map_offset(&edits, p);
+        assert_eq!(
+            [m(0), m(2), m(3), m(4), m(5), m(7), m(8), m(9), m(10)],
+            [0, 2, 2, 2, 3, 5, 5, 5, 6]
+        );
+        let edits = save_edits("ab", false, true); // appends at 2
+        assert_eq!(map_offset(&edits, 2), 2);
     }
 }

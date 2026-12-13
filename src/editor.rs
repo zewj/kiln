@@ -145,7 +145,6 @@ const CURRENT_LINE: u32 = 0x26282d;
 const CARET: u32 = 0xaeafad;
 pub(crate) const STATUS_BG: u32 = 0x18191c;
 pub(crate) const ACCENT: u32 = 0xe5c07b;
-const TAB: &str = "    ";
 // shortcut: lines are cut at this many chars when drawn, fine while there is no horizontal
 // scroll; draw only the visible column range once horizontal scrolling exists.
 const MAX_DRAW_CHARS: usize = 1000;
@@ -522,6 +521,7 @@ impl Editor {
         if self.buffer.path.is_none() {
             return self.save_as(&SaveAs, window, cx);
         }
+        self.tidy_for_save(cx);
         let result = self.buffer.save();
         self.report_save(result, cx);
     }
@@ -556,6 +556,7 @@ impl Editor {
                 return;
             }
             this.update(cx, |this, cx| {
+                this.tidy_for_save(cx);
                 let result = this.buffer.save_as(&path);
                 this.reset_highlighter(); // the new extension may mean a new language
                 this.report_save(result, cx);
@@ -563,6 +564,33 @@ impl Editor {
             .ok();
         })
         .detach();
+    }
+
+    /// Apply the trim / final newline save settings as one undoable edit, keeping selections.
+    /// Done on the buffer rather than on the written bytes, so the file and the view agree.
+    fn tidy_for_save(&mut self, cx: &App) {
+        let s = crate::settings::get(cx);
+        let edits = crate::settings::save_edits(
+            &self.buffer.rope().to_string(),
+            s.trim_trailing_white_space_on_save,
+            s.ensure_newline_at_eof_on_save,
+        );
+        if edits.is_empty() {
+            return;
+        }
+        let primary = self.buffer.sel;
+        let mut sels = vec![primary];
+        sels.extend(
+            self.buffer
+                .selections()
+                .into_iter()
+                .filter(|s| *s != primary),
+        );
+        let map = |p| crate::settings::map_offset(&edits, p);
+        // anchor..head (possibly reversed) keeps each selection's direction.
+        let ranges: Vec<Range<usize>> = sels.iter().map(|s| map(s.anchor)..map(s.head)).collect();
+        self.buffer.replace_many(edits);
+        self.buffer.select_ranges(&ranges);
     }
 
     fn report_save(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) {
@@ -614,6 +642,10 @@ macro_rules! movement {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The theme setting changed: recolour (before the minimap reads the old spans).
+        if !self.highlighter.theme_is_current() {
+            self.reset_highlighter();
+        }
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
             let n = self.buffer.selections().len();
@@ -645,7 +677,10 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.act(cx, Buffer::backspace)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.act(cx, Buffer::delete_forward)))
             .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| this.act(cx, |b| b.insert(TAB))))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| {
+                let unit = crate::settings::get(cx).indent_unit();
+                this.act(cx, |b| b.insert(&unit))
+            }))
             .on_action(cx.listener(|this, _: &ToggleComment, _, cx| {
                 let ext = this
                     .path()
@@ -969,6 +1004,7 @@ impl Element for TextArea {
         let viewport_lines = (bounds.size.height / lh).ceil() as usize;
 
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
+        let tab_size = crate::settings::get(cx).tab_size;
         let spans: Vec<Vec<Span>> = self.editor.update(cx, |ed, _| {
             if let Some(line) = ed.buffer.take_edited_line() {
                 ed.highlighter.invalidate(line, &ed.buffer);
@@ -1055,7 +1091,7 @@ impl Element for TextArea {
 
         for (row, line) in (first..last).enumerate() {
             let y = offset_y + lh * row as f32;
-            let dl = expand(&b.line_prefix(line, MAX_DRAW_CHARS));
+            let dl = expand(&b.line_prefix(line, MAX_DRAW_CHARS), tab_size);
             let text: SharedString = dl.text.clone().into();
             let shaped = ts.shape_line(
                 text.clone(),

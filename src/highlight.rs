@@ -12,13 +12,17 @@ use ropey::Rope;
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 use syntect::{
     highlighting::{
-        HighlightState, Highlighter as Styler, RangedHighlightIterator, Style, Theme, ThemeSet,
+        Color, HighlightState, Highlighter as Styler, RangedHighlightIterator, Style, Theme,
+        ThemeSet, ThemeSettings,
     },
     parsing::{ParseState, ScopeStack, SyntaxSet},
 };
@@ -30,12 +34,91 @@ pub type Span = (usize, Style);
 type State = (ParseState, HighlightState);
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
+
+/// The theme used when settings name none or an unknown one.
+pub const DEFAULT_THEME: &str = "base16-ocean.dark";
+
+/// syntect's bundled themes by name, sorted, with missing editor colours filled in.
+static THEMES: LazyLock<Vec<(String, Theme)>> = LazyLock::new(|| {
     ThemeSet::load_defaults()
         .themes
-        .remove("base16-ocean.dark")
-        .expect("bundled theme")
+        .into_iter()
+        .map(|(name, mut t)| {
+            complete_colours(&mut t.settings);
+            (name, t)
+        })
+        .collect()
 });
+
+/// Index into `THEMES` of the current theme; `usize::MAX` means the default.
+static CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The bundled theme called `name`, ignoring case.
+pub fn theme_index(name: &str) -> Option<usize> {
+    let name = name.trim();
+    THEMES
+        .iter()
+        .position(|(n, _)| n.eq_ignore_ascii_case(name))
+}
+
+pub fn theme_names() -> Vec<&'static str> {
+    THEMES.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// Make `name` the current theme; an unknown name selects the default and returns false.
+/// Highlighters built for another theme notice via `theme_is_current`.
+pub fn set_theme(name: &str) -> bool {
+    let i = theme_index(name);
+    CURRENT.store(i.unwrap_or(usize::MAX), Ordering::Relaxed);
+    i.is_some()
+}
+
+/// The current theme: `&THEME` is a `&'static Theme`, `THEME.settings` its colours.
+pub struct CurrentTheme;
+pub static THEME: CurrentTheme = CurrentTheme;
+
+impl std::ops::Deref for CurrentTheme {
+    type Target = Theme;
+    fn deref(&self) -> &Theme {
+        let i = CURRENT.load(Ordering::Relaxed);
+        let i = if i < THEMES.len() {
+            i
+        } else {
+            theme_index(DEFAULT_THEME).expect("bundled theme")
+        };
+        &THEMES[i].1
+    }
+}
+
+/// Fill the editor colours a theme leaves out from its background and foreground (each
+/// defaulting to kiln's dark ones), so light themes get light fallbacks.
+fn complete_colours(s: &mut ThemeSettings) {
+    let bg = *s.background.get_or_insert(Color {
+        r: 0x1e,
+        g: 0x1f,
+        b: 0x22,
+        a: 255,
+    });
+    let fg = *s.foreground.get_or_insert(Color {
+        r: 0xd4,
+        g: 0xd4,
+        b: 0xd4,
+        a: 255,
+    });
+    let mix = |t: f32| {
+        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Color {
+            r: m(bg.r, fg.r),
+            g: m(bg.g, fg.g),
+            b: m(bg.b, fg.b),
+            a: 255,
+        }
+    };
+    s.caret.get_or_insert(fg);
+    s.line_highlight.get_or_insert(mix(0.06));
+    s.selection.get_or_insert(mix(0.2));
+    s.gutter_foreground.get_or_insert(mix(0.45));
+}
 
 /// The background parser publishes a state every this many lines.
 pub const CHECKPOINT_LINES: usize = 128;
@@ -82,6 +165,7 @@ fn lock(shared: &Shared) -> MutexGuard<'_, Checkpoints> {
 // shortcut: keeps the end state of every line the UI parsed, so memory grows with how much of
 // the file was shown. Drop states away from the view if memory matters.
 pub struct Highlighter {
+    theme: &'static Theme,
     styler: Styler<'static>,
     /// Lines the UI parsed: spans and the parser state at the end of the line.
     lines: BTreeMap<usize, (Vec<Span>, State)>,
@@ -142,6 +226,16 @@ impl Highlighter {
 
     /// Highlighter without a background parser: lines are parsed on demand, in order.
     pub fn for_path(path: Option<&Path>, first_line: &str) -> Self {
+        Self::with_theme(path, first_line, &THEME)
+    }
+
+    /// Whether this was built for the current theme; if not, build a new one to recolour.
+    pub fn theme_is_current(&self) -> bool {
+        std::ptr::eq(self.theme, &*THEME)
+    }
+
+    /// `for_path` with a given theme.
+    fn with_theme(path: Option<&Path>, first_line: &str, theme: &'static Theme) -> Self {
         // Syntaxes list whole names like "Makefile" among their extensions, so try the name first.
         let by = |part: Option<&std::ffi::OsStr>| {
             part.and_then(|s| SYNTAXES.find_syntax_by_extension(&s.to_string_lossy()))
@@ -150,12 +244,13 @@ impl Highlighter {
             .or_else(|| by(path.and_then(|p| p.extension())))
             .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
             .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
-        let styler = Styler::new(&THEME);
+        let styler = Styler::new(theme);
         let start = (
             ParseState::new(syntax),
             HighlightState::new(&styler, ScopeStack::new()),
         );
         Self {
+            theme,
             styler,
             lines: BTreeMap::new(),
             shared: Arc::new(Mutex::new(Checkpoints {
@@ -180,9 +275,10 @@ impl Highlighter {
         let shared = self.shared.clone();
         let generation = lock(&shared).generation;
         let rope = b.rope().clone(); // O(1): shares the tree
+        let theme = self.theme;
         self.worker = std::thread::Builder::new()
             .name("highlight".into())
-            .spawn(move || parse_in_background(&shared, generation, &rope))
+            .spawn(move || parse_in_background(&shared, generation, &rope, theme))
             .ok(); // no thread: the UI parses everything itself, as without a worker
     }
 
@@ -405,8 +501,8 @@ fn unchanged_from(old: &Rope, new: &Rope) -> usize {
 /// Parse `rope` from the last fresh checkpoint, publishing spans and a state every
 /// `CHECKPOINT_LINES` lines. Stops at the end, when `generation` is stale, or when its state
 /// equals a stale checkpoint in unchanged text: all stale data below is then valid again.
-fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope) {
-    let styler = Styler::new(&THEME);
+fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope, theme: &Theme) {
+    let styler = Styler::new(theme);
     let lines = rope.len_lines();
     let (mut i, mut state, base, converge_from) = {
         let mut c = lock(shared);
@@ -505,6 +601,93 @@ mod tests {
 
     fn colors(spans: &[Span]) -> Vec<syntect::highlighting::Color> {
         spans.iter().map(|s| s.1.foreground).collect()
+    }
+
+    #[test]
+    fn test_bundled_theme_names_resolve_any_case() {
+        for name in [
+            "base16-ocean.dark",
+            "base16-eighties.dark",
+            "base16-mocha.dark",
+            "base16-ocean.light",
+            "InspiredGitHub",
+            "Solarized (dark)",
+            "Solarized (light)",
+        ] {
+            let i = theme_index(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(THEMES[i].0, name);
+            assert_eq!(theme_index(&name.to_uppercase()), Some(i));
+        }
+        assert_eq!(theme_index("Monokai"), None);
+        assert_eq!(theme_index(""), None);
+    }
+
+    #[test]
+    fn test_every_bundled_theme_has_all_editor_colours() {
+        for (name, t) in THEMES.iter() {
+            let s = &t.settings;
+            let all = [
+                s.background,
+                s.foreground,
+                s.caret,
+                s.selection,
+                s.line_highlight,
+                s.gutter_foreground,
+            ];
+            assert!(all.iter().all(Option::is_some), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_complete_derives_missing_colours_and_keeps_given_ones() {
+        use syntect::highlighting::{Color, ThemeSettings};
+        let white = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let black = Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let red = Color {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let mut s = ThemeSettings {
+            background: Some(white),
+            foreground: Some(black),
+            caret: Some(red),
+            ..Default::default()
+        };
+        complete_colours(&mut s);
+        assert_eq!(s.caret, Some(red));
+        // Derived colours sit between background and foreground, nearer the background.
+        for c in [s.line_highlight, s.selection, s.gutter_foreground] {
+            let c = c.unwrap();
+            assert!(c.r == c.g && c.g == c.b && c.r > 100 && c.r < 255, "{c:?}");
+        }
+        let mut empty = ThemeSettings::default();
+        complete_colours(&mut empty);
+        assert!(empty.background.is_some() && empty.caret == empty.foreground);
+    }
+
+    #[test]
+    fn test_highlighter_knows_its_theme() {
+        let light = &THEMES[theme_index("InspiredGitHub").unwrap()].1;
+        let b = Buffer::from_str("fn main() {}");
+        let current = Highlighter::for_buffer(&b);
+        let other = Highlighter::with_theme(Some(Path::new("a.rs")), "", light);
+        // Tests never switch the theme, so the current one is the default.
+        assert!(current.theme_is_current());
+        assert!(!other.theme_is_current());
+        let (mut c, mut o) = (current, other);
+        assert_ne!(colors(c.line(&b, 0)), colors(o.line(&b, 0)));
     }
 
     #[test]
@@ -638,7 +821,7 @@ mod tests {
             let c = lock(&h.shared);
             (c.generation, c.parsed)
         };
-        parse_in_background(&h.shared, generation, b.rope());
+        parse_in_background(&h.shared, generation, b.rope(), h.theme);
         lock(&h.shared).parsed - before
     }
 
@@ -824,9 +1007,9 @@ mod tests {
         let (mut h, b) = hl("a.rs", include_str!("editor.rs"));
         let stale = lock(&h.shared).generation;
         h.invalidate(0, &b);
-        parse_in_background(&h.shared, stale, b.rope());
+        parse_in_background(&h.shared, stale, b.rope(), h.theme);
         assert_eq!(checkpoints(&h), 1);
-        parse_in_background(&h.shared, stale + 1, b.rope());
+        parse_in_background(&h.shared, stale + 1, b.rope(), h.theme);
         assert_eq!(checkpoints(&h), all_checkpoints(&b));
     }
 
