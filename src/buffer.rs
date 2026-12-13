@@ -1271,6 +1271,9 @@ mod tests {
         assert_eq!(b.text(), "x bar x");
         b.select_ranges(&[]);
         assert_eq!(b.text(), "x bar x");
+        b.undo();
+        assert_eq!(b.text(), "foo bar foo");
+        assert_eq!(b.selections(), vec![s(0, 3), s(8, 11)]);
     }
 
     #[test]
