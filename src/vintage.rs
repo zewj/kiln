@@ -207,8 +207,8 @@ fn paragraph(b: &Buffer, pos: usize, forward: bool, count: usize) -> usize {
     b.line_start(l)
 }
 
-/// The `n`th match from `pos`, wrapping around; the matches are found once.
-fn search(
+/// The `n`th match from `pos`, wrapping around; for `n` > 1 the matches are found once.
+pub(crate) fn search(
     b: &Buffer,
     pat: &str,
     pos: usize,
@@ -223,8 +223,12 @@ fn search(
         whole_word: whole,
     };
     let re = crate::search::compile(&q).ok()?;
-    let hits = crate::search::find_all(b.rope(), &re, usize::MAX);
     let from = if forward { pos + 1 } else { pos };
+    if n <= 1 {
+        // One hop needs no count: search out from the caret.
+        return crate::search::step(b.rope(), &re, from, forward).map(|(r, _)| r.start);
+    }
+    let hits = crate::search::find_all(b.rope(), &re, usize::MAX);
     let i = crate::search::next_from(&hits, from, forward)?;
     let (len, step) = (hits.len(), (n.max(1) - 1) % hits.len());
     let i = if forward {
@@ -1448,6 +1452,18 @@ mod tests {
         assert_eq!(run("a foo b |foo", "?foo\n"), "a |foo b foo");
         assert_eq!(run("|foo x foobar foo", "*"), "foo x foobar |foo");
         assert_eq!(run("foo x foobar |foo", "#"), "|foo x foobar foo");
+        // The full scan's tiling: "aaaa" holds "aa" at 0 and 2, never at 1.
+        assert_eq!(run("|aaaa\naa", "/aa\n"), "aa|aa\naa");
+        assert_eq!(run("|aaaa\naa", "/aa\nn"), "aaaa\n|aa");
+        assert_eq!(run("|aaaa\naa", "/aa\nnn"), "|aaaa\naa");
+        assert_eq!(run("a|aaa\naa", "?aa\n"), "|aaaa\naa");
+        assert_eq!(run("|aaaa\naa", "?aa\n"), "aaaa\n|aa");
+        assert_eq!(run("|aaaa\naa", "/aa\n2n"), "|aaaa\naa");
+        // Anchors per line, and a pattern that can span lines.
+        assert_eq!(run("|xa\na\na", "/^a\n"), "xa\n|a\na");
+        assert_eq!(run("|xa\na\na", "/^a\nnn"), "xa\n|a\na");
+        assert_eq!(run("xa\n|a\na", "?a$\n"), "x|a\na\na");
+        assert_eq!(run("|xa\na\nb", "/a\\sb\n"), "xa\n|a\nb");
         let (mut v, mut b) = setup("|abc");
         assert_eq!(
             feed(&mut v, &mut b, "/zz\n"),

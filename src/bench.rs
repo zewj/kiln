@@ -1148,6 +1148,71 @@ fn bench_big_search() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// One press of each caret-relative search, from mid-file, at 2M lines.
+#[test]
+#[ignore]
+fn bench_big_find_step() {
+    let _s = serial();
+    println!("\n== find steps from mid-file, 2M lines");
+    let b = huge();
+    let mid = b.len_chars() / 2;
+    let sel = mid..mid;
+    // `item_0000005` is near the top, so from mid-file it wraps after scanning the rest.
+    for (pat, whole) in [("needle", false), ("needle", true), ("item_0000005", false)] {
+        for forward in [true, false] {
+            let name = format!("vintage {pat} whole={whole} forward={forward}");
+            report(&name, 3, || {
+                timed(|| black_box(crate::vintage::search(&b, pat, mid, forward, whole, 1))).1
+            });
+        }
+    }
+    for (q, regex) in [
+        ("needle", false),
+        (r"let needle = \w+", true),
+        (r"needle\s*=", true),
+        ("item_0000005", false),
+    ] {
+        let re = search::compile(&search::Query {
+            text: q.into(),
+            regex,
+            case_sensitive: true,
+            whole_word: false,
+        })
+        .unwrap();
+        for step in [search::Step::Next, search::Step::Prev] {
+            let name = format!(
+                "locate '{q}' {}",
+                if step == search::Step::Next {
+                    "Next"
+                } else {
+                    "Prev"
+                }
+            );
+            report(&name, 3, || {
+                timed(|| {
+                    black_box(search::locate(
+                        b.rope(),
+                        &re,
+                        &sel,
+                        step,
+                        !regex,
+                        None,
+                        100_000,
+                    ))
+                })
+                .1
+            });
+        }
+    }
+    report("goto symbol '@' symbols of the buffer", 3, || {
+        timed(|| {
+            let lines = b.rope().lines().map(|l| l.to_string()).enumerate();
+            black_box(crate::symbols::symbols(lines, "rs"))
+        })
+        .1
+    });
+}
+
 #[test]
 #[ignore]
 fn bench_big_session() {
