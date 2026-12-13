@@ -5,6 +5,8 @@ use crate::editor::{ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG
 use crate::files::list_files;
 use crate::palette::{Picker, humanize};
 use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::tabbar::{TabInfo, tab_bar};
+use crate::tabs::Tabs;
 use gpui::{
     Action, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, HighlightStyle, PathPromptOptions, Pixels, Point, PromptLevel,
@@ -27,6 +29,10 @@ actions!(
         PickerClose,
         PickerBackspace,
         ToggleSidebar,
+        NewFile,
+        CloseTab,
+        NextTab,
+        PrevTab,
     ]
 );
 
@@ -38,6 +44,12 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-p", GotoAnything, c),
         K::new("ctrl-shift-p", CommandPalette, c),
         K::new("ctrl-k ctrl-b", ToggleSidebar, c),
+        K::new("ctrl-n", NewFile, c),
+        K::new("ctrl-w", CloseTab, c),
+        K::new("ctrl-tab", NextTab, c),
+        K::new("ctrl-pagedown", NextTab, c),
+        K::new("ctrl-shift-tab", PrevTab, c),
+        K::new("ctrl-pageup", PrevTab, c),
         K::new("up", PickerUp, p),
         K::new("down", PickerDown, p),
         K::new("enter", PickerConfirm, p),
@@ -61,8 +73,8 @@ struct Palette {
 pub struct Workspace {
     /// Goto Anything lists files under this folder; fixed for the session.
     root: PathBuf,
-    editors: Vec<Entity<Editor>>,
-    active: usize,
+    /// Never empty: closing the last tab opens an untitled one.
+    tabs: Tabs<Entity<Editor>>,
     sidebar: Entity<Sidebar>,
     show_sidebar: bool,
     palette: Option<Palette>,
@@ -112,8 +124,7 @@ impl Workspace {
             sidebar,
             show_sidebar: true,
             root,
-            editors: vec![],
-            active: 0,
+            tabs: Tabs::default(),
             palette: None,
             palette_focus,
             title: String::new(),
@@ -125,20 +136,21 @@ impl Workspace {
     }
 
     fn active_editor(&self) -> &Entity<Editor> {
-        &self.editors[self.active]
+        self.tabs.active_item().expect("there is always a tab")
     }
 
     fn add(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         // Redraw (title, later tabs) whenever an editor changes.
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
-        self.editors.push(editor);
-        self.activate(self.editors.len() - 1, window, cx);
+        let i = self.tabs.open(editor, |_| false);
+        self.activate(i, window, cx);
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = i;
-        window.focus(&self.editors[i].focus_handle(cx), cx);
-        if let Some(p) = self.editors[i].read(cx).path().map(Path::to_path_buf) {
+        self.tabs.set_active(i);
+        let ed = self.active_editor().clone();
+        window.focus(&ed.focus_handle(cx), cx);
+        if let Some(p) = ed.read(cx).path().map(Path::to_path_buf) {
             self.sidebar.update(cx, |s, cx| s.reveal(&p, cx));
         }
         cx.notify();
@@ -151,8 +163,7 @@ impl Workspace {
         let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let want = key(&path);
         let existing = self
-            .editors
-            .iter()
+            .tabs
             .position(|e| e.read(cx).path().is_some_and(|p| key(p) == want));
         if let Some(i) = existing {
             return self.activate(i, window, cx);
@@ -168,6 +179,70 @@ impl Workspace {
                     .update(cx, |ed, cx| ed.set_status(msg, cx));
             }
         }
+    }
+
+    /// Close tab `i`, asking first if it has unsaved changes.
+    fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.tabs.items().get(i).cloned() else {
+            return;
+        };
+        let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
+        let confirm = dirty.then(|| {
+            let msg = format!("Discard unsaved changes in {name}?");
+            window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(confirm) = confirm
+                && confirm.await != Ok(0)
+            {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                // Look it up again: tabs may have moved while the prompt was open.
+                if let Some(i) = this.tabs.position(|e| *e == ed) {
+                    this.tabs.close(i);
+                }
+                match this.tabs.active() {
+                    Some(i) => this.activate(i, window, cx),
+                    None => {
+                        let fresh = cx.new(|cx| Editor::new(None, cx));
+                        this.add(fresh, window, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let infos: Vec<TabInfo> = self
+            .tabs
+            .items()
+            .iter()
+            .map(|e| {
+                let e = e.read(cx);
+                TabInfo {
+                    title: e.file_name().into(),
+                    dirty: e.is_dirty(),
+                    tooltip: e.path().map(|p| p.display().to_string().into()),
+                }
+            })
+            .collect();
+        let (sel, close) = (cx.entity().downgrade(), cx.entity().downgrade());
+        tab_bar(
+            "tabs",
+            infos,
+            self.tabs.active(),
+            move |i, window, cx| {
+                sel.update(cx, |this, cx| this.activate(i, window, cx)).ok();
+            },
+            move |i, window, cx| {
+                close
+                    .update(cx, |this, cx| this.close_tab(i, window, cx))
+                    .ok();
+            },
+        )
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,7 +272,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         let n = self
-            .editors
+            .tabs
+            .items()
             .iter()
             .filter(|e| e.read(cx).is_dirty())
             .count();
@@ -438,13 +514,33 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .flex()
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+                let ed = cx.new(|cx| Editor::new(None, cx));
+                this.add(ed, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(i) = this.tabs.active() {
+                    this.close_tab(i, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.tabs.next();
+                this.activate(this.tabs.active().unwrap_or(0), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.tabs.prev();
+                this.activate(this.tabs.active().unwrap_or(0), window, cx);
+            }))
             .when(self.show_sidebar, |d| d.child(self.sidebar.clone()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.active_editor().clone()),
+                    .flex()
+                    .flex_col()
+                    .child(self.render_tabs(cx))
+                    .child(div().flex_1().min_h_0().child(self.active_editor().clone())),
             )
             .children(self.render_palette(cx))
     }

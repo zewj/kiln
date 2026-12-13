@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the workspace in the next step
-
 /// Ordered tabs with at most one active. Generic over the tab payload so it is testable without GPUI.
 pub struct Tabs<T> {
     items: Vec<T>,
@@ -53,6 +51,7 @@ impl<T> Tabs<T> {
         self.items.get(self.active?)
     }
 
+    #[cfg(test)]
     pub fn active_item_mut(&mut self) -> Option<&mut T> {
         self.items.get_mut(self.active?)
     }
@@ -76,6 +75,7 @@ impl<T> Tabs<T> {
     }
 
     /// Moves tab `from` to index `to`; the same item stays active. Out-of-range indices are ignored.
+    #[allow(dead_code)] // shortcut: drag-to-reorder tabs is not wired into the tab bar yet
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let len = self.items.len();
         if from >= len || to >= len {
@@ -95,10 +95,12 @@ impl<T> Tabs<T> {
         &self.items
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
