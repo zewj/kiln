@@ -87,11 +87,26 @@ pub fn next_from(matches: &[Range<usize>], pos: usize, forward: bool) -> Option<
 /// lines from `from`'s line start (so `^`/`\b` see their left context) where the rope's chunks
 /// hold them, copying only lines split across chunks. Only matches starting before `before`
 /// count, and the scan stops there (wrapping around to the caret). Exact only for queries that
-/// can't match a newline, i.e. literal ones.
+/// can't match a newline, i.e. literal ones; a literal holding one searches the whole text.
 pub fn find_forward(rope: &Rope, re: &Regex, from: usize, before: usize) -> Option<Range<usize>> {
     // In bytes from here on: chars are counted only for the match.
     let before = rope.char_to_byte(before.min(rope.len_chars()));
     let from = rope.char_to_byte(from.min(rope.len_chars()));
+    if re.as_str().contains('\n') {
+        // A match can span lines, so line-sized pieces would miss it.
+        let text = rope.to_string();
+        let mut b = from;
+        while let Some(m) = re.find_at(&text, b) {
+            if m.start() >= before {
+                return None;
+            }
+            if !m.is_empty() {
+                return Some(rope.byte_to_char(m.start())..rope.byte_to_char(m.end()));
+            }
+            b = m.end() + text[m.end()..].chars().next()?.len_utf8();
+        }
+        return None;
+    }
     let start = rope.line_to_byte(rope.byte_to_line(from));
     let (mut chunks, byte, _, _) = rope.chunks_at_byte(start);
     // The first match in whole lines `seg` starting at byte `at`: Some(answer) ends the scan.
@@ -600,6 +615,33 @@ mod tests {
         assert_eq!(scoped, Some((3..5, true, Some((0, 2)))));
         assert_eq!(loc(&zz, 0..0, Step::Here, true, None), None);
         assert_eq!(loc(&zs, 0..0, Step::Here, false, None), None);
+    }
+
+    #[test]
+    fn find_forward_finds_literals_spanning_lines_across_chunks() {
+        let text: String = (0..3000).map(|i| format!("line {i} end\n")).collect();
+        let rope = Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        for i in (0..3000).step_by(7) {
+            let needle = format!("{i} end\nline {}", i + 1);
+            let re = compile(&q(&needle)).unwrap();
+            let all = find_all(&rope, &re, usize::MAX);
+            if i == 2999 {
+                assert!(all.is_empty());
+                continue;
+            }
+            assert_eq!(
+                find_forward(&rope, &re, 0, usize::MAX),
+                all.first().cloned(),
+                "{i}"
+            );
+            let past = all[0].start + 1;
+            assert_eq!(
+                find_forward(&rope, &re, past, usize::MAX),
+                all.get(1).cloned()
+            );
+            assert_eq!(find_forward(&rope, &re, 0, all[0].start), None);
+        }
     }
 
     #[test]
