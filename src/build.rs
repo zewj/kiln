@@ -441,29 +441,43 @@ fn run_step(
     if cancelled.load(Ordering::SeqCst) {
         kill_tree(child.id());
     }
-    let mut reader = BufReader::new(reader);
-    let mut buf = vec![];
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = clean_line(&buf);
-                let target = parse_error(&text).and_then(|l| {
-                    Some(Target {
-                        path: resolve(&l.path, cwd)?,
-                        line: l.line - 1,
-                        col: l.col.map(|c| c.saturating_sub(1)),
-                    })
-                });
-                if tx.send(Msg::Line(OutLine { text, target })).is_err() {
-                    break; // nobody is listening any more
+    // Read on another thread: a detached grandchild can hold the pipe open long after the step
+    // exits, so the step ends when its process does, not when the pipe does.
+    let muted = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (tx2, cwd2, muted2) = (tx.clone(), cwd.to_path_buf(), muted.clone());
+    std::thread::spawn(move || {
+        let _done = done_tx; // dropped when reading ends, which wakes the waiter below
+        let mut reader = BufReader::new(reader);
+        let mut buf = vec![];
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if muted2.load(Ordering::SeqCst) {
+                        break; // the step is over; a leftover child's output is not its
+                    }
+                    let text = clean_line(&buf);
+                    let target = parse_error(&text).and_then(|l| {
+                        Some(Target {
+                            path: resolve(&l.path, &cwd2)?,
+                            line: l.line - 1,
+                            col: l.col.map(|c| c.saturating_sub(1)),
+                        })
+                    });
+                    if tx2.send(Msg::Line(OutLine { text, target })).is_err() {
+                        break; // nobody is listening any more
+                    }
                 }
             }
         }
-    }
+    });
     let status = child.wait();
     *pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // Let the reader drain what the step wrote; give up after a moment if a child keeps the pipe.
+    let _ = done_rx.recv_timeout(Duration::from_millis(300));
+    muted.store(true, Ordering::SeqCst);
     Ok(status?.code())
 }
 
@@ -1002,6 +1016,25 @@ mod tests {
             }
         }
         assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_step_ends_when_its_process_does_even_if_a_detached_child_keeps_the_pipe() {
+        let script = if cfg!(windows) {
+            "start /B ping -n 25 127.0.0.1 >NUL & echo started"
+        } else {
+            "(sleep 25 &) ; echo started"
+        };
+        let t0 = Instant::now();
+        let (_job, rx) = start(
+            vec![shell(script), shell("echo next")],
+            std::env::temp_dir(),
+        );
+        let (lines, code) = collect(rx);
+        assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
+        assert_eq!(code, Some(0));
+        let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
+        assert_eq!(lines, ["started", "next"]);
     }
 
     #[test]
