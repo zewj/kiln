@@ -1482,16 +1482,21 @@ impl Workspace {
         self.preview(cx);
         let Some(p) = self.palette.take() else { return };
         self.close_palette(window, cx);
-        let Some(i) = p.picker.confirm() else { return };
-        // The preview has already moved a Line/Symbols caret: where it was is the origin.
-        let from = match &p.origin {
-            Some((ed, view)) => Some(spot(ed, view.parts().0.as_slice()[0].head, cx)),
-            None if matches!(p.kind, PickerKind::Commands(_)) => None,
-            None => Some(self.here(cx)),
+        // Goto Line lists nothing: it jumps whenever the query names a line.
+        let jumped = match &p.kind {
+            PickerKind::Line(total) => parse_goto(p.picker.query(), *total).is_some(),
+            PickerKind::Commands(_) => false,
+            _ => p.picker.confirm().is_some(),
         };
-        if let Some(from) = from {
+        if jumped {
+            // The preview has already moved a Line/Symbols caret: where it was is the origin.
+            let from = match &p.origin {
+                Some((ed, view)) => spot(ed, view.parts().0.as_slice()[0].head, cx),
+                None => self.here(cx),
+            };
             self.jumps.push(from);
         }
+        let Some(i) = p.picker.confirm() else { return };
         match p.kind {
             PickerKind::Files(root) => self.open_path(root.join(p.picker.item(i)), window, cx),
             // Deferred, and sent to the editor that close_palette just focused.
@@ -1978,6 +1983,15 @@ impl Workspace {
                 for rel in this.index_stale.drain(..) {
                     let text = std::fs::read_to_string(this.root.join(&rel)).unwrap_or_default();
                     ix.replace_file(&rel, &text);
+                }
+                // Goto Symbol in Project opened during the walk: fill it now.
+                if let Some(p) = &mut this.palette
+                    && matches!(&p.kind, PickerKind::ProjectSymbols(e) if e.is_empty())
+                {
+                    let query = p.picker.query().to_string();
+                    p.picker = Picker::new(ix.entries.iter().map(|e| e.name.clone()).collect());
+                    p.picker.set_query(&query);
+                    p.kind = PickerKind::ProjectSymbols(ix.entries.clone());
                 }
                 this.index = Some(ix);
                 cx.notify();
