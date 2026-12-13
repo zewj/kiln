@@ -75,7 +75,13 @@ pub struct Buffer {
     can_merge: bool,
     pub path: Option<PathBuf>,
     pub crlf: bool,
+    /// Text differs from the last save (or open); derived from `saved_at`.
     pub dirty: bool,
+    /// `undo.len()` at the last save (or open).
+    saved_at: usize,
+    /// The saved state was truncated out of the history and can't be reached by undo/redo.
+    /// (A pair rather than `Option` so the derived `Default` starts clean.)
+    saved_lost: bool,
     /// Lowest line changed since the last `take_edited_line`.
     edited_from: Option<usize>,
 }
@@ -118,9 +124,16 @@ impl Buffer {
         }
         fs::write(path, text)?;
         self.path = Some(path.to_path_buf());
-        self.dirty = false;
+        self.saved_at = self.undo.len();
+        self.saved_lost = false;
+        // Later typing must not grow the saved edit.
         self.can_merge = false;
+        self.update_dirty();
         Ok(())
+    }
+
+    fn update_dirty(&mut self) {
+        self.dirty = self.saved_lost || self.undo.len() != self.saved_at;
     }
 
     // ---- queries ----
@@ -352,6 +365,10 @@ impl Buffer {
             }
             last.after = after;
         } else {
+            // The saved state is in the redo stack, which this edit discards.
+            if self.saved_at > self.undo.len() {
+                self.saved_lost = true;
+            }
             self.undo.push(Edit {
                 parts: stored,
                 before,
@@ -360,7 +377,7 @@ impl Buffer {
         }
         self.redo.clear();
         self.can_merge = typed;
-        self.dirty = true;
+        self.update_dirty();
     }
 
     /// Replace `range` with `text`, leaving a caret after the insertion.
@@ -511,7 +528,7 @@ impl Buffer {
     fn after_history(&mut self) {
         self.can_merge = false;
         self.goals.clear();
-        self.dirty = true;
+        self.update_dirty();
     }
 
     // ---- selection & movement ----
@@ -929,6 +946,97 @@ mod tests {
         assert!(!b.dirty);
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\r\nb\r\nc");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Buffer with a fresh temp path, unique per test so parallel tests don't collide.
+    fn saved_buf(name: &str, text: &str) -> (Buffer, PathBuf) {
+        let p = std::env::temp_dir().join(format!("kiln-dirty-{name}-{}", std::process::id()));
+        let mut b = buf(text, text.chars().count());
+        b.path = Some(p.clone());
+        (b, p)
+    }
+
+    #[test]
+    fn undo_to_opened_text_is_clean() {
+        let mut b = buf("x", 1);
+        b.insert("a");
+        assert!(b.dirty);
+        b.undo();
+        assert!(!b.dirty);
+        b.redo();
+        assert!(b.dirty);
+    }
+
+    #[test]
+    fn undo_to_save_point_is_clean() {
+        let (mut b, p) = saved_buf("savepoint", "");
+        b.insert("a");
+        b.save().unwrap();
+        b.insert(" ");
+        assert!(b.dirty);
+        b.undo();
+        assert!(!b.dirty);
+        b.undo();
+        assert!(b.dirty);
+        b.redo();
+        assert!(!b.dirty);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn typing_after_save_does_not_merge_into_saved_edit() {
+        let (mut b, p) = saved_buf("merge", "");
+        b.insert("a");
+        b.insert("b");
+        b.save().unwrap();
+        b.insert("c");
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        assert!(!b.dirty);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn edit_below_save_point_stays_dirty() {
+        let (mut b, p) = saved_buf("lost", "");
+        b.insert("a");
+        b.insert(" ");
+        b.save().unwrap();
+        b.undo();
+        b.insert("z");
+        assert!(b.dirty);
+        // Same undo depth as at save, different text: must not read as clean.
+        for _ in 0..3 {
+            b.undo();
+            assert!(b.dirty);
+        }
+        for _ in 0..3 {
+            b.redo();
+            assert!(b.dirty);
+        }
+        b.save().unwrap();
+        assert!(!b.dirty);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn multi_cursor_edit_then_undo_is_clean() {
+        let mut b = multi("ab\ncd", &[c(1), c(4)], 1);
+        b.insert("X");
+        assert!(b.dirty);
+        b.undo();
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn no_op_edit_stays_clean() {
+        let mut b = buf("ab", 0);
+        b.backspace();
+        assert!(!b.dirty);
+        let mut d = Buffer::default();
+        d.insert("a");
+        d.undo();
+        assert!(!d.dirty);
     }
 
     #[test]
