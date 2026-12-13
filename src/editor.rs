@@ -342,6 +342,7 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+        self.buffer.indent_unit = crate::settings::get(cx).indent_unit();
         self.buffer.tracked(f);
         self.marked = None;
         self.autoscroll = Some(Reveal::Keyboard);

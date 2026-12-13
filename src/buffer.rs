@@ -117,6 +117,8 @@ pub struct Buffer {
     version: u64,
     /// Selections before each selection-only change, with the `version` they belong to.
     sel_history: Vec<(Sels, u64)>,
+    /// One indent level for lines not indented with a tab; empty means 4 spaces.
+    pub indent_unit: String,
 }
 
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -585,11 +587,8 @@ impl Buffer {
     /// one unit more after an opening bracket, and a closer right after it on its own line.
     fn line_break(&self, r: Range<usize>) -> (String, usize) {
         let indent = self.indent_of(self.line_of(r.start));
-        let unit = if indent.starts_with('\t') {
-            "\t"
-        } else {
-            "    "
-        };
+        let unit = self.unit_for(&indent);
+        let unit = unit.as_str();
         let prev = r.start.checked_sub(1).and_then(|i| self.rope.get_char(i));
         let next = self.rope.get_char(r.end);
         let text = match (prev, next) {
@@ -1352,22 +1351,31 @@ impl Buffer {
         });
     }
 
-    /// Ctrl+]: indent every touched line by one tab (if it starts with one) or 4 spaces.
-    pub fn indent(&mut self) {
-        self.reindent(|b, line| {
-            let unit = if b.line_prefix(line, 1) == "\t" {
-                "\t"
-            } else {
-                "    "
-            };
-            (0, unit.to_string())
-        });
+    /// One indent level for a line starting with `indent`: a tab if it starts with one, else
+    /// the configured unit.
+    fn unit_for(&self, indent: &str) -> String {
+        if indent.starts_with('\t') {
+            "\t".into()
+        } else if self.indent_unit.is_empty() {
+            "    ".into()
+        } else {
+            self.indent_unit.clone()
+        }
     }
 
-    /// Ctrl+[: remove one leading tab, or up to 4 leading spaces, from every touched line.
+    /// Ctrl+]: indent every touched line by one tab (if it starts with one) or one unit.
+    pub fn indent(&mut self) {
+        self.reindent(|b, line| (0, b.unit_for(&b.line_prefix(line, 1))));
+    }
+
+    /// Ctrl+[: remove one leading tab, or up to one unit's width of leading spaces.
     pub fn outdent(&mut self) {
+        let width = match self.indent_unit.as_str() {
+            u if !u.is_empty() && u.chars().all(|c| c == ' ') => u.len(),
+            _ => 4,
+        };
         self.reindent(|b, line| {
-            let head = b.line_prefix(line, 4);
+            let head = b.line_prefix(line, width);
             let n = if head.starts_with('\t') {
                 1
             } else {
@@ -1955,6 +1963,26 @@ mod tests {
         let mut b = buf("    fn x();", 11);
         b.newline();
         assert_eq!(b.text(), "    fn x();\n    ");
+    }
+
+    #[test]
+    fn indent_unit_setting_drives_indent_outdent_and_enter() {
+        let mut b = buf("x", 0);
+        b.indent_unit = "  ".into();
+        b.indent();
+        assert_eq!(b.text(), "  x");
+        let mut b = buf("      x", 0);
+        b.indent_unit = "  ".into();
+        b.outdent();
+        assert_eq!(b.text(), "    x");
+        let mut b = buf("f {", 3);
+        b.indent_unit = "  ".into();
+        b.newline();
+        assert_eq!(b.text(), "f {\n  ");
+        // An empty unit (the derived default) means 4 spaces.
+        let mut b = buf("x", 0);
+        b.indent();
+        assert_eq!(b.text(), "    x");
     }
 
     #[test]
