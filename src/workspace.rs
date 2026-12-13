@@ -77,6 +77,7 @@ actions!(
         FindNextMatch,
         FindPrevMatch,
         OpenSettings,
+        OpenSyntaxSettings,
         OpenKeyBindings,
         FindInFiles,
         OpenFolder,
@@ -253,6 +254,40 @@ fn placeholder(ed: &Entity<Editor>, cx: &gpui::App) -> bool {
     ed.path().is_none() && !ed.is_dirty() && ed.buffer().len_chars() == 0
 }
 
+thread_local! {
+    /// Discard prompts open: `save_on_focus_lost` waits, as the dialog taking focus would
+    /// otherwise save the changes it asks about.
+    static ASKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a discard prompt is open.
+pub fn asking() -> bool {
+    ASKING.get() > 0
+}
+
+/// `window.prompt` for a question that may discard unsaved changes; see `ASKING`.
+fn ask(
+    msg: &str,
+    detail: Option<&str>,
+    answers: &[&str],
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> futures::channel::oneshot::Receiver<usize> {
+    // Before the prompt: a native one may run its own message loop, blur included.
+    ASKING.set(ASKING.get() + 1);
+    let rx = window.prompt(PromptLevel::Warning, msg, detail, answers, cx);
+    let (tx, out) = futures::channel::oneshot::channel();
+    cx.spawn(async move |_| {
+        let answer = rx.await;
+        ASKING.set(ASKING.get() - 1);
+        if let Ok(a) = answer {
+            tx.send(a).ok();
+        }
+    })
+    .detach();
+    out
+}
+
 /// Ask to discard unsaved changes in `n` editors, if any. 0 from the receiver means "discard".
 pub fn ask_discard(
     n: usize,
@@ -264,14 +299,22 @@ pub fn ask_discard(
     } else {
         "Discard unsaved changes?".into()
     };
-    (n > 0).then(|| window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx))
+    (n > 0).then(|| ask(&msg, None, &["Discard", "Cancel"], window, cx))
+}
+
+/// `close_windows_when_empty`: whether a window left with `tabs_left` tabs closes. As in
+/// Sublime, not while a folder is open in it; kiln always has a root folder, so that is taken
+/// as: a project is open or the sidebar is shown.
+fn closes_when_empty(setting: bool, tabs_left: usize, folder_open: bool) -> bool {
+    setting && tabs_left == 0 && !folder_open
 }
 
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
 fn placement(window: &Window) -> session::Placement {
-    let (b, maximized) = match window.window_bounds() {
-        gpui::WindowBounds::Maximized(b) => (b, true),
-        gpui::WindowBounds::Windowed(b) | gpui::WindowBounds::Fullscreen(b) => (b, false),
+    let (b, maximized, full_screen) = match window.window_bounds() {
+        gpui::WindowBounds::Maximized(b) => (b, true, false),
+        gpui::WindowBounds::Fullscreen(b) => (b, false, true),
+        gpui::WindowBounds::Windowed(b) => (b, false, false),
     };
     session::Placement {
         x: b.origin.x.into(),
@@ -279,6 +322,7 @@ fn placement(window: &Window) -> session::Placement {
         w: b.size.width.into(),
         h: b.size.height.into(),
         maximized,
+        full_screen,
     }
 }
 
@@ -860,6 +904,16 @@ impl Workspace {
             cx.notify()
         })
         .detach();
+        // save_on_focus_lost: leaving the tab (another tab, a panel, another app) saves it.
+        // Focus events arrive mid-draw, when a save's redraw would be dropped; defer.
+        let ed = editor.downgrade();
+        cx.on_blur(&editor.focus_handle(cx), window, move |_, window, cx| {
+            let ed = ed.clone();
+            cx.defer_in(window, move |_, _, cx| {
+                ed.update(cx, |ed, cx| ed.save_on_blur(cx)).ok();
+            })
+        })
+        .detach();
         // Starting a server spawns a process: not before the window has shown a frame.
         let (this, ed) = (cx.weak_entity(), editor.downgrade());
         window.on_next_frame(move |_, cx| {
@@ -1025,7 +1079,7 @@ impl Workspace {
         let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
         let confirm = dirty.then(|| {
             let msg = format!("Discard unsaved changes in {name}?");
-            window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+            ask(&msg, None, &["Discard", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -1072,7 +1126,7 @@ impl Workspace {
                     let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
                     dirty.then(|| {
                         let msg = format!("Discard unsaved changes in {name}?");
-                        window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx)
+                        ask(&msg, None, &["Discard", "Cancel"], window, cx)
                     })
                 });
                 let Ok(confirm) = confirm else { return };
@@ -1108,9 +1162,18 @@ impl Workspace {
         }
         self.panes.focus(p);
         self.panes.focused_item_mut().close(i);
+        let left = (0..self.panes.len())
+            .filter_map(|p| self.panes.get(p))
+            .map(|t| t.items().len())
+            .sum();
         self.fill_empty(window, cx);
         let i = self.tabs().active().unwrap_or(0);
         self.activate(i, window, cx);
+        let on = crate::settings::get(cx).close_windows_when_empty;
+        let folder_open = self.show_sidebar || self.project.is_some();
+        if closes_when_empty(on, left, folder_open) {
+            self.close_window(&CloseWindow, window, cx);
+        }
     }
 
     /// Give every empty group an untitled tab (groups are never empty); focus stays.
@@ -1753,12 +1816,14 @@ impl Workspace {
 
     fn render_tabs(&self, pane: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.panes.get(pane).expect("pane index from layout");
+        let tint = crate::settings::get(cx).highlight_modified_tabs;
         let infos: Vec<TabInfo> = (tabs.items().iter().enumerate())
             .map(|(i, e)| {
                 let e = e.read(cx);
                 TabInfo {
                     title: e.file_name().into(),
                     dirty: e.is_dirty(),
+                    tint: tint && e.is_dirty(),
                     tooltip: e.path().map(|p| p.display().to_string().into()),
                     selected: tabs.is_selected(i),
                 }
@@ -2047,7 +2112,7 @@ impl Workspace {
                 "Discard unsaved changes in {name} and reopen it as {}?",
                 enc.name()
             );
-            window.prompt(PromptLevel::Warning, &msg, None, &["Reopen", "Cancel"], cx)
+            ask(&msg, None, &["Reopen", "Cancel"], window, cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(confirm) = confirm
@@ -3178,10 +3243,13 @@ impl Render for Workspace {
             Some(n) if !n.is_empty() => format!(" ({n})"),
             _ => String::new(),
         };
+        let name = match ed.path() {
+            Some(p) if crate::settings::get(cx).show_full_path => p.display().to_string(),
+            _ => ed.file_name(),
+        };
         let title = format!(
-            "{}{}{project} \u{2014} kiln",
+            "{}{name}{project} \u{2014} kiln",
             if ed.is_dirty() { "\u{25CF} " } else { "" },
-            ed.file_name()
         );
         if title != self.title {
             window.set_window_title(&title);
@@ -3198,6 +3266,11 @@ impl Render for Workspace {
             .line_height(px(lh))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_config(crate::settings::SETTINGS_FILE, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenSyntaxSettings, window, cx| {
+                let syntax = this.active_editor().read(cx).syntax_name();
+                let name = crate::settings::syntax_file(syntax);
+                this.open_config(&name, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenKeyBindings, window, cx| {
                 this.open_config(crate::settings::KEYMAP_FILE, window, cx)
@@ -4261,13 +4334,8 @@ impl Workspace {
         };
         let detail = format!("{how} Open tabs with unsaved changes stay open.");
         let msg = format!("Delete {}?", name_of(&path));
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &msg,
-            Some(&detail),
-            &["Delete", "Cancel"],
-            cx,
-        );
+        // Through `ask`: a blur save now would close a tab the dialog says stays open.
+        let answer = ask(&msg, Some(&detail), &["Delete", "Cancel"], window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
@@ -5027,6 +5095,15 @@ fn disk_change(recorded: Option<SystemTime>, disk: Option<SystemTime>, dirty: bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_emptied_window_closes_only_when_set_and_without_a_folder() {
+        use super::closes_when_empty;
+        assert!(closes_when_empty(true, 0, false));
+        assert!(!closes_when_empty(false, 0, false));
+        assert!(!closes_when_empty(true, 1, false));
+        assert!(!closes_when_empty(true, 0, true));
+    }
+
     use super::*;
     use std::time::Duration;
 

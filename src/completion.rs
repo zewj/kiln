@@ -3,11 +3,8 @@ use std::collections::HashMap;
 
 use ropey::Rope;
 
+use crate::buffer::WordSeps;
 use crate::fuzzy;
-
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
 
 // Allocation-free case-insensitive subsequence check, to skip fuzzy::score's DP on misses.
 fn is_subsequence(query: &str, word: &str) -> bool {
@@ -33,9 +30,9 @@ pub struct WordIndex {
 
 impl WordIndex {
     // Rebuilt whole per buffer: ~4.5 MB indexes in well under 100 ms, so no incremental update.
-    pub fn from_str(text: &str) -> Self {
+    pub fn from_str(text: &str, seps: &WordSeps) -> Self {
         let mut counts: HashMap<String, u32> = HashMap::new();
-        for w in text.split(|c: char| !is_word(c)) {
+        for w in text.split(|c: char| !seps.is_word(c)) {
             if w.chars().nth(1).is_none() {
                 continue;
             }
@@ -49,8 +46,8 @@ impl WordIndex {
         Self { counts }
     }
 
-    pub fn from_rope(rope: &Rope) -> Self {
-        Self::from_str(&rope.to_string())
+    pub fn from_rope(rope: &Rope, seps: &WordSeps) -> Self {
+        Self::from_str(&rope.to_string(), seps)
     }
 
     #[cfg(test)]
@@ -121,13 +118,13 @@ pub fn suggest_all(indexes: &[&WordIndex], prefix: &str, limit: usize) -> Vec<St
 }
 
 /// The word fragment ending at char column `col`: (start char column, fragment).
-pub fn prefix_at(line: &str, col: usize) -> (usize, &str) {
+pub fn prefix_at<'a>(line: &'a str, col: usize, seps: &WordSeps) -> (usize, &'a str) {
     let end = line.char_indices().nth(col).map_or(line.len(), |(b, _)| b);
     let head = &line[..end];
     let start = head
         .char_indices()
         .rev()
-        .take_while(|&(_, c)| is_word(c))
+        .take_while(|&(_, c)| seps.is_word(c))
         .last()
         .map_or(end, |(b, _)| b);
     (head[..start].chars().count(), &head[start..])
@@ -177,8 +174,8 @@ pub fn should_open(prefix_chars: usize, manual: bool, single_caret: bool) -> boo
 }
 
 /// Whether typed `text` is word chars, which keep the popup going; anything else closes it.
-pub fn is_word_text(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(is_word)
+pub fn is_word_text(text: &str, seps: &WordSeps) -> bool {
+    !text.is_empty() && text.chars().all(|c| seps.is_word(c))
 }
 
 #[cfg(test)]
@@ -186,7 +183,24 @@ mod tests {
     use super::*;
 
     fn idx(text: &str) -> WordIndex {
-        WordIndex::from_str(text)
+        WordIndex::from_str(text, &WordSeps::default())
+    }
+
+    fn prefix_at(line: &str, col: usize) -> (usize, &str) {
+        super::prefix_at(line, col, &WordSeps::default())
+    }
+
+    fn is_word_text(text: &str) -> bool {
+        super::is_word_text(text, &WordSeps::default())
+    }
+
+    #[test]
+    fn word_separators_shape_the_completion_word() {
+        let seps = WordSeps::new(".");
+        assert_eq!(super::prefix_at("x.foo-ba", 8, &seps), (2, "foo-ba"));
+        assert!(super::is_word_text("-", &seps));
+        let i = WordIndex::from_str("foo-bar.baz", &seps);
+        assert_eq!((i.count("foo-bar"), i.count("baz")), (1, 1));
     }
 
     #[test]
@@ -211,7 +225,7 @@ mod tests {
     #[test]
     fn rope_matches_str() {
         let text = "alpha beta alpha\ngamma_1 beta\n".repeat(500);
-        let r = WordIndex::from_rope(&Rope::from_str(&text));
+        let r = WordIndex::from_rope(&Rope::from_str(&text), &WordSeps::default());
         assert_eq!(r.count("alpha"), 1000);
         assert_eq!(r.count("gamma_1"), 500);
         assert_eq!(r.len(), 3);
@@ -346,10 +360,10 @@ mod tests {
         let mut words = 0;
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            words = WordIndex::from_rope(&rope).len();
+            words = WordIndex::from_rope(&rope, &WordSeps::default()).len();
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
-        let idx = WordIndex::from_rope(&rope);
+        let idx = WordIndex::from_rope(&rope, &WordSeps::default());
         let time = |p| {
             let t = std::time::Instant::now();
             let n = suggest(&idx, p, 20).len();

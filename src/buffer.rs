@@ -202,6 +202,7 @@ pub struct Buffer {
     sel_history: Vec<(Sels, u64)>,
     /// One indent level for lines not indented with a tab; empty means 4 spaces.
     pub indent_unit: String,
+    pub prefs: Prefs,
     /// Bookmarked line starts, ascending; `splice` carries them through edits.
     bookmarks: Vec<usize>,
     /// Fewest undo steps held since the last `undo_mark`.
@@ -295,15 +296,79 @@ fn mtime(path: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// The `word_separators` setting: which chars make up words (see `is_word`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordSeps {
+    src: std::sync::Arc<str>,
+    /// Bit `c` set for each ASCII separator `c`.
+    ascii: u128,
+    other: std::sync::Arc<[char]>,
+}
+
+impl WordSeps {
+    pub fn new(seps: &str) -> Self {
+        let ascii = seps
+            .chars()
+            .filter(char::is_ascii)
+            .fold(0u128, |m, c| m | 1 << c as u32);
+        let other = seps.chars().filter(|c| !c.is_ascii()).collect();
+        Self {
+            src: seps.into(),
+            ascii,
+            other,
+        }
+    }
+
+    pub fn src(&self) -> &str {
+        &self.src
+    }
+
+    /// ASCII: anything but white space, control chars and the separators. Other chars:
+    /// letters and digits that are not separators, so Unicode punctuation keeps ending words.
+    pub fn is_word(&self, c: char) -> bool {
+        if c.is_ascii() {
+            (self.ascii >> c as u32) & 1 == 0 && c.is_ascii_graphic()
+        } else {
+            c.is_alphanumeric() && !self.other.contains(&c)
+        }
+    }
+}
+
+impl Default for WordSeps {
+    fn default() -> Self {
+        Self::new(crate::settings::WORD_SEPARATORS)
+    }
+}
+
+/// Settings an edit reads, copied in by the editor (`Editor::sync_prefs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    /// `auto_match_enabled`.
+    pub auto_match: bool,
+    pub words: WordSeps,
+    /// `auto_indent`: Enter keeps the line's indentation.
+    pub auto_indent: bool,
+    /// `smart_indent`: Enter after an opening bracket indents one level more.
+    pub smart_indent: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            auto_match: true,
+            words: WordSeps::default(),
+            auto_indent: true,
+            smart_indent: true,
+        }
+    }
 }
 
 /// Byte ranges of whole-word, case-sensitive matches of `word` in `text`.
-pub fn word_hits(text: &str, word: &str) -> Vec<Range<usize>> {
+pub fn word_hits(text: &str, word: &str, seps: &WordSeps) -> Vec<Range<usize>> {
     if word.is_empty() {
         return vec![];
     }
+    let is_word = |c| seps.is_word(c);
     text.match_indices(word)
         .map(|(i, _)| i..i + word.len())
         .filter(|r| {
@@ -833,9 +898,10 @@ impl Buffer {
 
     pub fn backspace(&mut self) {
         let all = self.all();
-        let pairs = all
-            .iter()
-            .all(|s| s.is_empty() && crate::brackets::backspace_pair(&self.rope, s.head));
+        let pairs = self.prefs.auto_match
+            && all
+                .iter()
+                .all(|s| s.is_empty() && crate::brackets::backspace_pair(&self.rope, s.head));
         let parts = all
             .into_iter()
             .map(|s| {
@@ -879,8 +945,16 @@ impl Buffer {
 
     /// Text Enter puts in place of `r`, and the caret's offset in it: the line's indent,
     /// one unit more after an opening bracket, and a closer right after it on its own line.
+    /// Without `prefs.smart_indent` just the indent; without `prefs.auto_indent` nothing.
     fn line_break(&self, r: Range<usize>) -> (String, usize) {
+        if !self.prefs.auto_indent {
+            return ("\n".into(), 1);
+        }
         let indent = self.indent_of(self.line_of(r.start));
+        if !self.prefs.smart_indent {
+            let n = 1 + indent.chars().count();
+            return (format!("\n{indent}"), n);
+        }
         let unit = self.unit_for(&indent);
         let unit = unit.as_str();
         let prev = r.start.checked_sub(1).and_then(|i| self.rope.get_char(i));
@@ -895,6 +969,18 @@ impl Buffer {
         };
         let n = text.chars().count();
         (text, n)
+    }
+
+    /// Whether Shift+Tab unindents when `shift_tab_unindent` is off, as in Sublime: a caret or
+    /// selection head in its line's indentation, or a selection over several lines.
+    pub fn shift_tab_unindents(&self) -> bool {
+        self.all().iter().any(|s| {
+            let r = s.range();
+            let line = self.line_of(s.head);
+            self.line_of(r.start) != self.line_of(r.end)
+                || (self.rope.slice(self.line_start(line)..s.head).chars())
+                    .all(|c| c == ' ' || c == '\t')
+        })
     }
 
     /// Enter at each cursor, auto-indenting (see `line_break`).
@@ -930,7 +1016,10 @@ impl Buffer {
                     let (t, off) = self.line_break(end..end);
                     (end..end, t, off)
                 } else {
-                    let indent = self.indent_of(l);
+                    let indent = match self.prefs.auto_indent {
+                        true => self.indent_of(l),
+                        false => String::new(),
+                    };
                     let n = indent.chars().count();
                     let start = self.line_start(l);
                     (start..start, indent + "\n", n)
@@ -1279,7 +1368,7 @@ impl Buffer {
         }
         let r = self.sel.range();
         let len = self.len_chars();
-        let word = |i: usize| i < len && is_word(self.char_at(i));
+        let word = |i: usize| i < len && self.is_word(self.char_at(i));
         let (mut s, mut e) = (r.start, r.end);
         if r.is_empty() {
             while s > 0 && r.start - s <= MAX && word(s - 1) {
@@ -1551,13 +1640,19 @@ impl Buffer {
         self.rope.char(i)
     }
 
+    fn is_word(&self, c: char) -> bool {
+        self.prefs.words.is_word(c)
+    }
+
     fn word_left_of(&self, mut i: usize) -> usize {
         while i > 0 && self.char_at(i - 1).is_whitespace() {
             i -= 1;
         }
         if i > 0 {
-            let w = is_word(self.char_at(i - 1));
-            while i > 0 && !self.char_at(i - 1).is_whitespace() && is_word(self.char_at(i - 1)) == w
+            let w = self.is_word(self.char_at(i - 1));
+            while i > 0
+                && !self.char_at(i - 1).is_whitespace()
+                && self.is_word(self.char_at(i - 1)) == w
             {
                 i -= 1;
             }
@@ -1571,8 +1666,9 @@ impl Buffer {
             i += 1;
         }
         if i < len {
-            let w = is_word(self.char_at(i));
-            while i < len && !self.char_at(i).is_whitespace() && is_word(self.char_at(i)) == w {
+            let w = self.is_word(self.char_at(i));
+            while i < len && !self.char_at(i).is_whitespace() && self.is_word(self.char_at(i)) == w
+            {
                 i += 1;
             }
         }
@@ -1598,8 +1694,8 @@ impl Buffer {
         } else {
             return 0..0;
         };
-        let w = is_word(self.char_at(probe));
-        let same = |c: char| is_word(c) == w && (w || !c.is_whitespace()) && c != '\n';
+        let w = self.is_word(self.char_at(probe));
+        let same = |c: char| self.is_word(c) == w && (w || !c.is_whitespace()) && c != '\n';
         let mut s = probe;
         while s > 0 && same(self.char_at(s - 1)) {
             s -= 1;
@@ -1917,7 +2013,7 @@ impl Buffer {
             return self.insert(text);
         };
         let all = self.all();
-        if all.iter().any(|s| !s.is_empty()) {
+        if !self.prefs.auto_match || all.iter().any(|s| !s.is_empty()) {
             return self.insert(text);
         }
         let acts: Vec<_> = all
@@ -2433,7 +2529,7 @@ impl Buffer {
         if r.is_empty() {
             // Only a run of word chars, never the punctuation next to the caret.
             let at = r.start;
-            let word = |i: usize| i < self.len_chars() && is_word(self.char_at(i));
+            let word = |i: usize| i < self.len_chars() && self.is_word(self.char_at(i));
             return if word(at) {
                 self.word_range(at)
             } else if at > 0 && word(at - 1) {
@@ -2443,7 +2539,7 @@ impl Buffer {
             };
         }
         // Only word chars grow, so a selection ending in punctuation stays put.
-        let edge = |i: usize| is_word(self.char_at(i)).then(|| self.word_range(i));
+        let edge = |i: usize| self.is_word(self.char_at(i)).then(|| self.word_range(i));
         let start = edge(r.start).map_or(r.start, |w| w.start.min(r.start));
         let end = edge(r.end - 1).map_or(r.end, |w| w.end.max(r.end));
         start..end
@@ -4099,6 +4195,37 @@ mod tests {
     }
 
     #[test]
+    fn newline_without_smart_indent_only_keeps_the_indent() {
+        let mut b = buf("    fn x() {}", 12);
+        b.prefs.smart_indent = false;
+        let b = one_step(b, Buffer::newline);
+        assert_eq!((b.text(), b.sel), ("    fn x() {\n    }".into(), c(17)));
+    }
+
+    #[test]
+    fn newline_without_auto_indent_starts_at_column_zero() {
+        let mut b = buf("    fn x() {", 12);
+        b.prefs.auto_indent = false;
+        let b = one_step(b, Buffer::newline);
+        assert_eq!(b.text(), "    fn x() {\n");
+        let mut b = buf("  x {}", 5);
+        b.prefs.auto_indent = false;
+        assert_eq!(one_step(b, Buffer::newline).text(), "  x {\n}");
+        let mut b = buf("  ab", 3);
+        b.prefs.auto_indent = false;
+        assert_eq!(one_step(b, Buffer::insert_line_before).text(), "\n  ab");
+    }
+
+    #[test]
+    fn shift_tab_unindents_in_indentation_or_over_lines() {
+        assert!(buf("    ab", 2).shift_tab_unindents());
+        assert!(buf("    ab", 4).shift_tab_unindents());
+        assert!(!buf("    ab", 5).shift_tab_unindents());
+        assert!(multi("ab\ncd", &[s(1, 4)], 4).shift_tab_unindents());
+        assert!(!multi("abcd", &[s(1, 3)], 3).shift_tab_unindents());
+    }
+
+    #[test]
     fn newline_between_brackets_puts_closer_on_own_line() {
         let b = one_step(buf("  x {}", 5), Buffer::newline);
         assert_eq!((b.text(), b.sel), ("  x {\n      \n  }".into(), c(12)));
@@ -4277,11 +4404,11 @@ mod tests {
     #[test]
     fn word_hits_are_whole_word_and_case_sensitive() {
         assert_eq!(
-            word_hits("foo xfoo foo_ Foo foo", "foo"),
+            word_hits("foo xfoo foo_ Foo foo", "foo", &WordSeps::default()),
             vec![0..3, 18..21]
         );
-        assert_eq!(word_hits("é foo", "foo"), vec![3..6]);
-        assert!(word_hits("", "foo").is_empty());
+        assert_eq!(word_hits("é foo", "foo", &WordSeps::default()), vec![3..6]);
+        assert!(word_hits("", "foo", &WordSeps::default()).is_empty());
     }
 
     #[test]
@@ -4508,5 +4635,59 @@ mod review5 {
         }
         fs::remove_file(&path).ok();
         assert!(reloads > 0);
+    }
+    #[test]
+    fn word_separators_set_where_words_end() {
+        let caret = Selection::caret;
+        let mut b = Buffer::from_str("foo-bar.baz qux");
+        // Default: '-' and '.' end words, as in Sublime.
+        b.word_right(false);
+        assert_eq!(b.sel, caret(3));
+        b.prefs.words = WordSeps::new(".");
+        b.set_selection(caret(0));
+        b.word_right(false);
+        assert_eq!(b.sel, caret(7), "Ctrl+Right");
+        b.set_selection(caret(7));
+        b.word_left(false);
+        assert_eq!(b.sel, caret(0), "Ctrl+Left");
+        b.select_word_at(5);
+        assert_eq!(b.sel.range(), 0..7, "double-click");
+        b.set_selection(caret(1));
+        b.add_next_occurrence();
+        assert_eq!(b.sel.range(), 0..7, "Ctrl+D");
+        b.set_selection(caret(1));
+        assert_eq!(b.highlight_word().as_deref(), Some("foo-bar"));
+        // ASCII punctuation left out of the list joins words; non-ASCII separators work.
+        let mut b = Buffer::from_str("a$b c\u{e9}d");
+        b.prefs.words = WordSeps::new("\u{e9}");
+        b.select_word_at(0);
+        assert_eq!(b.sel.range(), 0..3);
+        b.select_word_at(4);
+        assert_eq!(b.sel.range(), 4..5);
+        assert_eq!(
+            word_hits("x-y x", "x", &WordSeps::new(" ")),
+            vec![4..5],
+            "'-' joins words when it is not a separator"
+        );
+    }
+
+    #[test]
+    fn auto_match_off_types_brackets_and_quotes_plainly() {
+        let mut b = Buffer::from_str("");
+        b.prefs.auto_match = false;
+        b.type_text("(");
+        assert_eq!(b.text(), "(");
+        b.type_text("\"");
+        assert_eq!(b.text(), "(\"");
+        let mut b = Buffer::from_str("()");
+        b.prefs.auto_match = false;
+        b.set_selection(Selection::caret(1));
+        b.type_text(")");
+        assert_eq!(b.text(), "())", "no step over the closer");
+        let mut b = Buffer::from_str("()");
+        b.prefs.auto_match = false;
+        b.set_selection(Selection::caret(1));
+        b.backspace();
+        assert_eq!(b.text(), ")", "Backspace deletes only the opener");
     }
 }

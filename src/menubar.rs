@@ -520,6 +520,7 @@ pub fn menus(d: &Data) -> Vec<Menu> {
     ];
     let prefs = vec![
         run("Settings", OpenSettings),
+        run("Settings \u{2013} Syntax Specific", OpenSyntaxSettings),
         run("Key Bindings", OpenKeyBindings),
         sep(),
         run("Select Color Scheme...", settings::SelectColorScheme),

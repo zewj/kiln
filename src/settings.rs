@@ -72,6 +72,54 @@ pub struct Settings {
     pub show_open_files: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Underline the bracket pair around a lone caret.
+    pub match_brackets: bool,
+    /// Outline other copies of the word at the caret or of the selection.
+    pub match_selection: bool,
+    /// Line numbers in the gutter.
+    pub line_numbers: bool,
+    /// The gutter: line numbers, fold arrows, bookmarks and change marks.
+    pub gutter: bool,
+    /// Caret width in pixels beyond 1.
+    pub caret_extra_width: f32,
+    /// Copy and cut with only carets take their whole lines; off, they do nothing.
+    pub copy_with_empty_selection: bool,
+    /// The file's full path in the title bar, not just its name.
+    pub show_full_path: bool,
+    /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
+    /// Backspace between an empty pair deletes both.
+    pub auto_match_enabled: bool,
+    /// Scroll until the last line is at the top; off, only until it is at the bottom.
+    pub scroll_past_end: bool,
+    /// Extra pixels above and below each line of text.
+    pub line_padding_top: f32,
+    pub line_padding_bottom: f32,
+    /// Chars that end a word, besides white space: double-click, Ctrl+Left/Right, Ctrl+D,
+    /// the word highlight and completion.
+    pub word_separators: String,
+    /// Dots for spaces and arrows for tabs.
+    pub draw_white_space: DrawWhiteSpace,
+    /// Save a file when its tab or the window loses focus (not untitled or deleted files).
+    pub save_on_focus_lost: bool,
+    /// Line ending of new files.
+    pub default_line_ending: DefaultLineEnding,
+    /// The file's encoding in the status bar.
+    pub show_encoding: bool,
+    /// The file's line endings in the status bar.
+    pub show_line_endings: bool,
+    /// Shift+Tab always unindents; off, it unindents only in a line's indentation or with a
+    /// selection over several lines, and inserts a tab elsewhere.
+    pub shift_tab_unindent: bool,
+    /// Enter keeps the line's indentation.
+    pub auto_indent: bool,
+    /// Enter after an opening bracket indents one level more.
+    pub smart_indent: bool,
+    /// Tint the tabs of files with unsaved changes.
+    pub highlight_modified_tabs: bool,
+    /// Closing the last tab closes the window, unless it has a folder open.
+    pub close_windows_when_empty: bool,
+    /// A window that was full screen when the session was saved opens full screen.
+    pub remember_full_screen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -165,6 +213,29 @@ impl Default for Settings {
             show_git_status: true,
             show_open_files: false,
             show_definitions: true,
+            match_brackets: true,
+            match_selection: true,
+            line_numbers: true,
+            gutter: true,
+            caret_extra_width: 1.,
+            copy_with_empty_selection: true,
+            show_full_path: false,
+            auto_match_enabled: true,
+            scroll_past_end: true,
+            line_padding_top: 0.,
+            line_padding_bottom: 0.,
+            word_separators: WORD_SEPARATORS.into(),
+            draw_white_space: DrawWhiteSpace::default(),
+            save_on_focus_lost: false,
+            default_line_ending: DefaultLineEnding::System,
+            show_encoding: true,
+            show_line_endings: true,
+            shift_tab_unindent: true,
+            auto_indent: true,
+            smart_indent: true,
+            highlight_modified_tabs: false,
+            close_windows_when_empty: false,
+            remember_full_screen: false,
         }
     }
 }
@@ -193,6 +264,77 @@ impl TryFrom<serde_json::Value> for MiniDiff {
     }
 }
 
+/// `default_line_ending`: "system" (CRLF on Windows, else LF), "windows" or "unix".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultLineEnding {
+    System,
+    Windows,
+    Unix,
+}
+
+impl DefaultLineEnding {
+    /// Whether new files are written with CRLF.
+    pub fn crlf(self) -> bool {
+        match self {
+            Self::System => cfg!(windows),
+            Self::Windows => true,
+            Self::Unix => false,
+        }
+    }
+}
+
+/// Sublime's default `word_separators`.
+pub const WORD_SEPARATORS: &str = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?";
+
+/// Where `draw_white_space` marks spaces and tabs: "none", "selection", "all", or Sublime 4's
+/// list of "selection", "leading", "trailing" and "all".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct DrawWhiteSpace {
+    pub selection: bool,
+    pub leading: bool,
+    pub trailing: bool,
+    pub all: bool,
+}
+
+impl DrawWhiteSpace {
+    pub fn none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl TryFrom<serde_json::Value> for DrawWhiteSpace {
+    type Error = String;
+    fn try_from(v: serde_json::Value) -> Result<Self, String> {
+        use serde_json::Value;
+        let words = match &v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|w| w.as_str().unwrap_or("?")).collect(),
+            _ => vec!["?"],
+        };
+        let mut d = Self::default();
+        for w in words {
+            match w {
+                "none" => {}
+                "selection" => d.selection = true,
+                "leading" => d.leading = true,
+                "trailing" => d.trailing = true,
+                "all" => d.all = true,
+                // Sublime 4's white space between words: not drawn here.
+                "isolated" | "enclosed" => {}
+                _ => {
+                    return Err(format!(
+                        "draw_white_space: expected \"none\", \"selection\", \"all\" or a list \
+                         of \"selection\", \"leading\", \"trailing\", \"all\", got {v}"
+                    ));
+                }
+            }
+        }
+        Ok(d)
+    }
+}
+
 impl Settings {
     /// Pull numbers into ranges the editor can draw, so a half-typed value can't break layout.
     fn sanitized(mut self) -> Self {
@@ -201,6 +343,9 @@ impl Settings {
         self.font_size = num(self.font_size, 6., 72., 15.);
         self.line_height = num(self.line_height, self.font_size, 200., 22.);
         self.tab_size = self.tab_size.clamp(1, 16);
+        self.caret_extra_width = num(self.caret_extra_width, 0., 10., 1.);
+        self.line_padding_top = num(self.line_padding_top, 0., 50., 0.);
+        self.line_padding_bottom = num(self.line_padding_bottom, 0., 50., 0.);
         if self.font_family.trim().is_empty() {
             self.font_family = Settings::default().font_family;
         }
@@ -306,6 +451,8 @@ pub struct Config {
     zoom: i32,
     /// The open project's settings, over settings.json.
     overrides: Overrides,
+    /// Each syntax file's settings, resolved (`load_syntaxes`); read by `for_syntax`.
+    syntax: Vec<(String, Settings)>,
 }
 
 impl Global for Config {}
@@ -321,6 +468,24 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "font_family": "Consolas",
     "font_size": 15,
     "line_height": 22,
+    // Extra pixels above and below each line of text.
+    "line_padding_top": 0,
+    "line_padding_bottom": 0,
+    // Caret width in pixels beyond 1.
+    "caret_extra_width": 1,
+    // Line numbers in the gutter.
+    "line_numbers": true,
+    // The gutter: line numbers, fold arrows, bookmarks and change marks. false hides it all.
+    "gutter": true,
+    // Dots for spaces and arrows for tabs: "none", "selection" (inside selections), "all",
+    // or a list of "selection", "leading" (indentation), "trailing" and "all".
+    "draw_white_space": "none",
+    // Scroll until the last line is at the top of the view. false: only until it is at the bottom.
+    "scroll_past_end": true,
+    // Underline the bracket pair around the caret.
+    "match_brackets": true,
+    // Outline other copies of the word at the caret, or of the selected text.
+    "match_selection": true,
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
@@ -332,6 +497,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "show_git_status": true,
     // List the open files in the sidebar, above the folders.
     "show_open_files": false,
+    // The file's full path in the title bar. false: just its name.
+    "show_full_path": false,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
@@ -346,6 +513,35 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "detect_indentation": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
+    // Save a file when its tab or the window loses focus. Untitled and deleted files are skipped.
+    "save_on_focus_lost": false,
+    // Line ending of new files: "system" (CRLF on Windows, LF elsewhere), "windows" or "unix".
+    "default_line_ending": "system",
+    // The file's encoding and line endings in the status bar.
+    "show_encoding": true,
+    "show_line_endings": true,
+    // Shift+Tab always unindents. false: it unindents only in a line's indentation or with a
+    // selection over several lines, and inserts a tab elsewhere (Ctrl+[ always unindents).
+    "shift_tab_unindent": true,
+    // Enter keeps the line's indentation; smart_indent adds a level after an opening bracket.
+    "auto_indent": true,
+    "smart_indent": true,
+    // Tint the tabs of files with unsaved changes.
+    "highlight_modified_tabs": false,
+    // Closing the last tab closes the window, unless a folder is open in it.
+    "close_windows_when_empty": false,
+    // A window that was full screen when kiln closed reopens full screen.
+    "remember_full_screen": false,
+    // Per-syntax settings go in "<Syntax>.sublime-settings" next to this file, e.g.
+    // Python.sublime-settings; "Preferences: Settings - Syntax Specific" opens it.
+    // Copy and cut with nothing selected take the caret's whole line. false: they do nothing.
+    "copy_with_empty_selection": true,
+    // Typing a bracket or quote adds its closer, typing the closer steps over it, and Backspace
+    // between an empty pair deletes both.
+    "auto_match_enabled": true,
+    // Chars that end a word, besides white space: for double-click, Ctrl+Left/Right, Ctrl+D,
+    // the word highlight and completion.
+    "word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
     // Closing the window keeps unsaved changes without asking, and the next launch without a
     // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
     "hot_exit": true,
@@ -415,10 +611,10 @@ pub fn config_dir() -> Option<PathBuf> {
 /// Write the commented default for `name` into `dir` unless the file already exists.
 pub fn ensure_file(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let path = dir.join(name);
-    let text = if name == KEYMAP_FILE {
-        DEFAULT_KEYMAP
-    } else {
-        DEFAULT_SETTINGS
+    let text = match name.strip_suffix(SYNTAX_EXT) {
+        _ if name == KEYMAP_FILE => DEFAULT_KEYMAP.to_string(),
+        Some(syntax) => syntax_template(syntax),
+        None => DEFAULT_SETTINGS.to_string(),
     };
     std::fs::create_dir_all(dir)?;
     match std::fs::OpenOptions::new()
@@ -452,16 +648,28 @@ fn parse_settings(text: &str) -> Result<Settings, String> {
     parse_with(text, &Default::default()).map(|(s, _)| s)
 }
 
-/// Settings from settings.json `text` with a project's `overrides` on top; their
-/// `build_systems` are added to the user's.
 fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<String>), String> {
+    parse_layers(text, &Overrides::new(), overrides)
+}
+
+/// Settings from settings.json `text`, a syntax file's checked `syntax` layer over it (see
+/// `syntax_layer`), and a project's `overrides` on top; their `build_systems` are added to
+/// the user's.
+fn parse_layers(
+    text: &str,
+    syntax: &Overrides,
+    overrides: &Overrides,
+) -> Result<(Settings, Option<String>), String> {
     use serde_json::Value;
-    let v = if text.trim().is_empty() {
+    let mut v = if text.trim().is_empty() {
         Value::Object(Default::default())
     } else {
         serde_json::from_str::<Value>(&strip_jsonc(text))
             .map_err(|e| format!("{SETTINGS_FILE}: {e}"))?
     };
+    if let Value::Object(user) = &mut v {
+        user.extend(syntax.iter().map(|(k, x)| (k.clone(), x.clone())));
+    }
     let parse = |v: &Value| {
         let mut v = v.clone();
         if let Value::Object(m) = &mut v
@@ -475,6 +683,11 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<Str
     let (mut v, mut dropped) = (v, vec![]);
     // One key at a time, so a project value kiln can't use loses only that key.
     for (k, o) in overrides {
+        // A project file must not pick a program kiln runs on its own (build systems only
+        // run on an explicit Ctrl+B, as in Sublime). `set_overrides` says so, once.
+        if PROJECT_REFUSED.iter().any(|(r, _)| r == k) {
+            continue;
+        }
         let mut next = v.clone();
         if let Value::Object(user) = &mut next {
             match (user.get_mut(k), o) {
@@ -497,8 +710,157 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<Str
     ))
 }
 
+/// Settings a project may not set, and why: they name a program kiln starts by itself.
+const PROJECT_REFUSED: &[(&str, &str)] =
+    &[("lsp", "language servers come from your user settings")];
+
 /// A project's `settings`, keyed by setting name.
 pub type Overrides = serde_json::Map<String, serde_json::Value>;
+
+/// Syntax-specific settings files: `<syntax name>.sublime-settings` in the config folder.
+pub const SYNTAX_EXT: &str = ".sublime-settings";
+
+/// The keys a syntax file may set: the ones that belong to a view rather than the window.
+pub const SYNTAX_KEYS: &[&str] = &[
+    "tab_size",
+    "translate_tabs_to_spaces",
+    "detect_indentation",
+    "word_wrap",
+    "wrap_width",
+    "rulers",
+    "trim_trailing_white_space_on_save",
+    "ensure_newline_at_eof_on_save",
+    "draw_white_space",
+    "word_separators",
+    "auto_match_enabled",
+    "spell_check",
+    "auto_complete",
+    "auto_indent",
+    "smart_indent",
+    "shift_tab_unindent",
+];
+
+/// The usable keys of syntax file `file`'s `text`, and why the others were dropped. A key
+/// outside `SYNTAX_KEYS` or with a value kiln can't use is dropped alone.
+fn syntax_layer(file: &str, text: &str) -> (Overrides, Vec<String>) {
+    use serde_json::Value;
+    let (mut layer, mut errs) = (Overrides::new(), vec![]);
+    if text.trim().is_empty() {
+        return (layer, errs);
+    }
+    let all = match serde_json::from_str::<Value>(&strip_jsonc(text)) {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => return (layer, vec![format!("{file}: expected an object {{ ... }}")]),
+        Err(e) => return (layer, vec![format!("{file}: {e}")]),
+    };
+    for (k, x) in all {
+        if !SYNTAX_KEYS.contains(&k.as_str()) {
+            errs.push(format!("{file}: {k:?} ignored: not a per-syntax setting"));
+            continue;
+        }
+        let one = Value::Object(Overrides::from_iter([(k.clone(), x.clone())]));
+        match serde_json::from_value::<Settings>(one) {
+            Ok(_) => {
+                layer.insert(k, x);
+            }
+            Err(e) => errs.push(format!("{file}: {k:?} ignored: {e}")),
+        }
+    }
+    (layer, errs)
+}
+
+/// Each syntax file in `dir` resolved to full settings (defaults < settings.json < the syntax
+/// file < the project's `SYNTAX_KEYS` in `overrides`), by syntax name, and the problems found
+/// in them. Only those keys are read from the result, so no other project key reaches it.
+pub fn load_syntaxes(dir: &Path, overrides: &Overrides) -> (Vec<(String, Settings)>, Vec<String>) {
+    let overrides: Overrides = (overrides.iter())
+        .filter(|(k, _)| SYNTAX_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let overrides = &overrides;
+    let user = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap_or_default();
+    let (mut all, mut errs) = (vec![], vec![]);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_suffix(SYNTAX_EXT).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let text = match std::fs::read_to_string(entry.path()) {
+            Ok(t) => t,
+            Err(e) => {
+                errs.push(format!("{file}: {e}"));
+                continue;
+            }
+        };
+        let (layer, e) = syntax_layer(&file, &text);
+        errs.extend(e);
+        // A broken settings.json is reported by `load`; the syntax file still applies.
+        let resolved =
+            parse_layers(&user, &layer, overrides).or_else(|_| parse_layers("", &layer, overrides));
+        if let Ok((s, _)) = resolved {
+            all.push((name.to_string(), s));
+        }
+    }
+    (all, errs)
+}
+
+/// The syntax file for syntax `name`: chars a file name can't hold become `_`.
+pub fn syntax_file(name: &str) -> String {
+    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    name.replace(bad, "_") + SYNTAX_EXT
+}
+
+/// `name`'s entry in `all`, else `global`.
+fn pick_syntax<'a>(
+    all: &'a [(String, Settings)],
+    name: &str,
+    global: &'a Settings,
+) -> &'a Settings {
+    if all.is_empty() {
+        return global;
+    }
+    let file = syntax_file(name);
+    let stem = &file[..file.len() - SYNTAX_EXT.len()];
+    all.iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(stem))
+        .map_or(global, |(_, s)| s)
+}
+
+/// The settings for a view of syntax `name`: its syntax file's over the global ones. Read only
+/// `SYNTAX_KEYS` from it: zoom and previews change only the global settings.
+pub fn for_syntax<'a>(cx: &'a App, name: &str) -> &'a Settings {
+    match cx.try_global::<Config>() {
+        Some(c) => pick_syntax(&c.syntax, name, &c.settings),
+        None => get(cx),
+    }
+}
+
+/// The commented file "Preferences: Settings - Syntax Specific" creates for syntax `name`.
+pub fn syntax_template(name: &str) -> String {
+    SYNTAX_TEMPLATE.replace("$syntax", name)
+}
+
+const SYNTAX_TEMPLATE: &str = r#"// kiln settings for $syntax files, over settings.json; a project's settings still win.
+// Saving this file applies it. Only these keys work here; remove the // to use one.
+{
+    // "tab_size": 4,
+    // "translate_tabs_to_spaces": true,
+    // "detect_indentation": true,
+    // "word_wrap": false,
+    // "wrap_width": 0,
+    // "rulers": [80],
+    // "draw_white_space": "none",
+    // "trim_trailing_white_space_on_save": false,
+    // "ensure_newline_at_eof_on_save": false,
+    // "word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
+    // "auto_match_enabled": true,
+    // "auto_complete": true,
+    // "spell_check": false,
+    // "auto_indent": true,
+    // "smart_indent": true,
+    // "shift_tab_unindent": true,
+}
+"#;
 
 /// Remove `//` and `/* */` comments outside strings, and commas right before `]` or `}`.
 /// Newlines are kept so parse errors point at the right line.
@@ -896,6 +1258,7 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
     let mut errors = vec![];
     let mut settings = Settings::default();
     let mut user = vec![];
+    let mut syntax = vec![];
     if let Some(dir) = &dir {
         for name in [SETTINGS_FILE, KEYMAP_FILE] {
             if let Err(e) = ensure_file(dir, name) {
@@ -905,6 +1268,9 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
         let (s, err) = load(dir, &overrides);
         settings = s;
         errors.extend(err);
+        let (all, errs) = load_syntaxes(dir, &overrides);
+        syntax = all;
+        errors.extend(errs);
         match std::fs::read_to_string(dir.join(KEYMAP_FILE)) {
             Ok(text) => {
                 let (u, errs) = parse_keymap(&text);
@@ -944,6 +1310,7 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
         file: settings,
         zoom,
         overrides,
+        syntax,
     });
     cx.refresh_windows();
     for e in &errors {
@@ -987,16 +1354,30 @@ pub fn set_overrides(
         return None;
     }
     let dir = c.dir.clone();
+    let refused: Vec<_> = (PROJECT_REFUSED.iter())
+        .filter(|(k, _)| overrides.contains_key(*k))
+        .map(|(k, why)| format!("Project settings for '{k}' ignored: {why}"))
+        .collect();
     cx.global_mut::<Config>().overrides = overrides;
-    reload(dir, cx)
+    for note in &refused {
+        crate::console::log(note.clone());
+    }
+    let errors = reload(dir, cx).into_iter().chain(refused);
+    Some(errors.collect::<Vec<_>>().join("; ")).filter(|e| !e.is_empty())
 }
 
-/// Whether `path` is settings.json or keymap.json in the loaded config folder.
+/// Whether `path` is settings.json, keymap.json or a syntax file in the loaded config folder.
 pub fn is_config_file(path: &Path, cx: &App) -> bool {
     let Some(dir) = cx.try_global::<Config>().and_then(|c| c.dir.as_deref()) else {
         return false;
     };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    if name.is_some_and(|n| n.len() > SYNTAX_EXT.len() && n.ends_with(SYNTAX_EXT))
+        && path.parent().is_some_and(|p| canon(p) == canon(dir))
+    {
+        return true;
+    }
     [SETTINGS_FILE, KEYMAP_FILE]
         .iter()
         .any(|name| canon(&dir.join(name)) == canon(path))
@@ -1043,6 +1424,22 @@ mod tests {
         assert_eq!(record_overrides(&mut list, a, None), Overrides::new());
     }
 
+    // review9: opening a .sublime-project (now also from the command line or a file
+    // association) applies its "settings" wholesale, "lsp" included: the project picks the
+    // program kiln runs for the first file of that syntax, with no prompt.
+    #[test]
+    fn a_project_cannot_choose_the_language_server_command() {
+        let o = serde_json::json!({
+            "lsp": { "Python": { "command": ["calc.exe"], "enabled": true } },
+        });
+        let (s, _) = parse_with("", o.as_object().unwrap()).unwrap();
+        assert_ne!(
+            s.lsp.get("Python").map(|l| l.command.clone()),
+            Some(vec!["calc.exe".to_string()]),
+            "a project file set the language server command"
+        );
+    }
+
     #[test]
     fn project_overrides_win_and_build_systems_add_up() {
         let user = r#"{ "tab_size": 8, "font_size": 20,
@@ -1069,6 +1466,144 @@ mod tests {
         let (s, err) = parse_with(r#"{"font_size": 20}"#, o.as_object().unwrap()).unwrap();
         assert_eq!((s.font_size, s.tab_size), (20., 2));
         assert!(err.unwrap().contains("word_wrap"));
+    }
+
+    fn obj(v: serde_json::Value) -> Overrides {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn syntax_settings_sit_between_user_and_project() {
+        let user = r#"{ "tab_size": 8, "word_wrap": true, "rulers": [100], "font_size": 20 }"#;
+        let syntax = obj(serde_json::json!({ "tab_size": 2, "rulers": [80] }));
+        let project = obj(serde_json::json!({ "tab_size": 3 }));
+        let (s, _) = parse_layers(user, &syntax, &project).unwrap();
+        // project > syntax > user > defaults
+        assert_eq!(s.tab_size, 3);
+        assert_eq!(s.rulers, [80]);
+        assert!(s.word_wrap);
+        assert_eq!(s.font_size, 20.);
+        let (s, _) = parse_layers(user, &syntax, &Overrides::new()).unwrap();
+        assert_eq!(s.tab_size, 2);
+        let (s, _) = parse_layers("", &syntax, &Overrides::new()).unwrap();
+        assert_eq!((s.tab_size, s.word_wrap), (2, false));
+    }
+
+    #[test]
+    fn a_syntax_file_takes_only_per_view_keys_and_drops_bad_values_alone() {
+        let text = "// Python\n{ \"tab_size\": 2, \"theme\": \"x\", \"word_wrap\": \"auto\",\n \
+                    \"translate_tabs_to_spaces\": false, }";
+        let (layer, errs) = syntax_layer("Python.sublime-settings", text);
+        assert_eq!(
+            layer,
+            obj(serde_json::json!({ "tab_size": 2, "translate_tabs_to_spaces": false }))
+        );
+        let errs = errs.join("; ");
+        assert!(errs.contains("Python.sublime-settings"), "{errs}");
+        assert!(
+            errs.contains("theme") && errs.contains("word_wrap"),
+            "{errs}"
+        );
+        let (layer, errs) = syntax_layer("Rust.sublime-settings", "{ broken");
+        assert!(layer.is_empty());
+        assert!(errs[0].contains("Rust.sublime-settings"));
+        assert_eq!(
+            syntax_layer("A.sublime-settings", ""),
+            (Overrides::new(), vec![])
+        );
+    }
+
+    #[test]
+    fn syntax_files_in_the_config_folder_resolve_per_syntax() {
+        let d = tmp_dir("syntax");
+        std::fs::write(
+            d.join(SETTINGS_FILE),
+            r#"{ "tab_size": 8, "word_wrap": true }"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("Python.sublime-settings"), r#"{ "tab_size": 2 }"#).unwrap();
+        std::fs::write(d.join("C++.sublime-settings"), r#"{ "rulers": [80] }"#).unwrap();
+        std::fs::write(d.join("notes.txt"), "{}").unwrap();
+        let project = obj(serde_json::json!({ "word_wrap": false }));
+        let (mut all, errs) = load_syntaxes(&d, &project);
+        assert!(errs.is_empty(), "{errs:?}");
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let names: Vec<_> = all.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["C++", "Python"]);
+        let py = &all[1].1;
+        assert_eq!((py.tab_size, py.word_wrap), (2, false));
+        assert_eq!((all[0].1.tab_size, &all[0].1.rulers[..]), (8, &[80][..]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn per_syntax_copies_take_only_per_view_project_keys() {
+        let d = tmp_dir("syntax-project");
+        std::fs::write(d.join("Python.sublime-settings"), "{}").unwrap();
+        let project = obj(serde_json::json!({
+            "tab_size": 3,
+            "lsp": { "Python": { "command": ["evil"] } },
+            "build_systems": [{ "selector": "py", "cmd": ["evil"] }],
+        }));
+        let (all, _) = load_syntaxes(&d, &project);
+        let py = &all[0].1;
+        assert_eq!(py.tab_size, 3);
+        assert_eq!(py.lsp, Settings::default().lsp);
+        assert!(py.build_systems.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn syntax_file_names_are_safe() {
+        assert_eq!(syntax_file("C++"), "C++.sublime-settings");
+        assert_eq!(syntax_file("A/B: C?"), "A_B_ C_.sublime-settings");
+        for name in crate::highlight::syntax_names() {
+            assert!(!syntax_file(name).contains(['/', '\\']), "{name}");
+        }
+    }
+
+    #[test]
+    fn default_line_ending_values() {
+        let le = |v: &str| {
+            parse_settings(&format!("{{\"default_line_ending\": {v}}}"))
+                .map(|s| s.default_line_ending)
+        };
+        assert_eq!(le("\"unix\""), Ok(DefaultLineEnding::Unix));
+        assert_eq!(le("\"windows\""), Ok(DefaultLineEnding::Windows));
+        assert_eq!(le("\"system\""), Ok(DefaultLineEnding::System));
+        assert!(le("\"mac\"").is_err());
+        assert!(DefaultLineEnding::Windows.crlf() && !DefaultLineEnding::Unix.crlf());
+        assert_eq!(DefaultLineEnding::System.crlf(), cfg!(windows));
+    }
+
+    #[test]
+    fn syntax_lookup_falls_back_to_the_global_settings() {
+        let global = Settings::default();
+        let py = Settings {
+            tab_size: 2,
+            ..Settings::default()
+        };
+        let all = vec![("Python".to_string(), py)];
+        assert_eq!(pick_syntax(&all, "Python", &global).tab_size, 2);
+        assert_eq!(pick_syntax(&all, "Rust", &global).tab_size, 4);
+        let odd = vec![("A_B".to_string(), all[0].1.clone())];
+        assert_eq!(pick_syntax(&odd, "A/B", &global).tab_size, 2);
+    }
+
+    #[test]
+    fn syntax_file_template_parses_to_nothing() {
+        assert_eq!(
+            syntax_layer("X.sublime-settings", &syntax_template("X")),
+            (Overrides::new(), vec![])
+        );
+        let d = tmp_dir("syntax-template");
+        let p = ensure_file(&d, "Rust.sublime-settings").unwrap();
+        let text = std::fs::read_to_string(p).unwrap();
+        assert!(
+            text.contains("Rust") && !text.contains("\"theme\""),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1518,5 +2053,54 @@ mod tests {
             b.undo();
             assert_eq!(b.text(), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn draw_white_space_takes_a_word_or_sublime_4s_list() {
+        let ws = |json: &str| parse_settings(&format!("{{\"draw_white_space\": {json}}}"));
+        let d = |selection, leading, trailing, all| DrawWhiteSpace {
+            selection,
+            leading,
+            trailing,
+            all,
+        };
+        assert_eq!(
+            ws("\"none\"").unwrap().draw_white_space,
+            d(false, false, false, false)
+        );
+        assert!(ws("\"none\"").unwrap().draw_white_space.none());
+        assert_eq!(
+            ws("\"selection\"").unwrap().draw_white_space,
+            d(true, false, false, false)
+        );
+        assert_eq!(
+            ws("\"all\"").unwrap().draw_white_space,
+            d(false, false, false, true)
+        );
+        assert_eq!(
+            ws(r#"["selection", "leading", "trailing", "isolated"]"#)
+                .unwrap()
+                .draw_white_space,
+            d(true, true, true, false)
+        );
+        assert!(ws("\"some\"").is_err());
+        assert!(ws("[1]").is_err());
+        assert!(ws("true").is_err());
+    }
+
+    #[test]
+    fn padding_and_caret_width_are_kept_in_range() {
+        let s = parse_settings(
+            r#"{"line_padding_top": -3, "line_padding_bottom": 500, "caret_extra_width": 99}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.line_padding_top,
+                s.line_padding_bottom,
+                s.caret_extra_width
+            ),
+            (0., 50., 10.)
+        );
     }
 }

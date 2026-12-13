@@ -149,11 +149,13 @@ fn first_line(out: &[u8]) -> String {
         .to_string()
 }
 
-/// A `git` command in `dir` that opens no console window and takes no optional locks, so a
-/// background status never blocks the user's own git commands.
+/// A `git` command in `dir` that opens no console window, takes no optional locks (so a
+/// background status never blocks the user's own git commands) and runs no fsmonitor hook.
 pub fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
+    // A repo's core.fsmonitor names a program git would run for a mere status.
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null());

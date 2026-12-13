@@ -80,6 +80,8 @@ actions!(
         SelectLine,
         Indent,
         Outdent,
+        /// Shift+Tab: unindent, or with `shift_tab_unindent` off maybe insert a tab.
+        ShiftTab,
         SplitIntoLines,
         JoinLines,
         ToggleComment,
@@ -203,7 +205,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-delete", DeleteWordRight, c),
         K::new("ctrl-enter", InsertLineAfter, c),
         K::new("ctrl-shift-enter", InsertLineBefore, c),
-        K::new("shift-tab", Outdent, c),
+        K::new("shift-tab", ShiftTab, c),
         K::new("ctrl-k ctrl-k", DeleteToLineEnd, c),
         K::new("ctrl-k ctrl-backspace", DeleteToLineStart, c),
         K::new("ctrl-k ctrl-u", UpperCase, c),
@@ -503,6 +505,70 @@ fn expand_line(b: &Buffer, line: usize, tab: usize, window: Range<usize>) -> Dis
         return expand_from(chars, tab, window, (c - s, byte, c - s));
     }
     expand_cols(line_chars(b, line), tab, window)
+}
+
+/// The spaces and tabs `mode` marks on the row of `line` covering chars `row` (`dl` drawn from
+/// it), as (line char, is a tab). Only drawn chars are looked at, so a long line costs a window.
+fn row_white_space(
+    b: &Buffer,
+    line: usize,
+    row: Range<usize>,
+    dl: &DisplayLine,
+    sels: &[Selection],
+    mode: crate::settings::DrawWhiteSpace,
+) -> Vec<(usize, bool)> {
+    let (ls, le) = (b.line_start(line), b.line_end(line));
+    let blank = |c: &char| *c == ' ' || *c == '\t';
+    let lead_end = match mode.leading {
+        true => b
+            .rope()
+            .chars_at(ls)
+            .take(le - ls)
+            .take_while(blank)
+            .count(),
+        false => 0,
+    };
+    let trail_start = match mode.trailing {
+        true => {
+            le - ls
+                - b.rope()
+                    .chars_at(le)
+                    .reversed()
+                    .take(le - ls)
+                    .take_while(blank)
+                    .count()
+        }
+        false => usize::MAX,
+    };
+    let sels: Vec<Range<usize>> = (sels.iter().map(|s| s.range()))
+        .filter(|r| mode.selection && r.start < le && r.end > ls)
+        .map(|r| r.start.max(ls) - ls..r.end.min(le) - ls)
+        .collect();
+    let drawn = dl.drawn();
+    let (lo, hi) = (drawn.start.max(row.start - ls), drawn.end.min(row.end - ls));
+    let chars = (b
+        .rope()
+        .chars_at(ls + lo)
+        .take(hi.saturating_sub(lo))
+        .enumerate())
+    .map(|(i, c)| (lo + i, c));
+    crate::display::white_space_marks(chars, lead_end, trail_start, &sels, mode)
+}
+
+/// Furthest the view scrolls down, in px: the last row at the top, or with `past_end` off, at
+/// the bottom of a `view_h` px view.
+fn scroll_max(rows: usize, lh: f32, view_h: f32, past_end: bool) -> f32 {
+    if past_end {
+        lh * rows.saturating_sub(1) as f32
+    } else {
+        (lh * rows as f32 - view_h).max(0.)
+    }
+}
+
+/// Whether `save_on_focus_lost` saves a tab that lost focus: it must be `enabled`, have a
+/// file that is still `on_disk`, and unsaved changes.
+pub(crate) fn saves_on_blur(enabled: bool, has_path: bool, dirty: bool, on_disk: bool) -> bool {
+    enabled && has_path && dirty && on_disk
 }
 
 /// The end of the last line not folded away: where a move past the last row stops.
@@ -816,9 +882,14 @@ impl Editor {
             Some(p) => {
                 let mut b = Buffer::default();
                 b.path = Some(p);
+                b.crlf = crate::settings::get(cx).default_line_ending.crlf();
                 b
             }
-            None => Buffer::default(),
+            None => {
+                let mut b = Buffer::default();
+                b.crlf = crate::settings::get(cx).default_line_ending.crlf();
+                b
+            }
         };
         let mut ed = Self::with_buffer(buffer, cx);
         ed.status = status;
@@ -899,16 +970,28 @@ impl Editor {
         ed
     }
 
+    /// Copy the settings buffer edits read into the buffer; new word separators re-index words.
+    fn sync_prefs(&mut self, cx: &mut Context<Self>) {
+        let s = self.view_prefs(cx);
+        self.buffer.prefs.auto_match = s.auto_match_enabled;
+        self.buffer.prefs.auto_indent = s.auto_indent;
+        self.buffer.prefs.smart_indent = s.smart_indent;
+        if self.buffer.prefs.words.src() != s.word_separators {
+            self.buffer.prefs.words = crate::buffer::WordSeps::new(&s.word_separators);
+            self.index_words(false, cx);
+        }
+    }
+
     /// Rebuild the word index off the UI thread, after `INDEX_DELAY` if `debounce`.
     fn index_words(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.words_version = self.buffer.version();
-        let rope = self.buffer.rope().clone();
+        let (rope, seps) = (self.buffer.rope().clone(), self.buffer.prefs.words.clone());
         self.words_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(INDEX_DELAY).await;
             }
             let words = cx
-                .background_spawn(async move { WordIndex::from_rope(&rope) })
+                .background_spawn(async move { WordIndex::from_rope(&rope, &seps) })
                 .await;
             this.update(cx, |ed, _| ed.words = Arc::new(words)).ok();
         }));
@@ -1025,7 +1108,7 @@ impl Editor {
             .saturating_sub(PREFIX_SCAN)
             .max(b.line_start(b.line_of(head)));
         let before = b.slice(from..head);
-        let (col, prefix) = prefix_at(&before, usize::MAX);
+        let (col, prefix) = prefix_at(&before, usize::MAX, &b.prefs.words);
         let single = b.sel.is_empty() && b.selections().len() == 1;
         if !should_open(prefix.chars().count(), manual, single) {
             self.completion = None;
@@ -1122,7 +1205,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.end_snippet();
-        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        let unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         let name = (self.path().and_then(|p| p.file_name()))
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let mut s = None;
@@ -1176,7 +1259,7 @@ impl Editor {
         if let Some((s, ranges)) = crate::snippets::trigger_at(&self.buffer, &snips) {
             return self.expand_snippet(&s.content, ranges, false, cx);
         }
-        let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        let unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         self.act(cx, |b| b.insert(&unit))
     }
 
@@ -1193,14 +1276,14 @@ impl Editor {
 
     fn wrapping(&self, cx: &App) -> bool {
         self.wrap_on
-            .unwrap_or_else(|| crate::settings::get(cx).word_wrap)
+            .unwrap_or_else(|| self.view_prefs(cx).word_wrap)
     }
 
     // ---- Spell check (logic in spell.rs) ----
 
     fn spell_enabled(&self, cx: &App) -> bool {
         self.spell_on
-            .unwrap_or_else(|| crate::settings::get(cx).spell_check)
+            .unwrap_or_else(|| self.view_prefs(cx).spell_check)
     }
 
     fn spell_mode(&self) -> crate::spell::Mode {
@@ -1345,7 +1428,7 @@ impl Editor {
     /// Change the folds with `f`, which returns the lowest header it folded or unfolded,
     /// keeping the top line of the view in place.
     fn refold(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self) -> Option<usize>) {
-        self.tab = self.buffer.indent_style(crate::settings::get(cx)).1;
+        self.tab = self.buffer.indent_style(self.view_prefs(cx)).1;
         self.sync_edits();
         if self.folds.is_empty() {
             self.folds.set_lines(self.buffer.len_lines());
@@ -1668,6 +1751,12 @@ impl Editor {
         self.highlighter.forced_syntax()
     }
 
+    /// Settings for this view: its syntax file's over the global ones. Read only the per-view
+    /// keys (`settings::SYNTAX_KEYS`) from it.
+    fn view_prefs<'a>(&self, cx: &'a App) -> &'a crate::settings::Settings {
+        crate::settings::for_syntax(cx, self.highlighter.syntax_name())
+    }
+
     pub fn syntax_name(&self) -> &'static str {
         self.highlighter.syntax_name()
     }
@@ -1690,7 +1779,7 @@ impl Editor {
             image.path = scratch.path.unwrap_or_else(|| image.path.clone());
             return cx.notify();
         }
-        self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
+        self.buffer.indent_unit = self.buffer.indent_unit_for(self.view_prefs(cx));
         self.buffer.tracked(f);
         self.sync_snippet();
         self.marked = None;
@@ -1751,7 +1840,7 @@ impl Editor {
     ) {
         self.wrap_on = wrap;
         self.pending_top = top;
-        let (b, tab) = (&self.buffer, crate::settings::get(cx).tab_size);
+        let (b, tab) = (&self.buffer, self.view_prefs(cx).tab_size);
         self.tab = tab;
         self.folds.set_lines(b.len_lines());
         let regions = headers
@@ -1798,6 +1887,7 @@ impl Editor {
             lh,
             view_h: l.height,
             mini_h: l.height,
+            past_end: crate::settings::get(cx).scroll_past_end,
         };
         let y = self.line_space_y(lh);
         let lines = m.visible_lines(y);
@@ -1829,7 +1919,9 @@ impl Editor {
             let k = (to / lh).floor().max(0.);
             let line = (ed.folds.nth_visible(k as usize)).min(ed.buffer.len_lines() - 1);
             let to = ed.y_for_row((line, 0), to - k * lh, lh);
-            let max = lh * ed.total_rows().saturating_sub(1) as f32;
+            let view_h = ed.layout.as_ref().map_or(0., |l| l.height);
+            let past_end = crate::settings::get(cx).scroll_past_end;
+            let max = scroll_max(ed.total_rows(), lh, view_h, past_end);
             ed.scroll.pixels(ed.scroll.y - to, max);
             cx.notify();
         };
@@ -2080,7 +2172,9 @@ impl Editor {
         };
         // The end of the file in the line height the text is drawn with, not the window default.
         let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
-        let max = (drawn_lh * self.total_rows().saturating_sub(1) as f32) / px(1.);
+        let view_h = self.layout.as_ref().map_or(0., |l| l.height);
+        let past_end = crate::settings::get(cx).scroll_past_end;
+        let max = scroll_max(self.total_rows(), drawn_lh / px(1.), view_h, past_end);
         // max_x is 0 while wrapping: nothing to scroll sideways.
         let max_x = self.layout.as_ref().map_or(0., |l| l.max_x);
         // Fractional line deltas come from hi-res wheels and touchpads: already smooth.
@@ -2101,13 +2195,25 @@ impl Editor {
         cx.notify();
     }
 
+    /// `copy_with_empty_selection` off and nothing selected: copy and cut do nothing.
+    fn copy_skipped(&self, cx: &App) -> bool {
+        !crate::settings::get(cx).copy_with_empty_selection
+            && self.buffer.selections().iter().all(|s| s.is_empty())
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_skipped(cx) {
+            return;
+        }
         let text = self.buffer.copy_text();
         crate::commands2::remember_clip(&text, cx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_skipped(cx) {
+            return;
+        }
         let mut text = String::new();
         self.act(cx, |b| text = b.cut());
         crate::commands2::remember_clip(&text, cx);
@@ -2128,6 +2234,20 @@ impl Editor {
         self.tidy_for_save(cx);
         let result = self.buffer.save();
         self.report_save(result, cx);
+    }
+
+    /// `save_on_focus_lost`: save a changed file that is still on disk; never asks for a path.
+    pub(crate) fn save_on_blur(&mut self, cx: &mut Context<Self>) {
+        let path = self.buffer.path.as_deref();
+        let on_disk = path.is_some_and(Path::exists);
+        let enabled = crate::settings::get(cx).save_on_focus_lost;
+        // Not while a dialog asks whether to discard these changes: it took the focus.
+        let enabled = enabled && !crate::workspace::asking();
+        if saves_on_blur(enabled, path.is_some(), self.buffer.dirty, on_disk) {
+            self.tidy_for_save(cx);
+            let result = self.buffer.save();
+            self.report_save(result, cx);
+        }
     }
 
     fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
@@ -2176,7 +2296,7 @@ impl Editor {
     /// Apply the trim / final newline save settings as one undoable edit, keeping selections.
     /// Done on the buffer rather than on the written bytes, so the file and the view agree.
     fn tidy_for_save(&mut self, cx: &App) {
-        let s = crate::settings::get(cx);
+        let s = self.view_prefs(cx);
         let edits = crate::settings::save_edits(
             &self.buffer.rope().to_string(),
             s.trim_trailing_white_space_on_save,
@@ -2244,6 +2364,7 @@ impl Render for Editor {
         if let Some(view) = &self.image {
             return crate::image_view::render(view, &self.focus_handle, self.bare, window, cx);
         }
+        self.sync_prefs(cx);
         // The theme setting changed: recolour (before the minimap reads the old spans).
         if !self.highlighter.theme_is_current() {
             self.reset_highlighter();
@@ -2281,21 +2402,22 @@ impl Render for Editor {
             Some(mode) => format!("{mode}   {status_left}").into(),
             None => status_left,
         };
-        let (spaces, tab_size) = self.buffer.indent_style(font);
-        let server = crate::lsp::status(cx.entity_id(), cx).map_or(String::new(), |s| s + "   ");
-        let branch = (self.buffer.path.as_deref())
-            .and_then(|p| crate::git::label(p, cx))
-            .map_or(String::new(), |b| format!("{b}   "));
-        let status_right = format!(
-            "{branch}{server}{}   {}   {}: {}   {}",
-            self.buffer.line_ending_name(),
-            self.buffer.encoding.name(),
-            if spaces { "Spaces" } else { "Tab Size" },
-            tab_size,
-            self.highlighter.syntax_name(),
-        );
+        let (spaces, tab_size) = self.buffer.indent_style(self.view_prefs(cx));
+        let server = crate::lsp::status(cx.entity_id(), cx);
+        let branch = (self.buffer.path.as_deref()).and_then(|p| crate::git::label(p, cx));
+        let indent = format!("{}: {tab_size}", if spaces { "Spaces" } else { "Tab Size" });
+        let status_right = status_right(&[
+            branch.as_deref(),
+            server.as_deref(),
+            font.show_line_endings
+                .then(|| self.buffer.line_ending_name()),
+            font.show_encoding.then(|| self.buffer.encoding.name()),
+            Some(&indent),
+            Some(self.highlighter.syntax_name()),
+        ]);
 
-        let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
+        let (family, size) = (font.font_family.clone(), font.font_size);
+        let lh = font.line_height + font.line_padding_top + font.line_padding_bottom;
         let el = div()
             .key_context("Editor")
             .relative()
@@ -2319,6 +2441,17 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Outdent, _, cx| {
                 if !this.snippet_step(false, cx) {
                     this.act(cx, Buffer::outdent)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShiftTab, _, cx| {
+                if this.snippet_step(false, cx) {
+                } else if this.view_prefs(cx).shift_tab_unindent
+                    || this.buffer.shift_tab_unindents()
+                {
+                    this.act(cx, Buffer::outdent)
+                } else {
+                    let unit = this.buffer.indent_unit_for(this.view_prefs(cx));
+                    this.act(cx, |b| b.insert(&unit))
                 }
             }))
             .on_action(
@@ -2551,7 +2684,7 @@ impl Render for Editor {
                 this.jump(cx, |b| b.goto_bookmark(false))
             }))
             .on_action(cx.listener(|this, _: &WrapParagraphAtRuler, _, cx| {
-                let width = crate::commands2::wrap_paragraph_width(crate::settings::get(cx));
+                let width = crate::commands2::wrap_paragraph_width(this.view_prefs(cx));
                 this.act(cx, |b| b.wrap_paragraph(width))
             }))
             .on_action(
@@ -2729,7 +2862,9 @@ impl EntityInputHandler for Editor {
             }
             // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
             let was_open = open.is_some();
-            if is_word_text(&text) && (was_open || crate::settings::get(cx).auto_complete) {
+            if is_word_text(&text, &self.buffer.prefs.words)
+                && (was_open || self.view_prefs(cx).auto_complete)
+            {
                 self.completion = open;
                 self.request_completions(was_open, cx);
             }
@@ -2840,6 +2975,8 @@ struct Prepaint {
     /// Completion popup box and its rows, over everything else.
     popup: Vec<gpui::PaintQuad>,
     popup_lines: Vec<(Point<Pixels>, ShapedLine)>,
+    /// `line_padding_top` / `_bottom`: how far text sits below the middle of its row.
+    text_dy: Pixels,
 }
 
 fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
@@ -2962,22 +3099,34 @@ impl Element for TextArea {
                 None,
             )
             .width;
-        // Line numbers, then the fold arrow column, then a gap.
-        let gutter_w = digit_w + px(40.);
+        let prefs = crate::settings::get(cx);
+        let view = crate::settings::for_syntax(cx, self.editor.read(cx).syntax_name());
+        let (gutter_on, numbers_on) = (prefs.gutter, prefs.gutter && prefs.line_numbers);
+        // Line numbers, then the fold arrow column, then a gap; with no gutter, a margin.
+        let gutter_w = match (gutter_on, numbers_on) {
+            (false, _) => px(6.),
+            (true, false) => px(36.),
+            (true, true) => digit_w + px(40.),
+        };
         let text_x = bounds.left() + gutter_w;
-        let fold_x = text_x - px(24.);
+        // No fold column without a gutter, so clicks there can't fold.
+        let fold_x = if gutter_on { text_x - px(24.) } else { text_x };
+        // Line padding: text sits `text_dy` below the middle of its taller row.
+        let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
+        let caret_w = px(1. + prefs.caret_extra_width);
+        let (match_brackets, match_selection) = (prefs.match_brackets, prefs.match_selection);
+        let white_space = view.draw_white_space;
+        let past_end = prefs.scroll_past_end;
         let space_w = digit_w / digits as f32;
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
-        let tab_size = (self.editor.read(cx).buffer)
-            .indent_style(crate::settings::get(cx))
-            .1;
+        let tab_size = (self.editor.read(cx).buffer).indent_style(view).1;
         let want_wrap = self.editor.read(cx).wrapping(cx);
         // One column spare for the caret after a full row.
         let wrap_cols = crate::commands2::wrap_cols(
             ((text_w / cw).floor() as usize).saturating_sub(1).max(1),
-            crate::settings::get(cx).wrap_width,
+            view.wrap_width,
         );
         let focused = self.editor.read(cx).focus_handle.is_focused(window);
         let (rows, shown, spans, mx, first_row, misspelled) = self.editor.update(cx, |ed, cx| {
@@ -3017,7 +3166,7 @@ impl Element for TextArea {
                 ed.scroll.set_y(y);
             }
             let total_rows = ed.total_rows();
-            let max = lh_f * total_rows.saturating_sub(1) as f32;
+            let max = scroll_max(total_rows, lh_f, bounds.size.height / px(1.), past_end);
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
             let reveal = ed.autoscroll.take();
             if let Some(kind) = reveal {
@@ -3126,7 +3275,7 @@ impl Element for TextArea {
         let sels = b.selections();
         // The bracket at a lone caret and its partner get underlined.
         let pair: Vec<usize> = match sels.as_slice() {
-            [s] if s.is_empty() => crate::brackets::matching(b.rope(), s.head)
+            [s] if s.is_empty() && match_brackets => crate::brackets::matching(b.rope(), s.head)
                 .map(|(a, z)| vec![a, z])
                 .unwrap_or_default(),
             _ => vec![],
@@ -3141,7 +3290,7 @@ impl Element for TextArea {
             })
             .collect();
         // Outline other occurrences of the word at the caret or selection, in view only.
-        let word = b.highlight_word();
+        let word = match_selection.then(|| b.highlight_word()).flatten();
         let primary = b.sel.range();
         let occurrence = themed(|s| s.selection_border.or(s.selection), SELECTION);
         // Indent guides; blank lines look a bounded distance for their neighbours' indents,
@@ -3169,16 +3318,19 @@ impl Element for TextArea {
             )
         };
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
+        let (draw_ws, ws_color) = (!white_space.none(), guide);
         // Rulers, full height behind the text; the text mask clips any scrolled into the gutter.
-        let rulers: Vec<_> = (crate::settings::get(cx).rulers.iter())
-            .map(|&col| {
-                let x = text_x + px(col as f32 * cw - scroll_x);
-                fill(
-                    Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
-                    guide,
-                )
-            })
-            .collect();
+        let rulers: Vec<_> = (crate::settings::for_syntax(cx, self.editor.read(cx).syntax_name())
+            .rulers
+            .iter())
+        .map(|&col| {
+            let x = text_x + px(col as f32 * cw - scroll_x);
+            fill(
+                Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                guide,
+            )
+        })
+        .collect();
         let hunks = ed.hunks.clone();
         // LSP diagnostics as (chars, colour); an empty range still marks one char.
         // Built only with diagnostics: it scans the text, which a 100 MB file can't afford per frame.
@@ -3203,6 +3355,7 @@ impl Element for TextArea {
             carets: vec![],
             popup: vec![],
             popup_lines: vec![],
+            text_dy,
         };
         out.quads.extend(rulers);
         // Top-left of the primary caret's cell, for the completion popup.
@@ -3260,7 +3413,7 @@ impl Element for TextArea {
                 ));
             }
 
-            if r == 0 {
+            if r == 0 && gutter_on {
                 let num: SharedString = (line + 1).to_string().into();
                 let color = if line == cur_line {
                     themed(|s| s.foreground, GUTTER_ACTIVE)
@@ -3273,8 +3426,10 @@ impl Element for TextArea {
                     &[run(num.len(), color, window)],
                     None,
                 );
-                out.gutter
-                    .push((point(fold_x - px(2.) - num_shaped.width, y), num_shaped));
+                if numbers_on {
+                    out.gutter
+                        .push((point(fold_x - px(2.) - num_shaped.width, y), num_shaped));
+                }
                 if b.is_bookmarked(line) {
                     out.bg
                         .push(crate::commands2::bookmark_dot(bounds.left(), y, lh));
@@ -3312,7 +3467,7 @@ impl Element for TextArea {
             // Change marks at the gutter's right edge: a bar on every row of a changed line (on a
             // fold header if any folded line changed), a wedge where lines were deleted above.
             let span = folds.at(line).map_or(line + 1, |f| f.end + 1);
-            match crate::diff::mark_for(&hunks, line..span) {
+            match crate::diff::mark_for(&hunks, line..span).filter(|_| gutter_on) {
                 Some(Mark::Deleted) if r == 0 => out.bg.extend((0..4).map(|i| {
                     let h = px(8. - 2. * i as f32);
                     let at = point(text_x - px(5. - i as f32), y - h / 2.);
@@ -3345,7 +3500,7 @@ impl Element for TextArea {
             // match as whole; harmless, the window is wider than the view.
             for h in word
                 .as_deref()
-                .map(|w| word_hits(&dl.text, w))
+                .map(|w| word_hits(&dl.text, w, &b.prefs.words))
                 .unwrap_or_default()
             {
                 let (s, e) = (ls + dl.char_for_byte(h.start), ls + dl.char_for_byte(h.end));
@@ -3377,6 +3532,31 @@ impl Element for TextArea {
                         Bounds::from_corners(point(ox + x0, y), point(ox + x1, y + lh)),
                         themed(|s| s.selection, SELECTION),
                     ));
+                }
+            }
+
+            if draw_ws {
+                let mid = y + lh / 2. + text_dy;
+                for (c, tab) in row_white_space(b, line, rs..re, &dl, &sels, white_space) {
+                    let x0 = ox + shaped.x_for_index(dl.byte_for_char(c));
+                    let x1 = ox + shaped.x_for_index(dl.byte_for_char(c + 1));
+                    if tab {
+                        // An arrow: a shaft and a head.
+                        let shaft = Bounds::from_corners(
+                            point(x0 + px(2.), mid),
+                            point(x1 - px(2.), mid + px(1.)),
+                        );
+                        out.quads.push(fill(shaft, ws_color));
+                        let head =
+                            Bounds::new(point(x1 - px(4.), mid - px(2.)), size(px(2.), px(5.)));
+                        out.quads.push(fill(head, ws_color));
+                    } else {
+                        let dot = Bounds::new(
+                            point((x0 + x1) / 2. - px(1.), mid - px(1.)),
+                            size(px(2.), px(2.)),
+                        );
+                        out.quads.push(fill(dot, ws_color));
+                    }
                 }
             }
 
@@ -3430,7 +3610,7 @@ impl Element for TextArea {
                 for &(_, col) in carets.iter().filter(|c| c.0 == line && on_row(ls + c.1)) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
                     let (w, caret) = (
-                        if block { px(cw) } else { px(2.) },
+                        if block { px(cw) } else { caret_w },
                         themed(|s| s.caret, CARET),
                     );
                     // A see-through block in vintage command mode, so the char shows.
@@ -3551,8 +3731,15 @@ impl Element for TextArea {
                 window.paint_quad(q);
             }
             for (origin, line) in p.gutter.drain(..) {
-                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
-                    .ok();
+                line.paint(
+                    origin + point(px(0.), p.text_dy),
+                    lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
             }
         });
         let text = gpui::ContentMask {
@@ -3563,8 +3750,15 @@ impl Element for TextArea {
                 window.paint_quad(q);
             }
             for (origin, line) in p.lines.drain(..) {
-                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
-                    .ok();
+                line.paint(
+                    origin + point(px(0.), p.text_dy),
+                    lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
             }
             for c in p.carets.drain(..) {
                 window.paint_quad(c);
@@ -3606,6 +3800,7 @@ pub(crate) struct FrameSim {
     pub hunks: Arc<Vec<Hunk>>,
     pub spell: bool,
     pub rulers: Vec<usize>,
+    pub white_space: crate::settings::DrawWhiteSpace,
 }
 
 #[cfg(test)]
@@ -3628,6 +3823,7 @@ impl FrameSim {
             hunks: Arc::default(),
             spell: false,
             rulers: vec![],
+            white_space: Default::default(),
         }
     }
 
@@ -3856,7 +4052,7 @@ impl FrameSim {
             black_box(row_spans);
             for h in word
                 .as_deref()
-                .map(|w| word_hits(&dl.text, w))
+                .map(|w| word_hits(&dl.text, w, &b.prefs.words))
                 .unwrap_or_default()
             {
                 black_box(dl.char_for_byte(h.start));
@@ -3869,6 +4065,11 @@ impl FrameSim {
             }
             for &p in pair.iter().filter(|p| (rs..re).contains(*p)) {
                 black_box(dl.byte_for_char(p - ls));
+            }
+            if !self.white_space.none() {
+                for (c, _) in row_white_space(b, line, rs..re, &dl, &sels, self.white_space) {
+                    black_box((dl.byte_for_char(c), dl.byte_for_char(c + 1)));
+                }
             }
             for &(_, col) in carets.iter().filter(|c| c.0 == line) {
                 black_box(dl.byte_for_char(col));
@@ -3909,9 +4110,53 @@ impl FrameSim {
     }
 }
 
+/// The status bar's right side: each of `items` that is shown, three spaces apart.
+fn status_right(items: &[Option<&str>]) -> String {
+    let shown: Vec<&str> = items
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    shown.join("   ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_right_leaves_out_hidden_items() {
+        let all = [
+            Some("main"),
+            Some("CRLF"),
+            Some("UTF-8"),
+            Some("Spaces: 4"),
+            Some("Rust"),
+        ];
+        assert_eq!(status_right(&all), "main   CRLF   UTF-8   Spaces: 4   Rust");
+        let some = [None, None, Some("UTF-8"), Some("Tab Size: 4"), Some("Rust")];
+        assert_eq!(status_right(&some), "UTF-8   Tab Size: 4   Rust");
+        assert_eq!(status_right(&[None, Some("")]), "");
+    }
+
+    #[test]
+    fn scroll_max_stops_at_the_last_row_top_or_bottom() {
+        assert_eq!(scroll_max(100, 20., 400., true), 1980.);
+        assert_eq!(scroll_max(100, 20., 400., false), 1600.);
+        // Shorter than the view: no scrolling without past_end.
+        assert_eq!(scroll_max(5, 20., 400., false), 0.);
+        assert_eq!(scroll_max(0, 20., 400., true), 0.);
+    }
+
+    #[test]
+    fn save_on_blur_only_saves_changed_files_on_disk() {
+        assert!(saves_on_blur(true, true, true, true));
+        assert!(!saves_on_blur(false, true, true, true), "setting off");
+        assert!(!saves_on_blur(true, false, true, false), "untitled");
+        assert!(!saves_on_blur(true, true, false, true), "nothing to save");
+        assert!(!saves_on_blur(true, true, true, false), "file deleted");
+    }
 
     #[test]
     fn row_counts_match_counting_each_line() {

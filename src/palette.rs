@@ -185,6 +185,9 @@ pub fn humanize(name: &str) -> String {
     match name {
         "workspace::OpenSettings" => return "Preferences: Settings".into(),
         "workspace::OpenKeyBindings" => return "Preferences: Key Bindings".into(),
+        "workspace::OpenSyntaxSettings" => {
+            return "Preferences: Settings \u{2013} Syntax Specific".into();
+        }
         _ => {}
     }
     let mut out = String::new();
@@ -207,6 +210,10 @@ mod tests {
         assert_eq!(
             super::humanize("workspace::OpenSettings"),
             "Preferences: Settings"
+        );
+        assert_eq!(
+            super::humanize("workspace::OpenSyntaxSettings"),
+            "Preferences: Settings \u{2013} Syntax Specific"
         );
     }
 

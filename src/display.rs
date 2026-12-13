@@ -406,7 +406,34 @@ impl RowMap {
     }
 }
 
+/// The spaces and tabs `draw_white_space` marks among `chars` (line char index, char), as
+/// (line char, is a tab): inside `sels` (line char ranges) for "selection", before `lead_end`
+/// for "leading", from `trail_start` on for "trailing", and all of them for "all".
+pub fn white_space_marks(
+    chars: impl Iterator<Item = (usize, char)>,
+    lead_end: usize,
+    trail_start: usize,
+    sels: &[std::ops::Range<usize>],
+    mode: crate::settings::DrawWhiteSpace,
+) -> Vec<(usize, bool)> {
+    chars
+        .filter(|&(i, c)| {
+            (c == ' ' || c == '\t')
+                && (mode.all
+                    || (mode.leading && i < lead_end)
+                    || (mode.trailing && i >= trail_start)
+                    || (mode.selection && sels.iter().any(|r| r.contains(&i))))
+        })
+        .map(|(i, c)| (i, c == '\t'))
+        .collect()
+}
+
 impl DisplayLine {
+    /// The line chars `text` draws.
+    pub fn drawn(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.map.len() - 1
+    }
+
     /// Byte of line char `col` in `text`; chars outside the window clamp to its ends.
     pub fn byte_for_char(&self, col: usize) -> usize {
         col.checked_sub(self.first)
@@ -782,5 +809,60 @@ mod tests {
         let mut m = RowMap::new(3000);
         assert_eq!(m.locate(1_000_000, &mut rows), (0, 1));
         assert_eq!(m.total(|_| unreachable!()), 2);
+    }
+    #[test]
+    fn white_space_marks_follow_the_mode() {
+        use crate::settings::DrawWhiteSpace as D;
+        let line = "  a b\t ";
+        let chars = || line.chars().enumerate();
+        let (lead, trail) = (2, 5);
+        let all = D {
+            all: true,
+            ..D::default()
+        };
+        let marks = |m: D, sels: &[std::ops::Range<usize>]| {
+            white_space_marks(chars(), lead, trail, sels, m)
+        };
+        assert_eq!(
+            marks(all, &[]),
+            [(0, false), (1, false), (3, false), (5, true), (6, false)]
+        );
+        assert!(marks(D::default(), &[0..3, 3..7]).is_empty());
+        let sel = D {
+            selection: true,
+            ..D::default()
+        };
+        assert_eq!(marks(sel, &[1..2, 3..4]), [(1, false), (3, false)]);
+        assert!(marks(sel, &[]).is_empty());
+        let lead_only = D {
+            leading: true,
+            ..D::default()
+        };
+        assert_eq!(marks(lead_only, &[]), [(0, false), (1, false)]);
+        let trail_only = D {
+            trailing: true,
+            ..D::default()
+        };
+        assert_eq!(marks(trail_only, &[]), [(5, true), (6, false)]);
+        let both = D {
+            leading: true,
+            selection: true,
+            ..D::default()
+        };
+        assert_eq!(
+            marks(both, &[3..4, 9..9]),
+            [(0, false), (1, false), (3, false)]
+        );
+        // Only the chars passed in are looked at.
+        let some = white_space_marks(chars().skip(3).take(2), lead, trail, &[], all);
+        assert_eq!(some, [(3, false)]);
+    }
+
+    #[test]
+    fn drawn_is_the_line_chars_a_window_draws() {
+        assert_eq!(expand("ab\tc", 4).drawn(), 0..4);
+        let d = expand_cols("abcdefgh".chars(), 4, 2..5);
+        assert_eq!(d.drawn(), 2..5);
+        assert_eq!(expand("", 4).drawn(), 0..0);
     }
 }

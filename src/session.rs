@@ -52,6 +52,9 @@ pub struct Placement {
     pub w: f32,
     pub h: f32,
     pub maximized: bool,
+    /// Full screen; false in files from before it was stored.
+    #[serde(default)]
+    pub full_screen: bool,
 }
 
 impl Placement {
@@ -845,6 +848,13 @@ mod tests {
     }
 
     #[test]
+    fn placements_from_before_full_screen_was_stored_load() {
+        let p: Placement =
+            serde_json::from_str(r#"{"x":1,"y":2,"w":800,"h":600,"maximized":true}"#).unwrap();
+        assert!(p.maximized && !p.full_screen);
+    }
+
+    #[test]
     fn a_window_goes_back_where_it_was_only_if_a_screen_still_shows_it() {
         let screens = [(0., 0., 1920., 1080.), (1920., 0., 1280., 1024.)];
         let at = |x, y, w, h| Placement {
@@ -853,6 +863,7 @@ mod tests {
             w,
             h,
             maximized: false,
+            full_screen: false,
         };
         assert!(at(100., 100., 800., 600.).fits(&screens));
         // On the second screen.
@@ -875,6 +886,7 @@ mod tests {
                 w: 900.,
                 h: 700.,
                 maximized: true,
+                full_screen: false,
             }),
             ..Default::default()
         };

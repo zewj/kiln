@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
 kiln - a text editor
@@ -23,6 +23,7 @@ Files open in the most recently used kiln window, folders in a new one.
 /// A path as typed, with the 1-based line and column after it, if any.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Location {
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     pub line: Option<usize>,
     pub col: Option<usize>,
@@ -83,20 +84,23 @@ pub fn location(arg: &OsStr) -> Location {
         line: None,
         col: None,
     };
-    let Some(mut rest) = arg.to_str() else {
+    let Some(arg) = arg.to_str() else {
         return loc;
     };
+    // grep's `a.rs:12:` has one colon after the number.
+    let mut rest = arg.strip_suffix(':').unwrap_or(arg);
     let mut nums = vec![];
     while nums.len() < 2 {
         let Some((head, tail)) = rest.rsplit_once(':') else {
             break;
         };
         let drive = head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic();
-        let Ok(n) = tail.parse::<usize>() else { break };
-        if head.is_empty() || drive || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        if head.is_empty() || drive || tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit())
+        {
             break;
         }
-        nums.push(n);
+        // Too big for a line number is still one: it goes to the last line.
+        nums.push(tail.parse::<usize>().unwrap_or(usize::MAX));
         rest = head;
     }
     match nums[..] {
@@ -112,6 +116,7 @@ pub fn location(arg: &OsStr) -> Location {
 /// them where they are opened.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
+    #[serde(with = "wire_path")]
     pub cwd: PathBuf,
     pub paths: Vec<Location>,
     pub new_window: bool,
@@ -123,9 +128,17 @@ pub struct Request {
 
 impl Request {
     pub fn new(args: &Args, cwd: PathBuf, stdin: Option<String>) -> Self {
+        // `C:a.rs` is relative to this process's folder on C:, which the running kiln can't
+        // know: make it absolute here.
+        let paths = (args.paths.iter())
+            .map(|l| match std::path::absolute(&l.path) {
+                Ok(path) if is_drive_relative(&l.path) => Location { path, ..l.clone() },
+                _ => l.clone(),
+            })
+            .collect();
         Self {
             cwd,
-            paths: args.paths.clone(),
+            paths,
             new_window: args.new_window,
             add: args.add,
             wait: args.wait,
@@ -142,10 +155,71 @@ impl Request {
     pub fn resolved(&self) -> Vec<Location> {
         (self.paths.iter())
             .map(|l| Location {
-                path: self.cwd.join(&l.path),
+                path: self.resolve(&l.path),
                 ..l.clone()
             })
             .collect()
+    }
+
+    /// `path` against `cwd`; a drive-relative `C:a.rs` too, when `cwd` is on that drive.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        let mut parts = path.components();
+        if is_drive_relative(path)
+            && let (Some(drive), Some(here)) = (parts.next(), self.cwd.components().next())
+            && drive.as_os_str().eq_ignore_ascii_case(here.as_os_str())
+        {
+            return self.cwd.join(parts.as_path());
+        }
+        self.cwd.join(path)
+    }
+}
+
+/// `C:a.rs`: a drive but no root.
+fn is_drive_relative(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && !matches!(parts.next(), Some(Component::RootDir))
+}
+
+/// Paths go over the pipe as text, or as UTF-16 units when they aren't valid Unicode (an
+/// unpaired surrogate is a valid Windows file name).
+mod wire_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Text(String),
+        Wide(Vec<u16>),
+    }
+
+    pub fn serialize<S: Serializer>(p: &Path, s: S) -> Result<S::Ok, S::Error> {
+        match p.to_str() {
+            Some(t) => Wire::Text(t.into()),
+            #[cfg(windows)]
+            None => {
+                use std::os::windows::ffi::OsStrExt;
+                Wire::Wide(p.as_os_str().encode_wide().collect())
+            }
+            #[cfg(not(windows))]
+            None => Wire::Text(p.to_string_lossy().into_owned()),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        Ok(match Wire::deserialize(d)? {
+            Wire::Text(t) => t.into(),
+            #[cfg(windows)]
+            Wire::Wide(w) => {
+                use std::os::windows::ffi::OsStringExt;
+                std::ffi::OsString::from_wide(&w).into()
+            }
+            #[cfg(not(windows))]
+            Wire::Wide(w) => String::from_utf16_lossy(&w).into(),
+        })
     }
 }
 
@@ -159,9 +233,8 @@ pub fn write_request(w: &mut impl Write, r: &Request) -> io::Result<()> {
         .ok()
         .filter(|&n| n <= MAX_FRAME)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "request too large"))?;
-    let mut frame = len.to_le_bytes().to_vec();
-    frame.extend(body);
-    w.write_all(&frame)
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&body)
 }
 
 /// Read one request `write_request` wrote.
@@ -313,5 +386,52 @@ mod tests {
         bad.extend(b"{x}");
         assert!(read_request(&mut io::Cursor::new(bad)).is_err());
         assert!(read_request(&mut io::Cursor::new(vec![9, 0])).is_err());
+    }
+
+    // review9: a valid Windows file name that isn't valid UTF-16 (an unpaired surrogate) or
+    // such a cwd can't be serialized: the request isn't forwarded and the launch starts a
+    // second, `alone` kiln instead.
+    #[cfg(windows)]
+    #[test]
+    fn a_non_unicode_path_can_still_be_forwarded() {
+        use std::os::windows::ffi::OsStringExt;
+        let odd = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let r = Request::new(&args(&[]).unwrap(), r"C:\w".into(), None);
+        let r = Request {
+            paths: vec![location(&odd)],
+            ..r
+        };
+        let mut buf = vec![];
+        assert!(
+            write_request(&mut buf, &r).is_ok(),
+            "the request can't be sent"
+        );
+        assert_eq!(read_request(&mut io::Cursor::new(buf)).unwrap(), r);
+    }
+
+    // review9: a line number past usize stays in the path, so `a.rs:99999999999999999999`
+    // opens a new tab whose save writes the NTFS stream "99999999999999999999" of a.rs; and
+    // grep's `a.rs:12:` (trailing colon) isn't split either.
+    #[test]
+    fn absurd_line_numbers_and_a_trailing_colon_still_split() {
+        assert_eq!(
+            location("a.rs:99999999999999999999".as_ref()).path,
+            PathBuf::from("a.rs")
+        );
+        assert_eq!(location("a.rs:12:".as_ref()), loc("a.rs", Some(12), None));
+    }
+
+    // review9: `C:a.rs` is relative to the launching shell's folder on C:, but `resolved` runs
+    // in the running kiln, where `cwd.join` drops `cwd` and leaves a drive-relative path that
+    // kiln's own current folder (not the launch's) completes.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_path_resolves_against_the_launch_folder() {
+        let r = Request {
+            cwd: r"C:\w".into(),
+            paths: vec![location("C:a.rs".as_ref())],
+            ..Request::default()
+        };
+        assert_eq!(r.resolved()[0].path, PathBuf::from(r"C:\w\a.rs"));
     }
 }
