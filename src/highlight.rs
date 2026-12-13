@@ -1,7 +1,11 @@
 //! Syntax highlighting with syntect, cached per line. No UI code lives here.
 
 use crate::buffer::Buffer;
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::Path,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 use syntect::{
     highlighting::{
         HighlightState, Highlighter as Styler, RangedHighlightIterator, Style, Theme, ThemeSet,
@@ -21,8 +25,8 @@ pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
 });
 
 // shortcut: keeps parser state for every line up to the last one shown, so memory grows with file
-// size; `line_within` spreads the parse over frames, but `line` still parses all of it at once.
-// Checkpoint every N lines and highlight in the background if large files get slow.
+// size. Checkpoint states every N lines if memory matters (not for speed: clones are ~10% of
+// parse time), and highlight in a background thread if catching up on large files gets slow.
 pub struct Highlighter {
     styler: Styler<'static>,
     /// `states[i]` is the parser state at the start of line `i`; always `spans.len() + 1` long.
@@ -36,11 +40,36 @@ pub struct Highlighter {
 pub const MAX_LINE_BYTES: usize = 4096;
 /// Bigger files are drawn as plain text.
 pub const MAX_FILE_CHARS: usize = 5_000_000;
-/// Lines `line_within` may parse per frame. Measured (`parse_speed`, dense Rust lines): release
-/// ~22k lines/s, so 300 lines is ~14 ms, under one 60 Hz frame; debug ~2.1k lines/s (~140 ms).
-/// Counts lines, not bytes: lines near MAX_LINE_BYTES cost more.
-// shortcut: allow until editor.rs calls line_within/cached/pending; remove when wired.
-pub const FRAME_BUDGET: usize = 300;
+/// Parse time `line_within` may spend per frame: half a 60 Hz frame. Release parses ~21k dense
+/// Rust lines/s (`parse_speed`), so ~170 lines a frame.
+pub const FRAME_TIME: Duration = Duration::from_millis(8);
+/// A fresh per-frame budget; `let mut budget = FRAME_BUDGET;` gives each frame its own.
+pub const FRAME_BUDGET: Budget = Budget::new(FRAME_TIME);
+
+/// Parse time shared by the `line_within` calls of one frame. The clock starts at the first
+/// parsed line, and that first line is always parsed, so every frame makes progress.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    limit: Duration,
+    start: Option<Instant>,
+}
+
+impl Budget {
+    pub const fn new(limit: Duration) -> Self {
+        Self { limit, start: None }
+    }
+
+    /// May one more line be parsed? Starts the clock on first use.
+    fn allows(&mut self) -> bool {
+        match self.start {
+            None => {
+                self.start = Some(Instant::now());
+                true
+            }
+            Some(t) => t.elapsed() < self.limit,
+        }
+    }
+}
 
 impl Highlighter {
     pub fn for_buffer(b: &Buffer) -> Self {
@@ -83,29 +112,28 @@ impl Highlighter {
     /// prefer `line_within` when drawing.
     #[cfg(test)]
     pub fn line(&mut self, buf: &Buffer, line: usize) -> &[Span] {
-        let mut unlimited = usize::MAX;
-        self.line_within(buf, line, &mut unlimited)
+        self.line_within(buf, line, &mut Budget::new(Duration::MAX))
             .expect("unlimited budget")
     }
 
-    /// Like `line`, but parses at most `*budget` new lines (decrementing it). Returns `None` if
-    /// `line` is not reached yet: draw it plain and try again next frame. Cached lines are free.
+    /// Like `line`, but parses only while `budget` has time left (checked before every line).
+    /// Returns `None` if `line` is not reached yet: draw it plain and try again next frame.
+    /// Cached lines are free.
     pub fn line_within(
         &mut self,
         buf: &Buffer,
         line: usize,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Option<&[Span]> {
         self.ran_out = false;
         if line >= buf.len_lines() {
             return Some(&[]);
         }
         while self.spans.len() <= line {
-            if *budget == 0 {
+            if !budget.allows() {
                 self.ran_out = true;
                 return None;
             }
-            *budget -= 1;
             self.parse_next(buf);
         }
         Some(&self.spans[line])
@@ -231,13 +259,27 @@ mod tests {
         hl("a.rs", text.trim_end())
     }
 
+    fn zero() -> Budget {
+        Budget::new(Duration::ZERO)
+    }
+
     #[test]
-    fn test_line_within_stops_at_budget() {
+    fn test_line_within_zero_budget_parses_one_line() {
         let (mut h, b) = big();
-        let mut budget = 100;
+        let mut budget = zero();
         assert!(h.line_within(&b, 5000, &mut budget).is_none());
-        assert_eq!(budget, 0);
         assert!(h.pending());
+        assert!(h.cached(0).is_some());
+        assert!(h.cached(1).is_none());
+    }
+
+    #[test]
+    fn test_line_within_shared_spent_budget_parses_nothing_more() {
+        let (mut h, b) = big();
+        let mut budget = zero();
+        assert!(h.line_within(&b, 5000, &mut budget).is_none());
+        assert!(h.line_within(&b, 5001, &mut budget).is_none());
+        assert!(h.cached(1).is_none());
     }
 
     #[test]
@@ -246,13 +288,12 @@ mod tests {
         let mut frames = 0;
         let got = loop {
             frames += 1;
-            let mut budget = 100;
-            if let Some(s) = h.line_within(&b, 5000, &mut budget) {
+            if let Some(s) = h.line_within(&b, 5000, &mut zero()) {
                 break s.to_vec();
             }
         };
         assert!(!h.pending());
-        assert_eq!(frames, 51);
+        assert_eq!(frames, 5001);
         let (mut fresh, _) = big();
         assert_eq!(got, fresh.line(&b, 5000));
         // Line 30 is inside the block comment: one comment-colored span.
@@ -260,12 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn test_line_within_generous_budget_reaches_line() {
+        let (mut h, b) = big();
+        let mut budget = Budget::new(Duration::from_secs(600));
+        let got = h.line_within(&b, 5000, &mut budget).map(<[Span]>::to_vec);
+        let (mut fresh, _) = big();
+        assert_eq!(got.as_deref(), Some(fresh.line(&b, 5000)));
+    }
+
+    #[test]
+    fn test_frame_budget_const_starts_on_first_use() {
+        let (mut h, b) = big();
+        let mut budget = FRAME_BUDGET;
+        assert!(h.line_within(&b, 0, &mut budget).is_some());
+    }
+
+    #[test]
     fn test_cached_none_before_parse_some_after() {
         let (mut h, b) = big();
         assert!(h.cached(10).is_none());
-        let mut budget = 11;
-        let parsed = h.line_within(&b, 10, &mut budget).map(<[Span]>::to_vec);
-        assert_eq!(budget, 0);
+        h.line(&b, 9);
+        let parsed = h.line_within(&b, 10, &mut zero()).map(<[Span]>::to_vec);
         assert_eq!(h.cached(10).map(<[Span]>::to_vec), parsed);
         assert!(h.cached(11).is_none());
     }
@@ -274,12 +330,12 @@ mod tests {
     fn test_cached_line_costs_no_budget() {
         let (mut h, b) = big();
         h.line(&b, 200);
-        let mut budget = 0;
+        let mut budget = zero();
+        // Spend the free first line, then cached lines still come back.
+        assert!(h.line_within(&b, 201, &mut budget).is_some());
         assert!(h.line_within(&b, 200, &mut budget).is_some());
-        assert!(!h.pending());
-        let mut budget = 5;
         assert!(h.line_within(&b, 100, &mut budget).is_some());
-        assert_eq!(budget, 5);
+        assert!(!h.pending());
     }
 
     #[test]
@@ -287,22 +343,25 @@ mod tests {
         let (mut h, b) = big();
         h.line(&b, 9_999);
         h.invalidate(9_990);
-        let mut budget = 100;
-        assert!(h.line_within(&b, 9_999, &mut budget).is_some());
-        assert_eq!(budget, 90);
+        let mut calls = 0;
+        while h.line_within(&b, 9_999, &mut zero()).is_none() {
+            calls += 1;
+        }
+        assert_eq!(calls, 9);
     }
 
     #[test]
     fn test_line_within_past_end_is_free_and_empty() {
         let (mut h, b) = big();
-        let mut budget = 0;
+        let mut budget = zero();
+        h.line_within(&b, 0, &mut budget);
         assert_eq!(
             h.line_within(&b, 20_000, &mut budget).map(<[Span]>::len),
             Some(0)
         );
     }
 
-    /// Run with `cargo test parse_speed -- --ignored --nocapture` to size FRAME_BUDGET.
+    /// Run with `cargo test --release parse_speed -- --ignored --nocapture` for throughput.
     #[test]
     #[ignore]
     fn parse_speed() {
