@@ -1,9 +1,8 @@
 //! Find in Files: search every project file under the workspace root for a literal.
 
-use crate::files::list_files;
+use crate::project::Roots;
 use regex::Regex;
 use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -79,20 +78,20 @@ impl Generation {
     }
 }
 
-/// Hits for `re` in the project files under `root` and whether there were more than
-/// `MAX_HITS`; `None` once generation `n` is superseded.
+/// Hits for `re` in the project files under `roots` (paths as `Roots` labels) and whether
+/// there were more than `MAX_HITS`; `None` once generation `n` is superseded.
 pub fn search(
-    root: &Path,
+    roots: &Roots,
     re: &Regex,
     generation: &Generation,
     n: u64,
 ) -> Option<(Vec<Hit>, bool)> {
     let mut hits = vec![];
-    for rel in list_files(root, 50_000) {
+    for rel in roots.list(50_000, true) {
         if !generation.is_current(n) {
             return None;
         }
-        let path = root.join(&rel);
+        let path = roots.resolve(&rel);
         if fs::metadata(&path).map_or(true, |m| m.len() > MAX_FILE) {
             continue;
         }
@@ -205,9 +204,11 @@ mod tests {
         }
         let g = Generation::default();
         let n = g.next();
-        let got = search(&root, &re("NEEDLE"), &g, n);
+        let ex = crate::project::Excludes::from_settings(&Default::default());
+        let roots = Roots::single(root.clone(), ex);
+        let got = search(&roots, &re("NEEDLE"), &g, n);
         g.next();
-        let stale = search(&root, &re("needle"), &g, n);
+        let stale = search(&roots, &re("needle"), &g, n);
         fs::remove_dir_all(&root).unwrap();
         let (hits, capped) = got.unwrap();
         let paths: Vec<_> = hits.iter().map(|h| (h.path.as_str(), h.col)).collect();

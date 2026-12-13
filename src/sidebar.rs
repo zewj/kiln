@@ -1,6 +1,7 @@
 //! File tree side panel.
 
 use crate::highlight::THEME;
+use crate::project::{Excludes, Roots};
 use crate::tree::FileTree;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding, MouseButton,
@@ -34,7 +35,7 @@ pub enum SidebarEvent {
 pub struct Target {
     pub path: PathBuf,
     pub is_dir: bool,
-    /// The tree's root folder: no Rename or Delete.
+    /// A root folder of the tree: no Rename or Delete.
     pub is_root: bool,
 }
 
@@ -78,19 +79,37 @@ fn title(root: &Path) -> SharedString {
 impl Sidebar {
     pub fn new(root: impl Into<PathBuf>, cx: &mut Context<Self>) -> Self {
         let root = root.into();
+        let ex = Excludes::from_settings(crate::settings::get(cx));
         Self {
             title: title(&root),
-            tree: FileTree::new(root),
+            tree: FileTree::with_roots(Roots::single(root, ex)),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         }
     }
 
-    /// Shows the folder `root` instead, all closed.
-    pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.title = title(&root);
-        self.tree.set_root(root);
-        self.scroll = UniformListScrollHandle::new();
+    /// Shows `roots` under the heading `name` (None: the first root's folder name). `keep`:
+    /// keep open folders and the selection (new excludes, an added folder); else all closed.
+    pub fn set_roots(
+        &mut self,
+        roots: Roots,
+        name: Option<String>,
+        keep: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.title = match name {
+            Some(n) => n.into(),
+            None => roots
+                .0
+                .first()
+                .map_or_else(SharedString::default, |r| title(&r.path)),
+        };
+        if keep {
+            self.tree.set_roots(roots);
+        } else {
+            self.tree = FileTree::with_roots(roots);
+            self.scroll = UniformListScrollHandle::new();
+        }
         cx.notify();
     }
 
@@ -268,7 +287,8 @@ impl Render for Sidebar {
                                         })
                                     })
                                     .on_mouse_down(MouseButton::Right, {
-                                        let (path, is_dir) = (row.path.clone(), row.is_dir);
+                                        let (path, is_dir, is_root) =
+                                            (row.path.clone(), row.is_dir, row.is_root);
                                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                             // the menu takes focus, not the sidebar
                                             window.prevent_default();
@@ -279,7 +299,7 @@ impl Render for Sidebar {
                                             let target = Target {
                                                 path: path.clone(),
                                                 is_dir,
-                                                is_root: false,
+                                                is_root,
                                             };
                                             cx.emit(SidebarEvent::Menu(target, ev.position));
                                         })

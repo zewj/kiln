@@ -27,6 +27,7 @@ mod palette;
 mod panes;
 mod plugin_glue;
 mod plugins;
+mod project;
 mod recent;
 mod scroll;
 mod search;
