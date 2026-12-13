@@ -140,6 +140,20 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Byte ranges of whole-word, case-sensitive matches of `word` in `text`.
+pub fn word_hits(text: &str, word: &str) -> Vec<Range<usize>> {
+    if word.is_empty() {
+        return vec![];
+    }
+    text.match_indices(word)
+        .map(|(i, _)| i..i + word.len())
+        .filter(|r| {
+            !text[..r.start].chars().next_back().is_some_and(is_word)
+                && !text[r.end..].chars().next().is_some_and(is_word)
+        })
+        .collect()
+}
+
 impl Buffer {
     pub fn from_str(text: &str) -> Self {
         let crlf = text.contains("\r\n");
@@ -895,6 +909,62 @@ impl Buffer {
         self.goals.clear();
         self.set_all(v, 0);
         self.can_merge = false;
+    }
+
+    /// Rectangular selection from display `(line, col)` `from` to `to` (tabs expanded): one
+    /// selection per line, head on `to`'s side. Lines shorter than the left column are skipped,
+    /// except `to`'s line, which is kept (a caret at its end if short) and is the primary.
+    pub fn column_select(&mut self, from: (usize, usize), to: (usize, usize), tab_width: usize) {
+        let last = self.len_lines() - 1;
+        let to = (to.0.min(last), to.1);
+        let left = from.1.min(to.1);
+        let mut v = vec![];
+        let mut primary = 0;
+        for line in from.0.min(to.0)..=from.0.max(to.0).min(last) {
+            let ls = self.line_start(line);
+            let n = self.line_end(line) - ls;
+            let at =
+                |col| crate::display::char_at_col(self.rope.chars_at(ls).take(n), tab_width, col);
+            if line != to.0 && !at(left).1 {
+                continue;
+            }
+            if line == to.0 {
+                primary = v.len();
+            }
+            v.push(Selection {
+                anchor: ls + at(from.1).0,
+                head: ls + at(to.1).0,
+            });
+        }
+        self.goals.clear();
+        self.set_all(v, primary);
+        self.can_merge = false;
+    }
+
+    /// The word to outline elsewhere in view: a lone caret's word, or a lone selection that is
+    /// exactly one whole word on one line. At least 2 chars.
+    pub fn highlight_word(&self) -> Option<String> {
+        // Bounds the scan on huge one-token lines; longer "words" are not outlined.
+        const MAX: usize = 100;
+        if !self.extra.is_empty() {
+            return None;
+        }
+        let r = self.sel.range();
+        let len = self.len_chars();
+        let word = |i: usize| i < len && is_word(self.char_at(i));
+        let (mut s, mut e) = (r.start, r.end);
+        if r.is_empty() {
+            while s > 0 && r.start - s <= MAX && word(s - 1) {
+                s -= 1;
+            }
+            while e - r.start <= MAX && word(e) {
+                e += 1;
+            }
+        } else if r.len() > MAX || !r.clone().all(word) {
+            return None;
+        }
+        let whole = !(s > 0 && word(s - 1)) && !word(e);
+        (whole && (2..=MAX).contains(&(e - s))).then(|| self.slice(s..e))
     }
 
     /// Char index of 0-based `line`, `col` (both clamped); no `col` means the first non-blank.
@@ -3241,5 +3311,62 @@ mod tests {
         let mut b = buf("ab x", 1);
         b.skip_occurrence();
         assert_eq!(b.sel, s(0, 2));
+    }
+
+    #[test]
+    fn highlight_word_from_caret_or_whole_word_selection() {
+        let w = |text: &str, sel: Selection| {
+            let mut b = Buffer::from_str(text);
+            b.sel = sel;
+            b.highlight_word()
+        };
+        // Caret inside, before or right after a word.
+        assert_eq!(w("foo bar", s(1, 1)).as_deref(), Some("foo"));
+        assert_eq!(w("foo bar", s(4, 4)).as_deref(), Some("bar"));
+        assert_eq!(w("foo bar", s(3, 3)).as_deref(), Some("foo"));
+        // Too short, or not in a word.
+        assert_eq!(w("a b", s(0, 0)), None);
+        assert_eq!(w("foo  bar", s(4, 4)), None);
+        // A selection must be exactly one whole word.
+        assert_eq!(w("foo bar", s(4, 7)).as_deref(), Some("bar"));
+        assert_eq!(w("foo bar", s(7, 4)).as_deref(), Some("bar"));
+        assert_eq!(w("foo bar", s(0, 2)), None);
+        assert_eq!(w("foo bar", s(0, 7)), None);
+        assert_eq!(w("foo\nbar", s(0, 7)), None);
+        // Not with several cursors.
+        let mut b = buf("foo foo", 1);
+        b.add_cursor(5);
+        assert_eq!(b.highlight_word(), None);
+    }
+
+    #[test]
+    fn word_hits_are_whole_word_and_case_sensitive() {
+        assert_eq!(
+            word_hits("foo xfoo foo_ Foo foo", "foo"),
+            vec![0..3, 18..21]
+        );
+        assert_eq!(word_hits("é foo", "foo"), vec![3..6]);
+        assert!(word_hits("", "foo").is_empty());
+    }
+
+    #[test]
+    fn column_select_makes_one_selection_per_line_and_skips_short_lines() {
+        let mut b = Buffer::from_str("abcdef\nab\n\nabcdef\n\tx");
+        // Drag from line 0 col 1 to line 3 col 4: line 1 gets what it has, line 2 (empty) is
+        // short of the left column and skipped.
+        b.column_select((0, 1), (3, 4), 4);
+        assert_eq!(b.selections(), vec![s(1, 4), s(8, 9), s(12, 15)]);
+        // The line under the mouse is the primary.
+        assert_eq!(b.sel, s(12, 15));
+        // Right-to-left keeps the head on the mouse side.
+        b.column_select((0, 4), (3, 1), 4);
+        assert_eq!(b.selections(), vec![s(4, 1), s(9, 8), s(15, 12)]);
+        // A zero-width column makes carets; tabs count by display column.
+        b.column_select((3, 4), (4, 4), 4);
+        assert_eq!(b.selections(), vec![s(15, 15), s(19, 19)]);
+        // The mouse line is kept even when it is short: a caret at its end.
+        b.column_select((0, 3), (1, 5), 4);
+        assert_eq!(b.selections(), vec![s(3, 5), s(9, 9)]);
+        assert_eq!(b.sel, s(9, 9));
     }
 }
