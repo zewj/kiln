@@ -965,7 +965,8 @@ impl Workspace {
         let path = self.active_editor().read(cx).path().map(Path::to_path_buf);
         let msg = match path {
             Some(p) => {
-                let text = p.display().to_string();
+                // A file named on the command line may be relative to where kiln started.
+                let text = std::path::absolute(&p).unwrap_or(p).display().to_string();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
                 format!("Copied {text}")
             }
@@ -975,8 +976,12 @@ impl Workspace {
     }
 
     fn reveal_in_sidebar(&mut self, _: &RevealInSideBar, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_editor().read(cx).path().is_none() {
+        let Some(path) = self.active_editor().read(cx).path().map(canonical) else {
             return self.set_status("This file has no path yet".into(), cx);
+        };
+        if !path.starts_with(canonical(&self.root)) {
+            let msg = format!("Not in {}", self.root.display());
+            return self.set_status(msg, cx);
         }
         self.show_sidebar = true;
         self.reveal_active(true, cx);
