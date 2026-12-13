@@ -84,6 +84,10 @@ pub struct Tab {
     /// The line at the top of the view and how many of its rows are scrolled past, which
     /// unlike `scroll_y` holds when the wrap width changes. None in older sessions.
     pub top: Option<(usize, f32)>,
+    /// Whether the text is written back with lone CR (old Mac) line ends.
+    pub cr: bool,
+    /// What the text is written back as.
+    pub encoding: crate::encoding::Encoding,
 }
 
 /// What autosave compares to see whether anything changed since its last write.
@@ -335,6 +339,8 @@ mod tests {
                             folds: vec![2, 9],
                             wrap: Some(false),
                             top: Some((40, 1.5)),
+                            cr: false,
+                            encoding: crate::encoding::Encoding::Utf16Be,
                         },
                         unsaved(None, "untitled"),
                     ],
@@ -369,6 +375,7 @@ mod tests {
         assert!(s.panes[0].tabs[0].folds.is_empty());
         assert_eq!(s.panes[0].tabs[0].wrap, None);
         assert_eq!(s.panes[0].tabs[0].top, None);
+        assert_eq!(s.panes[0].tabs[0].encoding, crate::encoding::Encoding::Utf8);
     }
 
     fn snapshot(version: u64, caret: usize) -> Snapshot {

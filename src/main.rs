@@ -10,6 +10,7 @@ mod comment;
 mod completion;
 mod display;
 mod editor;
+mod encoding;
 mod files;
 mod findbar;
 mod findinfiles;
