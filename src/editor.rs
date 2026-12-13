@@ -1167,6 +1167,9 @@ impl Editor {
     /// Next/Prev Misspelling: select the next (or previous) misspelled word, wrapping around.
     /// The whole text is checked off the UI thread first.
     fn spell_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.buffer.rope().len_chars() > crate::highlight::MAX_FILE_CHARS {
+            return self.set_status("Too big to spell check".into(), cx);
+        }
         if !self.spell_enabled(cx) {
             self.toggle_spell(cx);
         }

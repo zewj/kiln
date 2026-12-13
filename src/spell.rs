@@ -115,7 +115,11 @@ fn words_in(line: &str, within: Range<usize>, escapes: bool, out: &mut Vec<Range
             }
         };
         for (j, c) in chunk.char_indices() {
-            let part = !escaped && (c.is_alphanumeric() || c == '_' || APOSTROPHES.contains(&c));
+            let part = !escaped
+                && (c.is_alphanumeric()
+                    || crate::commands2::is_mark(c)
+                    || c == '_'
+                    || APOSTROPHES.contains(&c));
             escaped = escapes && !escaped && c == '\\';
             match (part, token) {
                 (true, None) => token = Some(j),
@@ -203,13 +207,28 @@ pub fn doc_words(rope: &Rope, mode: Mode) -> Vec<(Range<usize>, String)> {
 /// unknown ones first, so call it off the UI thread.
 pub fn doc_misspellings(rope: &Rope, mode: Mode) -> Vec<(Range<usize>, bool)> {
     let words = doc_words(rope, mode);
-    let unknown = cache().unknown(words.iter().map(|w| w.1.as_str()));
-    ask_and_wait(unknown);
-    let c = cache();
-    words
+    let distinct: Vec<&str> = words
+        .iter()
+        .map(|w| w.1.as_str())
+        .collect::<HashSet<_>>()
         .into_iter()
-        .filter(|w| c.get(&w.1) == Some(false))
-        .map(|w| (w.0, true))
+        .collect();
+    // Short locks: drawing reads the cache too.
+    const CHUNK: usize = 1024;
+    let mut unknown = vec![];
+    for chunk in distinct.chunks(CHUNK) {
+        unknown.extend(cache().unknown(chunk.iter().copied()));
+    }
+    ask_and_wait(unknown);
+    let mut bad = HashSet::new();
+    for chunk in distinct.chunks(CHUNK) {
+        let c = cache();
+        bad.extend(chunk.iter().copied().filter(|w| c.get(w) == Some(false)));
+    }
+    words
+        .iter()
+        .filter(|w| bad.contains(w.1.as_str()))
+        .map(|w| (w.0.clone(), true))
         .collect()
 }
 

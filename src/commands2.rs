@@ -65,10 +65,15 @@ pub fn title_case(s: &str) -> String {
             } else {
                 c.to_uppercase().collect()
             };
-            in_word = c.is_alphanumeric() || (in_word && c == '\'');
+            in_word = c.is_alphanumeric() || is_mark(c) || (in_word && c == '\'');
             out
         })
         .collect()
+}
+
+/// A combining mark (the accent in "e\u{301}"): part of the word it follows.
+pub fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
 }
 
 /// The words of an identifier or phrase: split at non-alphanumerics and at case changes
@@ -78,14 +83,16 @@ fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut cur = String::new();
     for (i, &c) in cs.iter().enumerate() {
-        if !c.is_alphanumeric() {
+        if !c.is_alphanumeric() && !is_mark(c) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
             continue;
         }
-        let prev = cur.chars().last();
-        let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
+        // Case changes look past combining marks.
+        let prev = cur.chars().rfind(|&p| !is_mark(p));
+        let next = cs[i + 1..].iter().find(|&&n| !is_mark(n));
+        let next_lower = next.is_some_and(|n| n.is_lowercase());
         let split = c.is_uppercase() && prev.is_some_and(|p| !p.is_uppercase() || next_lower);
         if split {
             out.push(std::mem::take(&mut cur));

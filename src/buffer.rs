@@ -1991,14 +1991,17 @@ impl Buffer {
     /// Commit `parts`, where a position inside a changed part keeps its offset, clamped, and
     /// its end stays the end.
     fn commit_clamped(&mut self, all: Vec<Selection>, parts: Vec<(Range<usize>, String)>) {
+        let sh = Shift::new(&parts);
         let map = |p: usize| {
-            for (r, t) in &parts {
-                if r.contains(&p) || p == r.end {
-                    let (start, n) = (shift(&parts, r.start, false), t.chars().count());
-                    return start + if p == r.end { n } else { (p - r.start).min(n) };
+            // The first part holding `p` or ending at it; parts are sorted and disjoint.
+            let k = parts.partition_point(|(r, _)| r.end < p);
+            match parts.get(k) {
+                Some((r, _)) if r.start <= p => {
+                    let (start, n) = (sh.at(r.start, false), sh.ins[k]);
+                    start + if p == r.end { n } else { (p - r.start).min(n) }
                 }
+                _ => sh.at(p, false),
             }
-            shift(&parts, p, false)
         };
         let sels = all
             .iter()
@@ -4084,5 +4087,95 @@ mod tests {
         b.column_select((0, 3), (1, 5), 4);
         assert_eq!(b.selections(), vec![s(3, 5), s(9, 9)]);
         assert_eq!(b.sel, s(9, 9));
+    }
+}
+
+#[cfg(test)]
+mod review5 {
+    use super::*;
+    #[test]
+    fn rv_shift_random() {
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        for _ in 0..20000 {
+            let mut parts = vec![];
+            let mut at = rnd(3);
+            for _ in 0..rnd(6) {
+                let len = rnd(3);
+                let t = "é".repeat(rnd(3));
+                parts.push((at..at + len, t));
+                at += len + rnd(3);
+            }
+            let sh = Shift::new(&parts);
+            for p in 0..at + 3 {
+                for after in [false, true] {
+                    assert_eq!(
+                        sh.at(p, after),
+                        shift(&parts, p, after),
+                        "{parts:?} {p} {after}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn rv_convert_case_scaling() {
+        let run = |n: usize| {
+            let mut b = Buffer::from_str(&"fooBar x\n".repeat(n));
+            let ranges: Vec<_> = (0..n).map(|i| i * 9..i * 9 + 6).collect();
+            b.select_ranges(&ranges);
+            let t = std::time::Instant::now();
+            b.convert_case(crate::commands2::snake_case);
+            t.elapsed().as_secs_f64()
+        };
+        let (a, b) = (run(5000), run(20000));
+        assert!(
+            b / a < 6.0,
+            "5k -> 20k selections: {a:.3}s -> {b:.3}s ({:.1}x)",
+            b / a
+        );
+    }
+    #[test]
+    fn rv_convert_case_keeps_combining_marks() {
+        assert_eq!(
+            crate::commands2::snake_case("Cre\u{300}me bru\u{302}le\u{301}e"),
+            "cre\u{300}me_bru\u{302}le\u{301}e"
+        );
+        // Case changes look past the marks.
+        assert_eq!(crate::commands2::snake_case("E\u{301}COLE"), "e\u{301}cole");
+        assert_eq!(crate::commands2::snake_case("ABC\u{301}d"), "ab_c\u{301}d");
+    }
+    #[test]
+    fn rv_permute_unique_multi_cursor_undo() {
+        let mut b = Buffer::from_str("a\na\nb\nx\nc\nc\nd\n");
+        b.select_ranges(&[0..5, 8..13]);
+        let before = b.text();
+        b.permute_lines(crate::commands2::unique);
+        assert_eq!(b.text(), "a\nb\nx\nc\nd\n");
+        b.undo();
+        assert_eq!(b.text(), before);
+        assert_eq!(b.selections().len(), 2);
+    }
+    #[test]
+    fn rv_convert_case_many_cursors_time() {
+        let n = 50000;
+        let text = "fooBar x\n".repeat(n);
+        let mut b = Buffer::from_str(&text);
+        let ranges: Vec<_> = (0..n).map(|i| i * 9..i * 9 + 6).collect();
+        b.select_ranges(&ranges);
+        let t = std::time::Instant::now();
+        b.convert_case(crate::commands2::snake_case);
+        let el = t.elapsed();
+        assert!(b.text().starts_with("foo_bar x\n"));
+        // Loose for a debug build under parallel tests; the quadratic version took far longer.
+        assert!(
+            el.as_millis() < 2000,
+            "convert_case on {n} selections took {el:?}"
+        );
     }
 }
