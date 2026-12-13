@@ -70,6 +70,11 @@ impl Picker {
 
 /// "editor::SaveAs" -> "Save As", for listing actions in the command palette.
 pub fn humanize(name: &str) -> String {
+    match name {
+        "workspace::OpenSettings" => return "Preferences: Settings".into(),
+        "workspace::OpenKeyBindings" => return "Preferences: Key Bindings".into(),
+        _ => {}
+    }
     let mut out = String::new();
     for c in name.rsplit("::").next().unwrap_or(name).chars() {
         if c.is_uppercase() && !out.is_empty() {
@@ -87,6 +92,10 @@ mod tests {
         assert_eq!(super::humanize("editor::SaveAs"), "Save As");
         assert_eq!(super::humanize("Undo"), "Undo");
         assert_eq!(super::humanize("a::b::AddCursorAbove"), "Add Cursor Above");
+        assert_eq!(
+            super::humanize("workspace::OpenSettings"),
+            "Preferences: Settings"
+        );
     }
 
     use super::*;

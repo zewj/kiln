@@ -48,6 +48,8 @@ actions!(
         Replace,
         FindNextMatch,
         FindPrevMatch,
+        OpenSettings,
+        OpenKeyBindings,
     ]
 );
 
@@ -178,7 +180,7 @@ impl Workspace {
             find,
             show_find: false,
             sidebar,
-            show_sidebar: true,
+            show_sidebar: crate::settings::get(cx).sidebar,
             root,
             panes: Panes::new(Tabs::default()),
             divider_drag: None,
@@ -296,6 +298,24 @@ impl Workspace {
                 self.active_editor()
                     .update(cx, |ed, cx| ed.set_status(msg, cx));
             }
+        }
+    }
+
+    /// Show `msg` in the active editor's status bar.
+    pub fn set_status(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.active_editor()
+            .update(cx, |ed, cx| ed.set_status(msg, cx));
+    }
+
+    /// Open a config file in a tab, writing its commented default first if it is missing.
+    fn open_config(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = cx
+            .try_global::<crate::settings::Config>()
+            .and_then(|c| c.dir.clone());
+        match dir.map(|d| crate::settings::ensure_file(&d, name)) {
+            Some(Ok(path)) => self.open_path(path, window, cx),
+            Some(Err(e)) => self.set_status(format!("Could not create {name}: {e}"), cx),
+            None => self.set_status("No config folder (APPDATA / HOME not set)".into(), cx),
         }
     }
 
@@ -857,13 +877,21 @@ impl Render for Workspace {
             window.set_window_title(&title);
             self.title = title;
         }
+        let font = crate::settings::get(cx);
+        let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
         div()
             .key_context("Workspace")
             .relative()
             .size_full()
-            .font_family("Consolas")
-            .text_size(px(15.))
-            .line_height(px(22.))
+            .font_family(family)
+            .text_size(px(size))
+            .line_height(px(lh))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_config(crate::settings::SETTINGS_FILE, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenKeyBindings, window, cx| {
+                this.open_config(crate::settings::KEYMAP_FILE, window, cx)
+            }))
             .text_color(themed(|s| s.foreground, TEXT_FG))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::goto_anything))

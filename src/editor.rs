@@ -303,6 +303,10 @@ impl Editor {
 
     /// The minimap beside the text, sized from the last frame's layout (none before the first).
     fn minimap(&self, cx: &mut Context<Self>) -> Option<MinimapView> {
+        if !crate::settings::get(cx).minimap {
+            self.mini_shown.set(false);
+            return None;
+        }
         // Judge the whole pane (text + minimap if it was drawn), so hiding it can't flip it back.
         let l = self.layout.as_ref()?;
         let pane = l.width
@@ -527,6 +531,23 @@ impl Editor {
             Ok(()) => "Saved".into(),
             Err(e) => format!("Save failed: {e}").into(),
         });
+        // Saving settings.json or keymap.json applies it, after this save's dispatch is done.
+        if self.status.as_deref() == Some("Saved")
+            && let Some(path) = self.buffer.path.clone()
+            && crate::settings::is_config_file(&path, cx)
+        {
+            let me = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let dir = cx
+                    .try_global::<crate::settings::Config>()
+                    .and_then(|c| c.dir.clone());
+                let msg = match crate::settings::reload(dir, cx) {
+                    Some(e) => format!("Saved; settings not fully applied: {e}"),
+                    None => "Saved and applied".into(),
+                };
+                me.update(cx, |ed, cx| ed.set_status(msg, cx)).ok();
+            });
+        }
         cx.notify();
     }
 
@@ -568,6 +589,8 @@ impl Render for Editor {
         });
         let status_right = format!("{}   UTF-8", if self.buffer.crlf { "CRLF" } else { "LF" });
 
+        let font = crate::settings::get(cx);
+        let (family, size, lh) = (font.font_family.clone(), font.font_size, font.line_height);
         let el = div()
             .key_context("Editor")
             .relative()
@@ -577,9 +600,9 @@ impl Render for Editor {
             .flex_col()
             .bg(themed(|s| s.background, BG))
             .text_color(themed(|s| s.foreground, TEXT_FG))
-            .font_family("Consolas")
-            .text_size(px(15.))
-            .line_height(px(22.))
+            .font_family(family)
+            .text_size(px(size))
+            .line_height(px(lh))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.act(cx, Buffer::backspace)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.act(cx, Buffer::delete_forward)))
             .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
