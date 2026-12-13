@@ -3,6 +3,8 @@
 use crate::buffer::{Buffer, Selection};
 use crate::display::{DisplayLine, expand};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
+use crate::minimap::{Minimap, colored_blocks};
+use crate::minimap_view::MinimapView;
 use crate::scroll::{Reveal, Scroll};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -12,8 +14,10 @@ use gpui::{
     prelude::*, px, relative, rgb, size,
 };
 use std::{
+    cell::Cell,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 use syntect::highlighting::{Color as SynColor, FontStyle as SynFontStyle, ThemeSettings};
 
@@ -126,6 +130,9 @@ const TAB: &str = "    ";
 // scroll; draw only the visible column range once horizontal scrolling exists.
 const MAX_DRAW_CHARS: usize = 1000;
 
+/// Columns of a line the minimap draws.
+const MINI_COLS: usize = 100;
+
 fn to_hsla(c: SynColor) -> Hsla {
     gpui::Rgba {
         r: c.r as f32 / 255.,
@@ -176,6 +183,8 @@ struct Layout {
     first_line: usize,
     lines: Vec<(ShapedLine, DisplayLine)>,
     viewport_lines: usize,
+    /// Text area height in px, for the minimap.
+    height: f32,
 }
 
 pub struct Editor {
@@ -189,6 +198,10 @@ pub struct Editor {
     status: Option<SharedString>,
     highlighter: Highlighter,
     epoch: std::time::Instant,
+    /// Minimap press y while its left button is down.
+    mini_drag: Rc<Cell<Option<f32>>>,
+    /// Scroll position when the minimap drag started.
+    mini_start: f32,
 }
 
 impl Editor {
@@ -223,6 +236,8 @@ impl Editor {
             selecting: false,
             status: None,
             epoch: std::time::Instant::now(),
+            mini_drag: Rc::default(),
+            mini_start: 0.,
         }
     }
 
@@ -251,6 +266,70 @@ impl Editor {
         self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
         cx.notify();
+    }
+
+    /// The minimap beside the text, sized from the last frame's layout (none before the first).
+    fn minimap(&self, cx: &mut Context<Self>) -> Option<MinimapView> {
+        let l = self.layout.as_ref()?;
+        let lh = l.line_height / px(1.);
+        let total = self.buffer.len_lines();
+        let m = Minimap {
+            total_lines: total,
+            lh,
+            view_h: l.height,
+            mini_h: l.height,
+        };
+        let y = self.scroll.y;
+        let lines = m.visible_lines(y);
+        let fg = themed(|s| s.foreground, TEXT_FG);
+        let rows = lines
+            .clone()
+            .map(|i| {
+                let spans: Option<Vec<(usize, Hsla)>> = self.highlighter.cached(i).map(|sp| {
+                    sp.iter()
+                        .map(|(n, st)| (*n, to_hsla(st.foreground)))
+                        .collect()
+                });
+                colored_blocks(
+                    &self.buffer.line_prefix(i, MINI_COLS),
+                    spans.as_deref(),
+                    fg,
+                    MINI_COLS,
+                )
+            })
+            .collect();
+        let max = lh * total.saturating_sub(1) as f32;
+        let jump = move |ed: &mut Self, to: f32, cx: &mut Context<Self>| {
+            ed.scroll.pixels(ed.scroll.y - to, max);
+            cx.notify();
+        };
+        let (press, drag) = (cx.entity().downgrade(), cx.entity().downgrade());
+        Some(MinimapView {
+            rows,
+            first_line: lines.start,
+            offset: m.offset(y),
+            thumb: m.thumb(y),
+            on_press: Rc::new(move |py, on_thumb, _, cx| {
+                press
+                    .update(cx, |ed, cx| {
+                        let y = ed.scroll.y;
+                        ed.mini_start = if on_thumb {
+                            y
+                        } else {
+                            m.scroll_for_click(py, y)
+                        };
+                        jump(ed, ed.mini_start, cx);
+                    })
+                    .ok();
+            }),
+            on_drag: Rc::new(move |dy, _, cx| {
+                drag.update(cx, |ed, cx| {
+                    jump(ed, m.scroll_for_drag(ed.mini_start, dy), cx)
+                })
+                .ok();
+            }),
+            drag: self.mini_drag.clone(),
+        })
     }
 
     fn page_lines(&self) -> isize {
@@ -507,9 +586,11 @@ impl Render for Editor {
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_scroll(cx.listener(Self::on_scroll))
-                .child(TextArea {
+                .flex()
+                .child(div().flex_1().min_w_0().h_full().child(TextArea {
                     editor: cx.entity(),
-                }),
+                }))
+                .children(self.minimap(cx)),
         )
         .child(
             div()
@@ -925,6 +1006,7 @@ impl Element for TextArea {
                 first_line: first,
                 lines: shaped_lines,
                 viewport_lines,
+                height: bounds.size.height / px(1.),
             });
         });
         out

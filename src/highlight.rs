@@ -112,7 +112,6 @@ impl Highlighter {
     }
 
     /// Spans for `line` if already parsed; never parses (for the minimap).
-    #[allow(dead_code)] // shortcut: remove once the minimap uses it
     pub fn cached(&self, line: usize) -> Option<&[Span]> {
         self.spans.get(line).map(Vec::as_slice)
     }

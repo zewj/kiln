@@ -1,4 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the editor in the next step
 //! Minimap geometry: which lines to draw, where the viewport thumb sits, and how clicks and
 //! drags map back to editor scroll. Pixels as f32, minimap y starts at 0 at its top. No UI code.
 
@@ -11,6 +10,7 @@ pub const MINI_CHAR_W: f32 = 1.0;
 
 const TAB: usize = 4;
 
+#[derive(Clone, Copy)]
 pub struct Minimap {
     pub total_lines: usize,
     pub lh: f32,
@@ -88,6 +88,33 @@ impl Minimap {
     }
 }
 
+/// `blocks` coloured by the span (byte_len, colour) under each run's start; `fg` without spans.
+pub fn colored_blocks<C: Copy>(
+    text: &str,
+    spans: Option<&[(usize, C)]>,
+    fg: C,
+    max: usize,
+) -> Vec<(usize, usize, C)> {
+    // shortcut: tab-expanded columns are read as char indices, so colours drift after a tab;
+    // map through display::expand if that shows at minimap scale.
+    blocks(text, max)
+        .into_iter()
+        .map(|(col, len)| {
+            let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
+            let mut end = 0;
+            let color = spans
+                .and_then(|sp| {
+                    sp.iter().find(|(n, _)| {
+                        end += n;
+                        end > byte
+                    })
+                })
+                .map_or(fg, |&(_, c)| c);
+            (col, len, color)
+        })
+        .collect()
+}
+
 /// (start_col, len) runs of non-whitespace chars; tabs advance to the next multiple of 4.
 /// Columns at or past max_chars are dropped, and scanning stops there.
 pub fn blocks(line: &str, max_chars: usize) -> Vec<(usize, usize)> {
@@ -121,6 +148,22 @@ pub fn blocks(line: &str, max_chars: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colored_blocks_takes_span_colour_under_each_run() {
+        let spans = [(4, 'r'), (4, 'b')];
+        let got = colored_blocks("abc defg", Some(&spans), 'x', 100);
+        assert_eq!(got, vec![(0, 3, 'r'), (4, 4, 'b')]);
+        assert_eq!(colored_blocks("ab", None, 'x', 100), vec![(0, 2, 'x')]);
+    }
+
+    #[test]
+    fn colored_blocks_counts_spans_in_bytes() {
+        // "\u{e9}" is 2 bytes; the second span starts at char 2 ("b").
+        let spans = [(3, 'r'), (2, 'b')];
+        let got = colored_blocks("\u{e9}a bc", Some(&spans), 'x', 100);
+        assert_eq!(got, vec![(0, 2, 'r'), (3, 2, 'b')]);
+    }
 
     const LH: f32 = 20.;
 

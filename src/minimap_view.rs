@@ -1,4 +1,3 @@
-#![allow(dead_code)] // shortcut: wired in next
 //! Minimap column painted from precomputed runs; geometry lives in minimap.rs.
 
 use crate::minimap::{MINI_CHAR_W, MINI_LH};
