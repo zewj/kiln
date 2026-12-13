@@ -389,6 +389,16 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
     }
 }
 
+/// The end of the last line not folded away: where a move past the last row stops.
+fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
+    let last = b.len_lines() - 1;
+    let shown = match f.is_hidden(last) {
+        true => f.header_of(last).unwrap_or(last),
+        false => last,
+    };
+    b.line_end(shown)
+}
+
 /// Rows each of `lines` wraps into (0 if folded away, 1 if `cols` is None), walking them in
 /// order (cheaper than looking up each); short lines skip finding the breaks.
 fn row_counts(
@@ -571,6 +581,10 @@ pub struct Editor {
     tab: usize,
     /// The mouse is over the gutter: show the fold arrows.
     gutter_hover: bool,
+    /// The last frame's top line and how many of its rows were scrolled past.
+    top: Option<(usize, f32)>,
+    /// A top line from a session, to scroll to once a frame knows the layout.
+    pending_top: Option<(usize, f32)>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -648,6 +662,8 @@ impl Editor {
             folds: FoldSet::default(),
             tab: 4,
             gutter_hover: false,
+            top: None,
+            pending_top: None,
         };
         ed.index_words(false, cx);
         ed
@@ -737,10 +753,13 @@ impl Editor {
         let mut from = edited;
         if let Some(line) = edited {
             self.highlighter.invalidate(line, &self.buffer);
-            let (b, tab) = (&self.buffer, self.tab);
-            let low = self
-                .folds
-                .map_edit(line, tail, b.len_lines(), |l| region(b, tab, l));
+            let parts = self.buffer.take_line_edits();
+            let (b, tab, f) = (&self.buffer, self.tab, &mut self.folds);
+            let at = |l| region(b, tab, l);
+            let low = match parts {
+                Some(p) => f.map_edits(&p, b.len_lines(), at),
+                None => f.map_edit(line, tail, b.len_lines(), at),
+            };
             from = low.map_or(from, |l| Some(l.min(line)));
         }
         if !self.folds.is_empty() {
@@ -918,9 +937,35 @@ impl Editor {
                 };
                 let (line, r) = w.locate(b, f, row);
                 if w.row_of_line(b, f, line) + r != row {
-                    return (b.len_chars(), goal);
+                    return (doc_end_shown(b, f), goal);
                 }
                 (w.char_at_x(b, line, r, goal), goal)
+            })
+        });
+        self.act(cx, |_| {});
+    }
+
+    /// Home/End: while wrapping, to the visual row's start/end first, then the line's.
+    fn home_end(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        self.sync_edits();
+        let Some(w) = self.wrap.as_mut().filter(|w| w.wraps) else {
+            return self.act(cx, |b| if end { b.end(extend) } else { b.home(extend) });
+        };
+        self.buffer.tracked(|b| {
+            b.vertical_with(extend, |b, head, _| {
+                let line = b.line_of(head);
+                let ls = b.line_start(line);
+                let wr = w.wrap(b, line);
+                let to = ls
+                    + match end {
+                        true => wr.end_from(head - ls, b.line_end(line) - ls),
+                        false => {
+                            let blank = line_chars(b, line).take_while(|c| c.is_whitespace());
+                            wr.home_from(head - ls, blank.count())
+                        }
+                    };
+                // The goal Up/Down keep after this, as after a plain Home/End.
+                (to, w.x_col(b, to))
             })
         });
         self.act(cx, |_| {});
@@ -1046,11 +1091,49 @@ impl Editor {
         cx.notify();
     }
 
+    /// Header lines of the folds, for the session.
+    pub(crate) fn fold_headers(&self) -> Vec<usize> {
+        self.folds.folds().iter().map(|f| f.start).collect()
+    }
+
+    /// Toggle Word Wrap's choice, None if it follows the setting.
+    pub(crate) fn wrap_choice(&self) -> Option<bool> {
+        self.wrap_on
+    }
+
+    /// The top line and the rows of it scrolled past, for the session; a restored tab not
+    /// drawn yet gives back what it was restored with.
+    pub(crate) fn top_line(&self) -> Option<(usize, f32)> {
+        self.pending_top.or(self.top)
+    }
+
+    /// Put back a session's folds (by header, dropping any whose region is gone), wrap
+    /// choice and top line (scrolled to on the first frame).
+    pub(crate) fn restore_layout(
+        &mut self,
+        headers: &[usize],
+        wrap: Option<bool>,
+        top: Option<(usize, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wrap_on = wrap;
+        self.pending_top = top;
+        let (b, tab) = (&self.buffer, crate::settings::get(cx).tab_size);
+        self.tab = tab;
+        self.folds.set_lines(b.len_lines());
+        let regions = headers
+            .iter()
+            .filter_map(|&h| (h < b.len_lines()).then(|| region(b, tab, h)).flatten());
+        self.folds.add_all(regions);
+        cx.notify();
+    }
+
     /// The minimap beside the text, sized from the last frame's layout (none before the first).
-    /// The scroll position as if nothing wrapped (what the minimap shows), from a visual one.
+    /// The scroll position as if nothing wrapped and folded lines were gone (what the minimap
+    /// shows), from a visual one.
     fn line_space_y(&mut self, lh: f32) -> f32 {
         let ((line, _), into) = self.top_row(lh);
-        line as f32 * lh + into.min(lh)
+        self.folds.visible_index(line) as f32 * lh + into.min(lh)
     }
 
     /// The minimap draws lines unwrapped: its scroll positions are in line heights.
@@ -1059,6 +1142,8 @@ impl Editor {
             self.mini_shown.set(false);
             return None;
         }
+        // Folds follow any edit since the last frame before their lines are counted.
+        self.sync_edits();
         // Judge the whole pane (text + minimap if it was drawn), so hiding it can't flip it back.
         let l = self.layout.as_ref()?;
         let pane = l.width
@@ -1072,7 +1157,9 @@ impl Editor {
             return None;
         }
         let lh = l.line_height / px(1.);
-        let total = self.buffer.len_lines();
+        // Folded lines get no minimap row, as in the text.
+        let lines = self.buffer.len_lines();
+        let total = lines - self.folds.hidden_in(0..lines);
         let m = Minimap {
             total_lines: total,
             lh,
@@ -1082,25 +1169,33 @@ impl Editor {
         let y = self.line_space_y(lh);
         let lines = m.visible_lines(y);
         let fg = themed(|s| s.foreground, TEXT_FG);
+        let mut line = self.folds.nth_visible(lines.start);
+        let len = self.buffer.len_lines();
         let rows = lines
             .clone()
-            .map(|i| {
+            .map_while(|_| {
+                let i = line;
+                if i >= len {
+                    return None;
+                }
+                line = self.folds.next_visible(line + 1);
                 let spans: Option<Vec<(usize, Hsla)>> = self.highlighter.cached(i).map(|sp| {
                     sp.iter()
                         .map(|(n, st)| (*n, to_hsla(st.foreground)))
                         .collect()
                 });
-                colored_blocks(
+                Some(colored_blocks(
                     &self.buffer.line_prefix(i, MINI_COLS),
                     spans.as_deref(),
                     fg,
                     MINI_COLS,
-                )
+                ))
             })
             .collect();
         let jump = move |ed: &mut Self, to: f32, cx: &mut Context<Self>| {
-            let line = (to / lh).floor().max(0.);
-            let to = ed.y_for_row((line as usize, 0), to - line * lh, lh);
+            let k = (to / lh).floor().max(0.);
+            let line = (ed.folds.nth_visible(k as usize)).min(ed.buffer.len_lines() - 1);
+            let to = ed.y_for_row((line, 0), to - k * lh, lh);
             let max = lh * ed.total_rows().saturating_sub(1) as f32;
             ed.scroll.pixels(ed.scroll.y - to, max);
             cx.notify();
@@ -1206,7 +1301,24 @@ impl Editor {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.close_completion();
-        if ev.modifiers.alt || ev.button == MouseButton::Middle {
+        if ev.modifiers.alt && ev.modifiers.control && ev.button == MouseButton::Left {
+            // Ctrl+Alt+click: caret there, then Goto Definition on the word.
+            let at = self.index_for_point(ev.position);
+            self.buffer.tracked(|b| {
+                b.collapse();
+                b.move_to(at, false);
+            });
+            self.marked = None;
+            cx.notify();
+            // Two frames on: the first draw tells the workspace this pane now has focus.
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, cx| {
+                    window.dispatch_action(Box::new(crate::workspace::GotoDefinition), cx)
+                })
+            });
+            return;
+        }
+        if (ev.modifiers.alt && !ev.modifiers.control) || ev.button == MouseButton::Middle {
             let at = self.line_col_for_point(ev.position);
             let tab = crate::settings::get(cx).tab_size;
             self.buffer.tracked(|b| b.column_select(at, at, tab));
@@ -1554,6 +1666,10 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Down, _, cx| this.up_down(1, cx)))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(-1, true, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(1, true, cx)))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.home_end(false, false, cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.home_end(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectHome, _, cx| this.home_end(false, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnd, _, cx| this.home_end(true, true, cx)))
             .on_action(cx.listener(|this, _: &ToggleWordWrap, _, cx| {
                 this.wrap_on = Some(!this.wrapping(cx));
                 cx.notify();
@@ -1607,8 +1723,6 @@ impl Render for Editor {
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
             WordLeft => |b| b.word_left(false), WordRight => |b| b.word_right(false),
             SelectWordLeft => |b| b.word_left(true), SelectWordRight => |b| b.word_right(true),
-            Home => |b| b.home(false), End => |b| b.end(false),
-            SelectHome => |b| b.home(true), SelectEnd => |b| b.end(true),
             DocStart => |b| b.doc_start(false), DocEnd => |b| b.doc_end(false),
             SelectDocStart => |b| b.doc_start(true), SelectDocEnd => |b| b.doc_end(true),
             DuplicateLine => |b| b.duplicate_lines(), DeleteLine => |b| b.delete_lines(),
@@ -2085,6 +2199,12 @@ impl Element for TextArea {
                     ed.hscroll.set_y(0.);
                 }
             }
+            if let Some((line, into)) = ed.pending_top.take() {
+                let line = line.min(ed.buffer.len_lines() - 1);
+                let rows = (ed.wrap.as_mut()).map_or(1, |w| w.wrap(&ed.buffer, line).rows());
+                let y = ed.y_for_row((line, 0), into.min(rows as f32) * lh_f, lh_f);
+                ed.scroll.set_y(y);
+            }
             let total_rows = ed.total_rows();
             let max = lh_f * total_rows.saturating_sub(1) as f32;
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
@@ -2123,6 +2243,10 @@ impl Element for TextArea {
                     .map(|l| (l, 0, None))
                     .collect(),
             };
+            if let Some(&(line, r, _)) = rows.first() {
+                let into = (ed.scroll.y / lh_f - first_row as f32).clamp(0., 1.);
+                ed.top = Some((line, r as f32 + into));
+            }
             // The lines in view, ascending; folds can leave gaps between them.
             let mut shown: Vec<usize> = rows.iter().map(|r| r.0).collect();
             shown.dedup();
@@ -2604,6 +2728,13 @@ mod tests {
         assert_eq!(w.locate(&b, &f, 4), (4, 0));
         assert_eq!(w.total(&b, &f), 5);
         assert_eq!(w.row_of_char(&b, &f, b.line_start(4) + 1), 4);
+    }
+
+    #[test]
+    fn a_move_past_the_end_stops_before_a_fold_reaching_it() {
+        let b = Buffer::from_str("a\nfn {\n  x\n  y");
+        assert_eq!(doc_end_shown(&b, &folds(&b, &[(1, 3)])), b.line_end(1));
+        assert_eq!(doc_end_shown(&b, &folds(&b, &[(1, 2)])), b.len_chars());
     }
 
     #[test]

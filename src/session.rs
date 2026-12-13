@@ -53,6 +53,13 @@ pub struct Tab {
     pub mtime: Option<SystemTime>,
     /// Set Syntax's choice, or None for the syntax the path picks.
     pub syntax: Option<String>,
+    /// Header lines of the folds.
+    pub folds: Vec<usize>,
+    /// Toggle Word Wrap's choice for this tab, or None to follow the setting.
+    pub wrap: Option<bool>,
+    /// The line at the top of the view and how many of its rows are scrolled past, which
+    /// unlike `scroll_y` holds when the wrap width changes. None in older sessions.
+    pub top: Option<(usize, f32)>,
 }
 
 /// What autosave compares to see whether anything changed since its last write.
@@ -167,6 +174,11 @@ impl Session {
                 if !(t.scroll_y >= 0. && t.scroll_y.is_finite()) {
                     t.scroll_y = 0.;
                 }
+                if let Some((_, rows)) = &mut t.top
+                    && !(*rows >= 0. && rows.is_finite())
+                {
+                    *rows = 0.;
+                }
                 tabs.push(t);
             }
             if tabs.is_empty() {
@@ -255,6 +267,9 @@ mod tests {
                             crlf: true,
                             mtime: Some(t),
                             syntax: Some("Python".into()),
+                            folds: vec![2, 9],
+                            wrap: Some(false),
+                            top: Some((40, 1.5)),
                         },
                         unsaved(None, "untitled"),
                     ],
@@ -284,6 +299,10 @@ mod tests {
         let s = load(&d).unwrap();
         assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("hi"));
         assert_eq!(s.panes[0].tabs[0].syntax, None);
+        // Nor did it have folds, a wrap toggle or a top line.
+        assert!(s.panes[0].tabs[0].folds.is_empty());
+        assert_eq!(s.panes[0].tabs[0].wrap, None);
+        assert_eq!(s.panes[0].tabs[0].top, None);
     }
 
     fn snapshot(version: u64, caret: usize) -> Snapshot {
@@ -533,8 +552,10 @@ mod tests {
         let mut t = unsaved(None, "x");
         t.sels.clear();
         t.scroll_y = f32::NAN;
+        t.top = Some((3, f32::INFINITY));
         let mut neg = unsaved(None, "y");
         neg.scroll_y = -40.;
+        neg.top = Some((3, -1.));
         let s = Session {
             panes: vec![Pane {
                 tabs: vec![t, neg],
@@ -546,6 +567,8 @@ mod tests {
         assert_eq!(s.panes[0].tabs[0].sels, vec![(0, 0)]);
         assert_eq!(s.panes[0].tabs[0].scroll_y, 0.);
         assert_eq!(s.panes[0].tabs[1].scroll_y, 0.);
+        assert_eq!(s.panes[0].tabs[0].top, Some((3, 0.)));
+        assert_eq!(s.panes[0].tabs[1].top, Some((3, 0.)));
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct FoldSet {
     folds: Vec<Region>,
     /// Hidden lines: the folds' hidden ranges merged, sorted and disjoint.
     hidden: Vec<Range<usize>>,
+    /// Hidden lines before each range of `hidden`, then in all of them.
+    skipped: Vec<usize>,
     /// Lines in the document the folds are for.
     lines: usize,
 }
@@ -195,7 +197,7 @@ impl FoldSet {
 
     pub fn clear(&mut self) {
         self.folds.clear();
-        self.hidden.clear();
+        self.rebuild();
     }
 
     /// The outermost fold hiding `line`, by its header.
@@ -216,6 +218,13 @@ impl FoldSet {
                 _ => self.hidden.push(r),
             }
         }
+        self.skipped.clear();
+        let mut n = 0;
+        for h in &self.hidden {
+            self.skipped.push(n);
+            n += h.len();
+        }
+        self.skipped.push(n);
     }
 
     /// The fold headed by `line`.
@@ -250,6 +259,30 @@ impl FoldSet {
         }
     }
 
+    /// Lines not hidden before `line`: its row with every line one row.
+    pub fn visible_index(&self, line: usize) -> usize {
+        let i = self.hidden.partition_point(|h| h.end <= line);
+        let inside = self
+            .hidden
+            .get(i)
+            .map_or(0, |h| line.saturating_sub(h.start));
+        line - self.skipped.get(i).copied().unwrap_or(0) - inside
+    }
+
+    /// The line `visible_index` gives `k` for.
+    pub fn nth_visible(&self, k: usize) -> usize {
+        // The ranges starting at or before visible line k, by binary search.
+        let (mut lo, mut hi) = (0, self.hidden.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.hidden[mid].start - self.skipped[mid] <= k {
+                true => lo = mid + 1,
+                false => hi = mid,
+            }
+        }
+        k + self.skipped.get(lo).copied().unwrap_or(0)
+    }
+
     /// Hidden lines within `lines`.
     pub fn hidden_in(&self, lines: Range<usize>) -> usize {
         let i = self.hidden.partition_point(|h| h.end <= lines.start);
@@ -260,10 +293,8 @@ impl FoldSet {
             .sum()
     }
 
-    /// Follow an edit: lines from `first` on changed, the last `tail` lines did not, and the
-    /// document is now `lines` long. Folds above stay, folds below shift, and folds the edit
-    /// touched are kept only if `region_at` their header still gives the same region.
-    /// Returns the lowest header of a touched fold (hidden lines may change from there).
+    /// Follow an edit known only as a span: lines from `first` on changed, the last `tail` lines
+    /// did not, and the document is now `lines` long. See `map_edits`.
     pub fn map_edit(
         &mut self,
         first: usize,
@@ -271,36 +302,80 @@ impl FoldSet {
         lines: usize,
         region_at: impl Fn(usize) -> Option<Region>,
     ) -> Option<usize> {
-        let d = lines as isize - self.lines as isize;
-        let after = self.lines.saturating_sub(tail);
-        let mut low: Option<usize> = None;
-        for f in std::mem::take(&mut self.folds) {
-            if f.end < first {
-                self.folds.push(f);
-            } else if f.start >= after {
-                let shift = |l: usize| (l as isize + d) as usize;
-                self.folds.push(Region {
-                    start: shift(f.start),
-                    end: shift(f.end),
-                    closer: f.closer,
-                });
-            } else {
-                low = Some(low.map_or(f.start, |l| l.min(f.start)));
-                // A header inside the edit may have moved with the lines below it.
-                let start = match f.start <= first {
-                    true => f.start,
-                    false => f.start.saturating_add_signed(d),
-                };
-                // Kept only if its end is below the edit and its region is unchanged.
-                if start >= first.min(f.start)
-                    && f.end >= after
-                    && let Some(r) = region_at(start)
-                    && r.end as isize == f.end as isize + d
-                {
-                    self.folds.push(r);
+        let last = |n: usize| n.saturating_sub(tail + 1).max(first);
+        let part = (first, last(self.lines), last(lines));
+        self.map_edits(&[vec![part]], lines, region_at)
+    }
+
+    /// Follow edits, oldest first, leaving a document `lines` long. Each edit is its parts
+    /// `(first, last, new_last)`: lines `first..=last` became `first..=new_last`, ascending,
+    /// numbered as before that edit. Untouched folds shift; a fold a part touches is kept only
+    /// if `region_at` its moved header gives a region ending where its end line went.
+    /// Returns the lowest header of a touched fold (hidden lines may change from there).
+    pub fn map_edits(
+        &mut self,
+        edits: &[Vec<(usize, usize, usize)>],
+        lines: usize,
+        region_at: impl Fn(usize) -> Option<Region>,
+    ) -> Option<usize> {
+        // Per fold: header, the lines its end may now be on, touched, closer.
+        let mut v: Vec<(usize, usize, usize, bool, bool)> = (self.folds.iter())
+            .map(|f| (f.start, f.end, f.end, false, f.closer))
+            .collect();
+        for parts in edits {
+            // Line count change from the parts above each part, then from all of them.
+            let mut before = Vec::with_capacity(parts.len() + 1);
+            let mut d = 0isize;
+            for p in parts {
+                before.push(d);
+                d += p.2 as isize - p.1 as isize;
+            }
+            before.push(d);
+            // The part holding `line` (Ok) or the index of the first part below it (Err).
+            let find = |line: usize| {
+                let i = parts.partition_point(|p| p.1 < line);
+                match parts.get(i) {
+                    Some(p) if p.0 <= line => Ok(i),
+                    _ => Err(i),
                 }
+            };
+            let at = |i: usize, line: usize| line.saturating_add_signed(before[i]);
+            for f in &mut v {
+                let (Ok(i) | Err(i)) = find(f.0);
+                f.3 |= parts.get(i).is_some_and(|p| p.0 <= f.2);
+                f.0 = match find(f.0) {
+                    // An edit starting on the header line keeps it there; one ending on it
+                    // carries it with the lines below.
+                    Ok(i) if parts[i].0 == f.0 => at(i, f.0),
+                    Ok(i) => at(i, f.0 + parts[i].2)
+                        .saturating_sub(parts[i].1)
+                        .max(at(i, parts[i].0)),
+                    Err(i) => at(i, f.0),
+                };
+                f.1 = match find(f.1) {
+                    Ok(i) => at(i, parts[i].0),
+                    Err(i) => at(i, f.1),
+                };
+                f.2 = match find(f.2) {
+                    Ok(i) => at(i, parts[i].2),
+                    Err(i) => at(i, f.2),
+                };
             }
         }
+        let mut low: Option<usize> = None;
+        self.folds = (v.into_iter())
+            .filter_map(|(start, lo, hi, touched, closer)| {
+                if !touched {
+                    return Some(Region {
+                        start,
+                        end: lo,
+                        closer,
+                    });
+                }
+                low = Some(low.map_or(start, |l| l.min(start)));
+                region_at(start).filter(|r| (lo..=hi).contains(&r.end))
+            })
+            .collect();
         self.lines = lines;
         self.folds.sort_by_key(|f| f.start);
         self.folds.dedup_by_key(|f| f.start);
@@ -420,6 +495,33 @@ mod tests {
     }
 
     #[test]
+    fn visible_lines_count_past_folds() {
+        // Lines 2-4 and 7-8 hidden.
+        let s = set(&[reg(1, 4, true), reg(6, 8, true)], 12);
+        let shown = [0, 1, 5, 6, 9, 10, 11];
+        for (k, &l) in shown.iter().enumerate() {
+            assert_eq!(s.visible_index(l), k);
+            assert_eq!(s.nth_visible(k), l);
+        }
+        let none = set(&[], 3);
+        assert_eq!((none.visible_index(2), none.nth_visible(2)), (2, 2));
+    }
+
+    #[test]
+    fn visible_lines_are_cheap_on_110k_lines() {
+        let folds: Vec<Region> = (0..27_500).map(|i| reg(i * 4, i * 4 + 3, true)).collect();
+        let mut s = set(&[], 110_000);
+        s.add_all(folds);
+        let t = std::time::Instant::now();
+        let mut sum = 0;
+        for k in 0..10_000 {
+            sum += s.visible_index(s.nth_visible(k * 2));
+        }
+        assert!(sum > 0);
+        assert!(t.elapsed().as_millis() < 50, "{:?}", t.elapsed());
+    }
+
+    #[test]
     fn fold_set_follows_edits() {
         let folds = [reg(2, 4, false), reg(10, 12, false), reg(20, 25, true)];
         // Two lines inserted inside line 15: folds above stay, below shift.
@@ -445,5 +547,105 @@ mod tests {
         let mut s = set(&folds, 30);
         s.map_edit(9, 19, 29, |l| (l == 9).then_some(reg(9, 11, false)));
         assert_eq!(s.folds(), &[folds[0], reg(9, 11, false), reg(19, 24, true)]);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::buffer::{Buffer, Selection};
+    use crate::display::leading_cols;
+
+    fn text_of(b: &Buffer, l: usize) -> String {
+        b.line_text(l).trim_end_matches('\n').to_string()
+    }
+
+    fn region_of(b: &Buffer, line: usize) -> Option<Region> {
+        region_at(
+            line,
+            b.len_lines(),
+            |l| leading_cols(text_of(b, l).chars(), 4, 400),
+            |l| is_closer(text_of(b, l).trim()),
+        )
+    }
+
+    /// What `Editor::sync_edits` does with the buffer's edit tracking.
+    fn sync(b: &mut Buffer, s: &mut FoldSet) {
+        let edits = b.take_line_edits().unwrap();
+        s.map_edits(&edits, b.len_lines(), |l| region_of(b, l));
+    }
+
+    fn folded(b: &Buffer, header: usize) -> FoldSet {
+        let mut s = FoldSet::default();
+        s.set_lines(b.len_lines());
+        s.add(region_of(b, header).unwrap());
+        s
+    }
+
+    const DOC: &str = "a\nfn f() {\n    x\n}\nb";
+
+    fn fold_1_3() -> [Region; 1] {
+        [Region {
+            start: 1,
+            end: 3,
+            closer: true,
+        }]
+    }
+
+    #[test]
+    fn review_multi_cursor_typing_around_a_fold_keeps_it() {
+        let mut b = Buffer::from_str(DOC);
+        let mut s = folded(&b, 1);
+        // Carets at the end of line 0 and of line 4, both visible.
+        let (e0, e4) = (b.line_end(0), b.line_end(4));
+        b.select_ranges(&[e0..e0, e4..e4]);
+        b.insert("z");
+        sync(&mut b, &mut s);
+        assert_eq!(s.folds(), &fold_1_3());
+        // Undo, then a newline typed on both lines in one go (two edits in one sync).
+        b.undo();
+        sync(&mut b, &mut s);
+        assert_eq!(s.folds(), &fold_1_3());
+        b.insert("\n");
+        b.insert("q");
+        sync(&mut b, &mut s);
+        let moved = Region {
+            start: 2,
+            end: 4,
+            closer: true,
+        };
+        assert_eq!(s.folds(), &[moved]);
+    }
+
+    #[test]
+    fn review_save_tidy_around_a_fold_keeps_it() {
+        let mut b = Buffer::from_str("a \nfn f() {\n    x\n}\nb ");
+        let mut s = folded(&b, 1);
+        b.set_selection(Selection::caret(0));
+        let (e0, e4) = (b.line_end(0), b.line_end(4));
+        // trim_trailing_white_space_on_save on lines 0 and 4
+        b.replace_keeping_selections(vec![
+            (e0 - 1..e0, String::new()),
+            (e4 - 1..e4, String::new()),
+        ]);
+        sync(&mut b, &mut s);
+        assert_eq!(s.folds(), &fold_1_3());
+    }
+
+    #[test]
+    fn review_newline_at_eof_keeps_a_fold_reaching_the_end() {
+        let mut b = Buffer::from_str("def f():\n    a\n    b");
+        let mut s = folded(&b, 0);
+        b.set_selection(Selection::caret(0));
+        let n = b.len_chars();
+        // ensure_newline_at_eof_on_save
+        b.replace_keeping_selections(vec![(n..n, "\n".into())]);
+        sync(&mut b, &mut s);
+        let want = Region {
+            start: 0,
+            end: 2,
+            closer: false,
+        };
+        assert_eq!(s.folds(), &[want]);
     }
 }

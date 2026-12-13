@@ -276,6 +276,26 @@ impl Wrap {
     pub fn row_x(&self, r: usize) -> usize {
         if r == 0 { 0 } else { self.indent }
     }
+
+    /// Home from line char `c`: the start of its row, then the line's first non-blank
+    /// (`indent_end`), then column 0.
+    pub fn home_from(&self, c: usize, indent_end: usize) -> usize {
+        let start = self.row_start(self.row_of(c)).0;
+        match c {
+            _ if start > 0 && c != start => start,
+            _ if c == indent_end => 0,
+            _ => indent_end,
+        }
+    }
+
+    /// End from line char `c` in a line `len` chars long: the end of its row (before its
+    /// last char, which would draw on the next row), then the line's end.
+    pub fn end_from(&self, c: usize, len: usize) -> usize {
+        match self.breaks.get(self.row_of(c)) {
+            Some(&(next, _)) if c + 1 != next => next - 1,
+            _ => len,
+        }
+    }
 }
 
 /// Like `expand_cols` for one wrapped row: `chars` start at line char `first.0`, which is
@@ -429,6 +449,26 @@ impl DisplayLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_and_end_stop_at_the_row_then_the_line() {
+        // Rows "aaaa ", "bbbb ", "cccc".
+        let w = wrap_str("aaaa bbbb cccc", 4, 6);
+        assert_eq!(w.breaks, vec![(5, 5), (10, 10)]);
+        assert_eq!(w.end_from(0, 14), 4);
+        assert_eq!(w.end_from(4, 14), 14);
+        assert_eq!(w.end_from(7, 14), 9);
+        assert_eq!(w.end_from(12, 14), 14);
+        assert_eq!(w.home_from(7, 0), 5);
+        assert_eq!(w.home_from(5, 0), 0);
+        assert_eq!(w.home_from(12, 0), 10);
+        assert_eq!(w.home_from(2, 0), 0);
+        // On the first row, Home toggles between the indent and column 0.
+        let w = wrap_str("  aa bb cc", 4, 6);
+        assert_eq!(w.home_from(1, 2), 2);
+        assert_eq!(w.home_from(2, 2), 0);
+        assert_eq!(w.home_from(w.breaks[0].0, 2), 2);
+    }
 
     #[test]
     fn no_tabs_is_identity() {
