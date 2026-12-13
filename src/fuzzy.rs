@@ -69,10 +69,11 @@ pub fn score(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
         .filter_map(|j| dp[n - 1][j].map(|v| (j, v)))
         .max_by_key(|&(j, v)| (v, Reverse(j)))?;
 
-    // A contiguous occurrence of the whole query outranks any scattered alignment:
-    // the bonus exceeds the most a scatter can gain (word start + file name per char).
+    // A contiguous occurrence of the whole query starting at a word start outranks any
+    // scattered alignment: the bonus exceeds the most a scatter can gain per char.
+    // Mid-word runs get no bonus, so acronyms (fb -> foo_bar) still beat surfboard.
     let run = (0..=m - n)
-        .filter(|&s| (0..n).all(|k| lower(c[s + k]) == q[k]))
+        .filter(|&s| bonus[s] >= WORD_START && (0..n).all(|k| lower(c[s + k]) == q[k]))
         .map(|s| {
             let v = bonus[s..s + n].iter().sum::<i64>() + (n as i64 - 1) * CONSECUTIVE;
             (s, v + CONTIGUOUS * n as i64)
@@ -167,14 +168,24 @@ mod tests {
     }
 
     #[test]
-    fn test_score_contiguous_beats_word_start_scatter() {
-        // "ab": contiguous mid-word ab vs scattered a_b with a word start, same length
-        let a = score("ab", "xxabx").unwrap().0;
-        let b = score("ab", "xa_bx").unwrap().0;
+    fn test_score_word_start_beats_consecutive() {
+        // "ab": word starts a_b vs consecutive mid-word ab, same length
+        let a = score("ab", "xa_bx").unwrap().0;
+        let b = score("ab", "xxabx").unwrap().0;
         assert!(a > b, "{a} vs {b}");
-        // among contiguous runs, a word start beats mid-word
+    }
+
+    #[test]
+    fn test_score_word_start_run_beats_scatter_and_mid_word() {
         let w = score("ab", "x_abx").unwrap().0;
-        assert!(w > a, "{w} vs {a}");
+        let a = score("ab", "xa_bx").unwrap().0;
+        let b = score("ab", "xxabx").unwrap().0;
+        assert!(w > a && w > b, "{w} vs {a}, {b}");
+    }
+
+    #[test]
+    fn test_score_acronym_beats_mid_word_run() {
+        assert_eq!(order("fb", &["surfboard", "foo_bar"])[0], "foo_bar");
     }
 
     fn order(query: &str, items: &[&str]) -> Vec<String> {
