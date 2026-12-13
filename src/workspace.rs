@@ -5,6 +5,7 @@ use crate::build::{BuildEvent, BuildPanel, BuildSystem};
 use crate::editor::{
     ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
 };
+use crate::encoding::Encoding;
 use crate::files::{self, list_files};
 use crate::findbar::{FindBar, FindEvent};
 use crate::findinfiles::{self, Generation, Hit};
@@ -83,6 +84,57 @@ actions!(
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = workspace, no_json)]
 pub struct SetSyntax(pub String);
+
+/// Indentation, line ending and encoding commands from the palette, for the active editor.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct FileFormat(pub Format);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    ConvertIndentation {
+        to_spaces: bool,
+    },
+    IndentUsingSpaces,
+    TabWidth(usize),
+    /// "CRLF", "LF" or "CR".
+    LineEnding(&'static str),
+    SaveWith(Encoding),
+    ReopenWith(Encoding),
+}
+
+/// The palette's `FileFormat` entries, Sublime's wording.
+fn format_commands() -> Vec<(String, Format)> {
+    let mut v: Vec<(String, Format)> = vec![
+        (
+            "Indentation: Convert to Spaces".into(),
+            Format::ConvertIndentation { to_spaces: true },
+        ),
+        (
+            "Indentation: Convert to Tabs".into(),
+            Format::ConvertIndentation { to_spaces: false },
+        ),
+        ("Indent Using Spaces".into(), Format::IndentUsingSpaces),
+    ];
+    v.extend([2, 4, 8].map(|w| (format!("Tab Width: {w}"), Format::TabWidth(w))));
+    v.extend(
+        [("Windows", "CRLF"), ("Unix", "LF"), ("Mac", "CR")]
+            .map(|(os, e)| (format!("Line Endings: {os}"), Format::LineEnding(e))),
+    );
+    for e in Encoding::ALL {
+        v.push((
+            format!("Save with Encoding: {}", e.name()),
+            Format::SaveWith(e),
+        ));
+    }
+    for e in Encoding::ALL {
+        v.push((
+            format!("Reopen with Encoding: {}", e.name()),
+            Format::ReopenWith(e),
+        ));
+    }
+    v
+}
 
 /// The command palette's name for an action: Sublime's wording where `humanize` differs.
 fn command_label(name: &str) -> String {
@@ -452,6 +504,8 @@ impl Workspace {
                     folds: ed.fold_headers(),
                     wrap: ed.wrap_choice(),
                     top: ed.top_line(),
+                    cr: b.cr,
+                    encoding: b.encoding,
                 });
             }
             out
@@ -1303,6 +1357,80 @@ impl Workspace {
         self.set_status(msg, cx);
     }
 
+    fn file_format(&mut self, a: &FileFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.active_editor().clone();
+        let s = crate::settings::get(cx).clone();
+        let act = |cx: &mut Context<Self>, f: &dyn Fn(&mut Buffer)| {
+            ed.update(cx, |ed, cx| ed.act(cx, f));
+        };
+        match a.0 {
+            Format::ConvertIndentation { to_spaces } => act(cx, &|b| {
+                let width = b.indent_style(&s).1;
+                b.convert_indentation(to_spaces, width)
+            }),
+            Format::IndentUsingSpaces => act(cx, &|b| b.use_spaces = Some(!b.indent_style(&s).0)),
+            Format::TabWidth(w) => act(cx, &|b| b.tab_width = Some(w)),
+            Format::LineEnding(e) => act(cx, &|b| b.set_line_ending(e)),
+            Format::SaveWith(enc) => {
+                let text = ed.read(cx).buffer().rope().to_string();
+                if let Err(e) = crate::encoding::encode(&text, enc) {
+                    return self.set_status(format!("Not saved: {e}"), cx);
+                }
+                act(cx, &|b| (b.encoding, b.forced_encoding) = (enc, None));
+                // The palette is still dispatching: save once it has finished.
+                cx.defer_in(window, move |_, window, cx| {
+                    ed.focus_handle(cx)
+                        .dispatch_action(&crate::editor::Save, window, cx);
+                });
+            }
+            Format::ReopenWith(enc) => self.reopen_with(ed, enc, window, cx),
+        }
+    }
+
+    /// Reopen with Encoding: read the file again as `enc`, asking first if that drops edits.
+    fn reopen_with(
+        &mut self,
+        ed: Entity<Editor>,
+        enc: Encoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (dirty, name) = (ed.read(cx).is_dirty(), ed.read(cx).file_name());
+        if ed.read(cx).path().is_none() {
+            return self.set_status("Reopen with Encoding needs a saved file".into(), cx);
+        }
+        let confirm = dirty.then(|| {
+            let msg = format!(
+                "Discard unsaved changes in {name} and reopen it as {}?",
+                enc.name()
+            );
+            window.prompt(PromptLevel::Warning, &msg, None, &["Reopen", "Cancel"], cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(confirm) = confirm
+                && confirm.await != Ok(0)
+            {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let result = ed.update(cx, |ed, cx| {
+                    let old = ed.buffer().forced_encoding;
+                    ed.act(cx, |b| b.forced_encoding = Some(enc));
+                    let result = ed.reload(cx);
+                    if result.is_err() {
+                        ed.act(cx, |b| b.forced_encoding = old);
+                    }
+                    result
+                });
+                if let Err(e) = result {
+                    this.set_status(format!("Can't reopen {name} as {}: {e}", enc.name()), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Ask to discard unsaved changes if any editor has them. 0 from the receiver means "discard".
     pub fn ask_close(
         &self,
@@ -1500,6 +1628,10 @@ impl Workspace {
         for name in crate::highlight::syntax_names() {
             labels.push(format!("Set Syntax: {name}"));
             cmds.push((Box::new(SetSyntax(name.into())), String::new()));
+        }
+        for (label, f) in format_commands() {
+            labels.push(label);
+            cmds.push((Box::new(FileFormat(f)), String::new()));
         }
         let palette = Palette {
             picker: Picker::new(labels),
@@ -1835,6 +1967,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
             .on_action(cx.listener(Self::set_syntax))
+            .on_action(cx.listener(Self::file_format))
             .on_action(cx.listener(Self::build))
             .on_action(cx.listener(Self::build_with))
             .on_action(cx.listener(|this, _: &crate::build::CancelBuild, _, cx| {
@@ -2902,7 +3035,11 @@ fn spot(ed: &Entity<Editor>, at: usize, cx: &gpui::App) -> Spot {
 /// None if there is neither or the file can't be read.
 fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
     let buffer = match (t.text, &t.path) {
-        (Some(text), _) => Buffer::unsaved(&text, t.path, t.crlf, t.mtime),
+        (Some(text), _) => {
+            let mut b = Buffer::unsaved(&text, t.path, t.crlf, t.mtime);
+            (b.cr, b.encoding) = (t.cr && !t.crlf, t.encoding);
+            b
+        }
         (None, Some(p)) => Buffer::open(p).ok()?,
         (None, None) => return None,
     };
