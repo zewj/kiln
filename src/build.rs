@@ -10,8 +10,8 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -444,8 +444,12 @@ fn run_step(
     // Read on another thread: a detached grandchild can hold the pipe open long after the step
     // exits, so the step ends when its process does, not when the pipe does.
     let muted = Arc::new(AtomicBool::new(false));
+    // Lines read so far, and whether the reader is waiting on a full channel (a busy panel).
+    let read = Arc::new(AtomicU64::new(0));
+    let sending = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let (tx2, cwd2, muted2) = (tx.clone(), cwd.to_path_buf(), muted.clone());
+    let (read2, sending2) = (read.clone(), sending.clone());
     std::thread::spawn(move || {
         let _done = done_tx; // dropped when reading ends, which wakes the waiter below
         let mut reader = BufReader::new(reader);
@@ -466,7 +470,11 @@ fn run_step(
                             col: l.col.map(|c| c.saturating_sub(1)),
                         })
                     });
-                    if tx2.send(Msg::Line(OutLine { text, target })).is_err() {
+                    read2.fetch_add(1, Ordering::SeqCst);
+                    sending2.store(true, Ordering::SeqCst);
+                    let sent = tx2.send(Msg::Line(OutLine { text, target }));
+                    sending2.store(false, Ordering::SeqCst);
+                    if sent.is_err() {
                         break; // nobody is listening any more
                     }
                 }
@@ -475,8 +483,18 @@ fn run_step(
     });
     let status = child.wait();
     *pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // Let the reader drain what the step wrote; give up after a moment if a child keeps the pipe.
-    let _ = done_rx.recv_timeout(Duration::from_millis(300));
+    // Let the reader drain what the step wrote. Stop once it sits idle on the pipe for a moment
+    // (a leftover child holds it open), but not while it is only waiting for a busy panel.
+    let t0 = Instant::now();
+    let mut seen = read.load(Ordering::SeqCst);
+    while let Err(RecvTimeoutError::Timeout) = done_rx.recv_timeout(Duration::from_millis(300)) {
+        let now = read.load(Ordering::SeqCst);
+        let busy = now != seen || sending.load(Ordering::SeqCst);
+        if !busy || t0.elapsed() > Duration::from_secs(10) {
+            break;
+        }
+        seen = now;
+    }
     muted.store(true, Ordering::SeqCst);
     Ok(status?.code())
 }
@@ -1035,6 +1053,24 @@ mod tests {
         assert_eq!(code, Some(0));
         let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
         assert_eq!(lines, ["started", "next"]);
+    }
+
+    #[test]
+    fn a_slow_reader_still_gets_every_line_before_done() {
+        let step: Vec<String> = if cfg!(windows) {
+            ["python", "-c", "for i in range(10300): print(i)"]
+                .map(String::from)
+                .to_vec()
+        } else {
+            shell("seq 0 10299")
+        };
+        let (_job, rx) = start(vec![step], std::env::temp_dir());
+        // The panel falls behind: the channel fills and the reader waits on it.
+        std::thread::sleep(Duration::from_millis(1500));
+        let (lines, code) = collect(rx);
+        assert_eq!(code, Some(0));
+        assert_eq!(lines.len(), 10300);
+        assert_eq!(lines.last().map(|l| l.trim_end()), Some("10299"));
     }
 
     #[test]
