@@ -1,11 +1,11 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
 use crate::buffer::{Buffer, SavedSelections, Selection};
-use crate::display::{DisplayLine, expand};
+use crate::display::{DisplayLine, cols, expand_cols};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::minimap::{Minimap, colored_blocks};
 use crate::minimap_view::MinimapView;
-use crate::scroll::{Reveal, Scroll};
+use crate::scroll::{Reveal, Scroll, col_window, max_x};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
@@ -176,9 +176,8 @@ const CURRENT_LINE: u32 = 0x26282d;
 const CARET: u32 = 0xaeafad;
 pub(crate) const STATUS_BG: u32 = 0x18191c;
 pub(crate) const ACCENT: u32 = 0xe5c07b;
-// shortcut: lines are cut at this many chars when drawn, fine while there is no horizontal
-// scroll; draw only the visible column range once horizontal scrolling exists.
-const MAX_DRAW_CHARS: usize = 1000;
+/// Lines longer than this many chars shape only the columns in view.
+const WINDOW_FROM: usize = 1000;
 
 /// Columns of a line the minimap draws.
 const MINI_COLS: usize = 100;
@@ -233,7 +232,10 @@ struct Layout {
     text_origin: Point<Pixels>,
     line_height: Pixels,
     first_line: usize,
-    lines: Vec<(ShapedLine, DisplayLine)>,
+    /// Per drawn line: where its shaped text starts on screen, the text, its char map.
+    lines: Vec<(Pixels, ShapedLine, DisplayLine)>,
+    /// Horizontal scroll limit from the lines in view, for the wheel.
+    max_x: f32,
     viewport_lines: usize,
     /// Text area size in px, for the minimap.
     height: f32,
@@ -244,6 +246,8 @@ pub struct Editor {
     buffer: Buffer,
     focus_handle: FocusHandle,
     scroll: Scroll,
+    /// Horizontal scroll; its `y` is the x offset in px.
+    hscroll: Scroll,
     marked: Option<Range<usize>>,
     layout: Option<Layout>,
     autoscroll: Option<Reveal>,
@@ -267,6 +271,7 @@ pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
 pub(crate) struct ViewState {
     sels: SavedSelections,
     scroll_y: f32,
+    scroll_x: f32,
 }
 
 impl Editor {
@@ -295,6 +300,7 @@ impl Editor {
             buffer,
             focus_handle: cx.focus_handle(),
             scroll: Scroll::default(),
+            hscroll: Scroll::default(),
             marked: None,
             layout: None,
             autoscroll: Some(Reveal::Keyboard),
@@ -359,12 +365,14 @@ impl Editor {
         ViewState {
             sels: self.buffer.save_selections(),
             scroll_y: self.scroll.y,
+            scroll_x: self.hscroll.y,
         }
     }
 
     pub(crate) fn restore_view(&mut self, view: &ViewState, cx: &mut Context<Self>) {
         self.buffer.restore_selections(&view.sels);
         self.scroll.set_y(view.scroll_y);
+        self.hscroll.set_y(view.scroll_x);
         self.autoscroll = None;
         self.marked = None;
         cx.notify();
@@ -466,10 +474,10 @@ impl Editor {
             return self.buffer.len_chars();
         }
         let start = self.buffer.line_start(row);
-        let Some((shaped, dl)) = l.lines.get(row - l.first_line) else {
+        let Some((x0, shaped, dl)) = l.lines.get(row - l.first_line) else {
             return start;
         };
-        let byte = shaped.closest_index_for_x(pos.x - l.text_origin.x);
+        let byte = shaped.closest_index_for_x(pos.x - *x0);
         start + dl.char_for_byte(byte)
     }
 
@@ -513,20 +521,29 @@ impl Editor {
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let lh = window.line_height();
-        let dy = ev.delta.pixel_delta(lh).y;
+        let d = ev.delta.pixel_delta(lh);
+        // Windows already turns shift+wheel into x; other platforms may not.
+        let (dx, dy) = if ev.modifiers.shift && d.x == px(0.) {
+            (d.y, px(0.))
+        } else {
+            (d.x, d.y)
+        };
         // The end of the file in the line height the text is drawn with, not the window default.
         let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
         let max = (drawn_lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
+        let max_x = self.layout.as_ref().map_or(0., |l| l.max_x);
         // Fractional line deltas come from hi-res wheels and touchpads: already smooth.
         let smooth = match ev.delta {
-            ScrollDelta::Lines(l) => l.y.fract() != 0.,
+            ScrollDelta::Lines(l) => l.y.fract() != 0. || l.x.fract() != 0.,
             ScrollDelta::Pixels(_) => true,
         };
-        if smooth {
-            self.scroll.pixels(dy / px(1.), max);
-        } else {
-            let now = self.epoch.elapsed().as_secs_f64();
-            self.scroll.wheel(dy / px(1.), max, now);
+        let now = self.epoch.elapsed().as_secs_f64();
+        for (s, d, max) in [(&mut self.scroll, dy, max), (&mut self.hscroll, dx, max_x)] {
+            if smooth {
+                s.pixels(d / px(1.), max);
+            } else {
+                s.wheel(d / px(1.), max, now);
+            }
         }
         self.autoscroll = None;
         cx.notify();
@@ -942,9 +959,9 @@ impl EntityInputHandler for Editor {
         let l = self.layout.as_ref()?;
         let at = self.buffer.utf16_to_char(range_utf16.start);
         let line = self.buffer.line_of(at);
-        let (shaped, dl) = l.lines.get(line.checked_sub(l.first_line)?)?;
+        let (x0, shaped, dl) = l.lines.get(line.checked_sub(l.first_line)?)?;
         let col = at - self.buffer.line_start(line);
-        let x = l.text_origin.x + shaped.x_for_index(dl.byte_for_char(col));
+        let x = *x0 + shaped.x_for_index(dl.byte_for_char(col));
         let y = l.text_origin.y + l.line_height * (line - l.first_line) as f32;
         Some(Bounds::new(point(x, y), size(px(2.), l.line_height)))
     }
@@ -988,6 +1005,10 @@ struct TextArea {
 }
 
 struct Prepaint {
+    /// Where text, selections and carets may draw: right of the gutter.
+    text_bounds: Bounds<Pixels>,
+    /// Current-line band, under everything and across the gutter.
+    bg: Vec<gpui::PaintQuad>,
     gutter: Vec<(Point<Pixels>, ShapedLine)>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     quads: Vec<gpui::PaintQuad>,
@@ -1053,23 +1074,63 @@ impl Element for TextArea {
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let viewport_lines = (bounds.size.height / lh).ceil() as usize;
 
+        let ts = window.text_system().clone();
+        let total = self.editor.read(cx).buffer.len_lines();
+        let digits = total.to_string().len().max(3);
+        let digit_w = ts
+            .shape_line(
+                "0".repeat(digits).into(),
+                font_size,
+                &[run(digits, rgb(TEXT_FG).into(), window)],
+                None,
+            )
+            .width;
+        let gutter_w = digit_w + px(28.);
+        let text_x = bounds.left() + gutter_w;
+        let space_w = digit_w / digits as f32;
+        let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
+
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
         let tab_size = crate::settings::get(cx).tab_size;
-        let spans: Vec<Vec<Span>> = self.editor.update(cx, |ed, _| {
+        let (spans, mx): (Vec<Vec<Span>>, f32) = self.editor.update(cx, |ed, _| {
             if let Some(line) = ed.buffer.take_edited_line() {
                 ed.highlighter.invalidate(line, &ed.buffer);
             }
             let lh_f = lh / px(1.);
             let max = lh_f * ed.buffer.len_lines().saturating_sub(1) as f32;
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
-            if let Some(kind) = ed.autoscroll.take() {
+            let reveal = ed.autoscroll.take();
+            if let Some(kind) = reveal {
                 let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * lh_f;
                 ed.scroll
                     .reveal(caret_y, lh_f, bounds.size.height / px(1.), kind);
             }
-            let mut more = ed.scroll.tick(ed.epoch.elapsed().as_secs_f64(), max);
+            let now = ed.epoch.elapsed().as_secs_f64();
+            let mut more = ed.scroll.tick(now, max);
             let (first, last) =
                 visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
+
+            // Horizontal limit from the lines in view plus the caret line, as Sublime does.
+            let b = &ed.buffer;
+            let head_line = b.line_of(b.sel.head);
+            let line_cols = |l| {
+                let (s, e) = (b.line_start(l), b.line_end(l));
+                // shortcut: a long line counts chars, not tab stops, so text past its tabs'
+                // extra width can stay out of reach; walk it if that ever matters.
+                if e - s > WINDOW_FROM {
+                    e - s
+                } else {
+                    cols(b.rope().chars_at(s).take(e - s), tab_size)
+                }
+            };
+            let longest = (first..last).chain([head_line]).map(line_cols).max();
+            let mx = max_x(longest.unwrap_or(0), cw, text_w);
+            if let Some(kind) = reveal {
+                let s = b.line_start(head_line);
+                let caret_col = cols(b.rope().chars_at(s).take(b.sel.head - s), tab_size);
+                ed.hscroll.reveal_x(caret_col as f32 * cw, cw, text_w, kind);
+            }
+            more |= ed.hscroll.tick(now, mx);
             // Parse at most a frame's worth of lines; the rest draw with stale or background
             // spans if known, else plain (an empty span list), until later frames catch up.
             let mut budget = FRAME_BUDGET;
@@ -1088,7 +1149,7 @@ impl Element for TextArea {
                 let e = self.editor.clone();
                 window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
-            spans
+            (spans, mx)
         });
 
         let ed = self.editor.read(cx);
@@ -1096,20 +1157,7 @@ impl Element for TextArea {
         let total = b.len_lines();
         let (first, last) = visible_lines(px(ed.scroll.y), lh, viewport_lines, total);
         let offset_y = bounds.top() - (px(ed.scroll.y) - lh * first as f32);
-
-        let ts = window.text_system().clone();
-        let digits = total.to_string().len().max(3);
-        let digit_w = ts
-            .shape_line(
-                "0".repeat(digits).into(),
-                font_size,
-                &[run(digits, rgb(TEXT_FG).into(), window)],
-                None,
-            )
-            .width;
-        let gutter_w = digit_w + px(28.);
-        let text_x = bounds.left() + gutter_w;
-        let space_w = digit_w / digits as f32;
+        let scroll_x = ed.hscroll.y;
 
         let (cur_line, _) = b.cursor_pos();
         let sels = b.selections();
@@ -1132,6 +1180,8 @@ impl Element for TextArea {
         let focused = ed.focus_handle.is_focused(window);
 
         let mut out = Prepaint {
+            text_bounds: Bounds::from_corners(point(text_x, bounds.top()), bounds.bottom_right()),
+            bg: vec![],
             gutter: vec![],
             lines: vec![],
             quads: vec![],
@@ -1141,17 +1191,32 @@ impl Element for TextArea {
 
         for (row, line) in (first..last).enumerate() {
             let y = offset_y + lh * row as f32;
-            let dl = expand(&b.line_prefix(line, MAX_DRAW_CHARS), tab_size);
+            let ls = b.line_start(line);
+            let le = b.line_end(line);
+            let window_cols = if le - ls > WINDOW_FROM {
+                col_window(scroll_x, cw, text_w)
+            } else {
+                0..usize::MAX
+            };
+            let dl = expand_cols(b.rope().chars_at(ls).take(le - ls), tab_size, window_cols);
+            // Screen x of the first drawn char.
+            let ox = text_x + px(dl.start_col as f32 * cw - scroll_x);
+            // Stale spans for an edited line would color the wrong slice of a cut line.
+            let line_bytes = b.rope().char_to_byte(le) - b.rope().char_to_byte(ls);
+            let row_spans = match &spans[row] {
+                s if s.iter().map(|s| s.0).sum::<usize>() == line_bytes => dl.spans(s),
+                _ => vec![],
+            };
             let text: SharedString = dl.text.clone().into();
             let shaped = ts.shape_line(
                 text.clone(),
                 font_size,
-                &runs_for(&dl.spans(&spans[row]), text.len(), window),
+                &runs_for(&row_spans, text.len(), window),
                 None,
             );
 
             if line == cur_line && single_caret {
-                out.quads.push(fill(
+                out.bg.push(fill(
                     Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)),
                     themed(|s| s.line_highlight, CURRENT_LINE),
                 ));
@@ -1173,8 +1238,6 @@ impl Element for TextArea {
                 .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
 
             // Selections on this line.
-            let ls = b.line_start(line);
-            let le = b.line_end(line);
             for sel in sels.iter().map(|s| s.range()) {
                 if sel.is_empty() || sel.start > le || sel.end < ls {
                     continue;
@@ -1188,7 +1251,7 @@ impl Element for TextArea {
                 }
                 if x1 > x0 {
                     out.quads.push(fill(
-                        Bounds::from_corners(point(text_x + x0, y), point(text_x + x1, y + lh)),
+                        Bounds::from_corners(point(ox + x0, y), point(ox + x1, y + lh)),
                         themed(|s| s.selection, SELECTION),
                     ));
                 }
@@ -1198,10 +1261,7 @@ impl Element for TextArea {
                 let x0 = shaped.x_for_index(dl.byte_for_char(p - ls));
                 let x1 = shaped.x_for_index(dl.byte_for_char(p - ls + 1));
                 out.quads.push(fill(
-                    Bounds::from_corners(
-                        point(text_x + x0, y + lh - px(2.)),
-                        point(text_x + x1, y + lh),
-                    ),
+                    Bounds::from_corners(point(ox + x0, y + lh - px(2.)), point(ox + x1, y + lh)),
                     themed(|s| s.caret, CARET),
                 ));
             }
@@ -1210,7 +1270,7 @@ impl Element for TextArea {
                 for &(_, col) in carets.iter().filter(|c| c.0 == line) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
                     out.carets.push(fill(
-                        Bounds::new(point(text_x + x, y), size(px(2.), lh)),
+                        Bounds::new(point(ox + x, y), size(px(2.), lh)),
                         themed(|s| s.caret, CARET),
                     ));
                 }
@@ -1225,15 +1285,15 @@ impl Element for TextArea {
                 let x1 = shaped.x_for_index(dl.byte_for_char(m.end.min(le) - ls));
                 out.quads.push(fill(
                     Bounds::from_corners(
-                        point(text_x + x0, y + lh - px(2.)),
-                        point(text_x + x1, y + lh - px(1.)),
+                        point(ox + x0, y + lh - px(2.)),
+                        point(ox + x1, y + lh - px(1.)),
                     ),
                     themed(|s| s.foreground, TEXT_FG),
                 ));
             }
 
-            out.lines.push((point(text_x, y), shaped.clone()));
-            shaped_lines.push((shaped, dl));
+            out.lines.push((point(ox, y), shaped.clone()));
+            shaped_lines.push((ox, shaped, dl));
         }
 
         self.editor.update(cx, |ed, _| {
@@ -1243,6 +1303,7 @@ impl Element for TextArea {
                 first_line: first,
                 lines: shaped_lines,
                 viewport_lines,
+                max_x: mx,
                 height: bounds.size.height / px(1.),
                 width: bounds.size.width / px(1.),
             });
@@ -1268,10 +1329,22 @@ impl Element for TextArea {
         );
         let lh = window.line_height();
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            for q in p.bg.drain(..) {
+                window.paint_quad(q);
+            }
+            for (origin, line) in p.gutter.drain(..) {
+                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+        });
+        let text = gpui::ContentMask {
+            bounds: p.text_bounds,
+        };
+        window.with_content_mask(Some(text), |window| {
             for q in p.quads.drain(..) {
                 window.paint_quad(q);
             }
-            for (origin, line) in p.gutter.drain(..).chain(p.lines.drain(..)) {
+            for (origin, line) in p.lines.drain(..) {
                 line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
                     .ok();
             }
