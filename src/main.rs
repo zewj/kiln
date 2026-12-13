@@ -35,11 +35,23 @@ mod tabs;
 mod tree;
 mod workspace;
 
-use gpui::{App, Bounds, WeakEntity, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Global, WeakEntity, Window, WindowBounds, WindowId, WindowOptions, prelude::*, px,
+    size,
+};
 use gpui_platform::application;
-use session::Session;
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use session::{Saver, Session};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use workspace::Workspace;
+
+/// Every open window's workspace in the order opened, and the writer of their shared session.
+#[derive(Default)]
+struct Open {
+    windows: Vec<(WindowId, WeakEntity<Workspace>)>,
+    /// None when hot exit doesn't own `Session.json` this run.
+    saver: Option<Arc<Saver>>,
+}
+impl Global for Open {}
 
 fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -47,7 +59,16 @@ fn main() {
     application().run(move |cx: &mut App| {
         let config_errors = settings::reload(settings::config_dir(), cx);
         let plugin_errors = plugin_glue::load(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.set_global(Open::default());
+        // Quit when the last window is gone. GPUI drops a window from `cx.windows()` before this.
+        cx.on_window_closed(|cx, id| {
+            let open = cx.global_mut::<Open>();
+            open.windows.retain(|(w, _)| *w != id);
+            if open.windows.is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         // Hot exit: a plain launch restores the last session. A session this run doesn't
         // restore keeps any unsaved text it holds: this run then asks on close as without hot exit.
@@ -56,108 +77,182 @@ fn main() {
             .and_then(|c| c.dir.clone());
         let stored = dir.as_deref().and_then(session::load);
         let restore = settings::get(cx).hot_exit && path.is_none();
-        let owns_session = restore || !stored.as_ref().is_some_and(Session::has_unsaved);
-        let session = stored.filter(|_| restore).map(Session::sanitized);
+        let owns_session = restore || !stored.as_ref().is_some_and(session::Windows::has_unsaved);
+        let sessions: Vec<Option<Session>> = match stored.filter(|_| restore) {
+            Some(w) => w.sanitized().windows.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
         let saver = dir
             .filter(|_| owns_session)
-            .map(|d| Arc::new(session::Saver::new(d)));
-        // Load the syntaxes of the files the first frame shows while the window is created.
-        let shown = session.iter().flat_map(|s| &s.panes);
+            .map(|d| Arc::new(Saver::new(d)));
+        cx.global_mut::<Open>().saver = saver.clone();
+        // Load the syntaxes of the files the first frame shows while the windows are created.
+        let shown = sessions.iter().flatten().flat_map(|s| &s.panes);
         let shown = shown.filter_map(|p| p.tabs.get(p.active)?.path.clone());
         highlight::warm(path.iter().cloned().chain(shown).collect());
 
-        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let ws = cx.new(|cx| Workspace::new(path, session, window, cx));
-                let errors: Vec<String> = config_errors.into_iter().chain(plugin_errors).collect();
-                if !errors.is_empty() {
-                    ws.update(cx, |ws, cx| ws.set_status(errors.join(" | "), cx));
-                }
-
-                if let Some(saver) = &saver {
-                    autosave(ws.downgrade(), saver.clone(), cx);
-                }
-
-                // Save the session and close, or ask before closing with unsaved changes.
-                let confirmed = Rc::new(Cell::new(false));
-                let w = ws.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    if confirmed.get() {
-                        return true;
-                    }
-                    if settings::get(cx).hot_exit
-                        && let Some(saver) = &saver
-                    {
-                        let s = w.read(cx).session(cx);
-                        match saver.save(saver.ticket(), &s) {
-                            Ok(_) => return true,
-                            Err(e) => w.update(cx, |w, cx| {
-                                w.set_status(format!("Could not save the session: {e}"), cx)
-                            }),
-                        }
-                    }
-                    let Some(rx) = w.update(cx, |w, cx| w.ask_close(window, cx)) else {
-                        return true;
-                    };
-                    let confirmed = confirmed.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            if rx.await == Ok(0) {
-                                confirmed.set(true);
-                                cx.update(|window, _| window.remove_window()).ok();
-                            }
-                        })
-                        .detach();
-                    false
-                });
-                ws
-            },
-        )
-        .detach_and_log_err(cx);
+        let errors: Vec<String> = config_errors.into_iter().chain(plugin_errors).collect();
+        let mut status = (!errors.is_empty()).then(|| errors.join(" | "));
+        let mut path = path;
+        for s in sessions {
+            open_window(path.take(), s, None, status.take(), cx);
+        }
+        if let Some(saver) = saver {
+            autosave(saver, cx);
+        }
         cx.activate(true);
     });
+}
+
+/// Open a window on a new workspace: `path` and `session` as for `Workspace::new`, `bounds` or
+/// centered, and `status` shown once it is up. Closing it saves or asks, see `should_close`.
+pub fn open_window(
+    path: Option<PathBuf>,
+    session: Option<Session>,
+    bounds: Option<WindowBounds>,
+    status: Option<String>,
+    cx: &mut App,
+) {
+    let bounds = bounds.unwrap_or_else(|| {
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(760.)), cx))
+    });
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(path, session, window, cx));
+            if let Some(msg) = status {
+                ws.update(cx, |ws, cx| ws.set_status(msg, cx));
+            }
+            let id = window.window_handle().window_id();
+            cx.global_mut::<Open>().windows.push((id, ws.downgrade()));
+            let w = ws.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                w.upgrade().is_none_or(|ws| should_close(&ws, window, cx))
+            });
+            ws
+        },
+    )
+    .detach_and_log_err(cx);
+}
+
+/// What closing a window does before it goes.
+#[derive(Debug, PartialEq)]
+enum CloseStep {
+    /// Hot exit: write the session (unsaved text included) and close without asking.
+    SaveSession,
+    /// Ask before discarding unsaved changes, if there are any.
+    Ask,
+}
+
+/// Only the last window's close is a hot exit. Closing any other window would lose its unsaved
+/// text from the next session, so that asks as without hot exit.
+fn close_step(hot_exit: bool, last: bool) -> CloseStep {
+    if hot_exit && last {
+        CloseStep::SaveSession
+    } else {
+        CloseStep::Ask
+    }
+}
+
+/// For the window close button and Close Window: true to close now. Otherwise it may ask, and
+/// closes the window itself on Discard.
+pub fn should_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) -> bool {
+    let id = window.window_handle().window_id();
+    let open = cx.global::<Open>();
+    let last = open.windows.iter().all(|(w, _)| *w == id);
+    let saver = open.saver.clone();
+    if let Some(saver) =
+        saver.filter(|_| close_step(settings::get(cx).hot_exit, last) == CloseStep::SaveSession)
+    {
+        let s = session::Windows::from_snapshots(snapshots(cx));
+        match saver.save(saver.ticket(), &s) {
+            Ok(_) => return true,
+            Err(e) => ws.update(cx, |w, cx| {
+                w.set_status(format!("Could not save the session: {e}"), cx)
+            }),
+        }
+    }
+    let Some(rx) = ws.update(cx, |w, cx| w.ask_close(window, cx)) else {
+        return true;
+    };
+    window
+        .spawn(cx, async move |cx| {
+            if rx.await == Ok(0) {
+                cx.update(|window, _| window.remove_window()).ok();
+            }
+        })
+        .detach();
+    false
+}
+
+/// Every open window's session, without copying text, in the order the windows were opened.
+fn snapshots(cx: &App) -> Vec<session::Snapshot> {
+    let open = cx.global::<Open>();
+    let live = open.windows.iter().filter_map(|(_, w)| w.upgrade());
+    live.map(|ws| ws.read(cx).snapshot(cx)).collect()
 }
 
 /// How often hot exit writes the session while kiln runs, so a crash loses at most this much.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(10);
 
-/// While hot exit is on, write the session every `AUTOSAVE_EVERY` if anything changed. The
-/// snapshot is taken on the UI thread (no text copied); the text and the write go to the
-/// background. One write at a time: the loop waits for each before the next tick.
-fn autosave(ws: WeakEntity<Workspace>, saver: Arc<session::Saver>, cx: &mut App) {
+/// While hot exit is on, write every window's session every `AUTOSAVE_EVERY` if anything changed,
+/// in one file. The snapshots are taken on the UI thread (no text copied); the text and the write
+/// go to the background. One write at a time: the loop waits for each before the next tick.
+fn autosave(saver: Arc<Saver>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        let mut last: Option<session::Key> = None;
+        let mut last: Option<Vec<session::Key>> = None;
         loop {
             cx.background_executor().timer(AUTOSAVE_EVERY).await;
-            let Some(ws) = ws.upgrade() else { return };
             let snap = cx.update(|cx| {
-                let snap = settings::get(cx)
-                    .hot_exit
-                    .then(|| ws.read(cx).snapshot(cx))?;
-                (last.as_ref() != Some(&snap.key)).then(|| (saver.ticket(), snap))
+                if !settings::get(cx).hot_exit {
+                    return None;
+                }
+                let snaps = snapshots(cx);
+                let keys: Vec<session::Key> = snaps.iter().map(|s| s.key.clone()).collect();
+                (!snaps.is_empty() && last.as_ref() != Some(&keys))
+                    .then(|| (saver.ticket(), snaps, keys))
             });
-            let Some((ticket, snap)) = snap else {
+            let Some((ticket, snaps, keys)) = snap else {
                 continue;
             };
-            let key = snap.key.clone();
             let s = saver.clone();
             let saved = cx
-                .background_spawn(async move { s.save(ticket, &snap.into_session()) })
+                .background_spawn(async move {
+                    s.save(ticket, &session::Windows::from_snapshots(snaps))
+                })
                 .await;
             match saved {
-                Ok(_) => last = Some(key),
-                Err(e) => {
-                    ws.update(cx, |w, cx| {
-                        w.set_status(format!("Could not save the session: {e}"), cx)
-                    });
-                }
+                Ok(_) => last = Some(keys),
+                Err(e) => cx.update(|cx| {
+                    let first = cx
+                        .global::<Open>()
+                        .windows
+                        .iter()
+                        .find_map(|(_, w)| w.upgrade());
+                    if let Some(ws) = first {
+                        ws.update(cx, |w, cx| {
+                            w.set_status(format!("Could not save the session: {e}"), cx)
+                        });
+                    }
+                }),
             }
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_window_closes_with_hot_exit() {
+        assert_eq!(close_step(true, true), CloseStep::SaveSession);
+        assert_eq!(close_step(true, false), CloseStep::Ask);
+        assert_eq!(close_step(false, true), CloseStep::Ask);
+        assert_eq!(close_step(false, false), CloseStep::Ask);
+    }
 }

@@ -90,6 +90,40 @@ impl Snapshot {
     }
 }
 
+/// What `Session.json` holds: every open window's session, in the order they were opened.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Windows {
+    pub windows: Vec<Session>,
+}
+
+impl From<Session> for Windows {
+    fn from(s: Session) -> Self {
+        Self { windows: vec![s] }
+    }
+}
+
+impl Windows {
+    /// One file from every window's snapshot, text put back in.
+    pub fn from_snapshots(snaps: Vec<Snapshot>) -> Self {
+        Self {
+            windows: snaps.into_iter().map(Snapshot::into_session).collect(),
+        }
+    }
+
+    pub fn has_unsaved(&self) -> bool {
+        self.windows.iter().any(Session::has_unsaved)
+    }
+
+    /// Each window sanitized; never no window at all, so a restore always opens one.
+    pub fn sanitized(self) -> Self {
+        let mut windows: Vec<Session> = self.windows.into_iter().map(Session::sanitized).collect();
+        if windows.is_empty() {
+            windows.push(Session::default());
+        }
+        Self { windows }
+    }
+}
+
 /// Writes one folder's `Session.json` for autosave and close alike: one write at a time, and a
 /// snapshot never replaces a newer one that landed first.
 pub struct Saver {
@@ -113,7 +147,7 @@ impl Saver {
     }
 
     /// Write `s` unless a later ticket already wrote; false if skipped.
-    pub fn save(&self, ticket: u64, s: &Session) -> io::Result<bool> {
+    pub fn save(&self, ticket: u64, s: &Windows) -> io::Result<bool> {
         let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
         if ticket <= *written {
             return Ok(false);
@@ -203,7 +237,7 @@ fn canonical(p: &Path) -> PathBuf {
 
 /// Write `<dir>/Session.json` through a temp file and a rename, so a crash mid-write leaves the
 /// previous session intact.
-pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
+pub fn save(dir: &Path, session: &Windows) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!("{SESSION_FILE}.tmp"));
     let json = serde_json::to_vec(session).map_err(io::Error::other)?;
@@ -214,10 +248,17 @@ pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     std::fs::rename(&tmp, dir.join(SESSION_FILE))
 }
 
-/// The session in `dir`, or None if there is none or it can't be read or parsed.
-pub fn load(dir: &Path) -> Option<Session> {
+/// The session in `dir`, or None if there is none or it can't be read or parsed. A file from
+/// before several windows (one bare `Session`) loads as one window.
+pub fn load(dir: &Path) -> Option<Windows> {
     let bytes = std::fs::read(dir.join(SESSION_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    // `Session` takes any object (all fields default), so look for the list first.
+    if v.get("windows").is_some() {
+        serde_json::from_value(v).ok()
+    } else {
+        serde_json::from_value::<Session>(v).ok().map(Windows::from)
+    }
 }
 
 #[cfg(test)]
@@ -282,8 +323,8 @@ mod tests {
             ],
             focused: 1,
         };
-        save(&d, &s).unwrap();
-        assert_eq!(load(&d), Some(s));
+        save(&d, &s.clone().into()).unwrap();
+        assert_eq!(load(&d), Some(s.into()));
         // No temp file is left behind.
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
         assert_eq!(names.len(), 1);
@@ -296,7 +337,7 @@ mod tests {
             "sels":[[1,1]],"scroll_y":0.0,"text":"hi","crlf":false,"mtime":null}],
             "active":0}],"focused":0}"#;
         std::fs::write(d.join(SESSION_FILE), old).unwrap();
-        let s = load(&d).unwrap();
+        let s = load(&d).unwrap().windows.remove(0);
         assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("hi"));
         assert_eq!(s.panes[0].tabs[0].syntax, None);
         // Nor did it have folds, a wrap toggle or a top line.
@@ -358,16 +399,16 @@ mod tests {
         let saver = std::sync::Arc::new(Saver::new(d.clone()));
         // A snapshot taken earlier never replaces a later one, whatever order they land in.
         let (older, newer) = (saver.ticket(), saver.ticket());
-        assert!(saver.save(newer, &one_tab("b")).unwrap());
-        assert!(!saver.save(older, &one_tab("a")).unwrap());
-        assert_eq!(load(&d), Some(one_tab("b")));
+        assert!(saver.save(newer, &one_tab("b").into()).unwrap());
+        assert!(!saver.save(older, &one_tab("a").into()).unwrap());
+        assert_eq!(load(&d), Some(one_tab("b").into()));
         for _ in 0..5 {
             let (older, newer) = (saver.ticket(), saver.ticket());
             let s = saver.clone();
-            let late = std::thread::spawn(move || s.save(older, &one_tab("a")).unwrap());
-            saver.save(newer, &one_tab("b")).unwrap();
+            let late = std::thread::spawn(move || s.save(older, &one_tab("a").into()).unwrap());
+            saver.save(newer, &one_tab("b").into()).unwrap();
             late.join().unwrap();
-            assert_eq!(load(&d), Some(one_tab("b")));
+            assert_eq!(load(&d), Some(one_tab("b").into()));
         }
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
         assert_eq!(names.len(), 1);
@@ -376,20 +417,20 @@ mod tests {
     #[test]
     fn save_replaces_an_older_session() {
         let d = tmp_dir("replace");
-        save(&d, &Session::default()).unwrap();
+        save(&d, &Session::default().into()).unwrap();
         let s = Session {
             focused: 0,
             sidebar: true,
             ..Default::default()
         };
-        save(&d, &s).unwrap();
-        assert_eq!(load(&d), Some(s));
+        save(&d, &s.clone().into()).unwrap();
+        assert_eq!(load(&d), Some(s.into()));
     }
 
     #[test]
     fn save_creates_the_config_folder() {
         let d = tmp_dir("mkdir").join("kiln");
-        save(&d, &Session::default()).unwrap();
+        save(&d, &Session::default().into()).unwrap();
         assert!(d.join(SESSION_FILE).is_file());
     }
 
@@ -591,5 +632,72 @@ mod tests {
         let tabs = &s.panes[0].tabs;
         assert_eq!(tabs.len(), MAX_TABS);
         assert_eq!(tabs.iter().filter(|t| t.text.is_some()).count(), 10);
+    }
+
+    fn rooted(name: &str) -> Session {
+        Session {
+            root: Some(PathBuf::from(name)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn several_windows_round_trip_in_order() {
+        let d = tmp_dir("windows");
+        let w = Windows {
+            windows: vec![one_tab("a"), rooted("b"), one_tab("c")],
+        };
+        save(&d, &w).unwrap();
+        assert_eq!(load(&d), Some(w));
+    }
+
+    #[test]
+    fn a_single_window_session_from_before_windows_loads_as_one_window() {
+        let d = tmp_dir("onewindow");
+        let old = r#"{"root":"C:/proj","sidebar":true,"panes":[{"tabs":[{"path":null,
+            "sels":[[1,1]],"scroll_y":0.0,"text":"hi","crlf":false,"mtime":null}],
+            "active":0}],"focused":0}"#;
+        std::fs::write(d.join(SESSION_FILE), old).unwrap();
+        let w = load(&d).unwrap();
+        assert_eq!(w.windows.len(), 1);
+        assert_eq!(w.windows[0].root, Some(PathBuf::from("C:/proj")));
+        assert_eq!(w.windows[0].panes[0].tabs[0].text.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn a_broken_window_list_does_not_load_as_an_empty_session() {
+        let d = tmp_dir("badwindows");
+        std::fs::write(d.join(SESSION_FILE), r#"{"windows": 5}"#).unwrap();
+        assert_eq!(load(&d), None);
+    }
+
+    #[test]
+    fn unsaved_text_in_any_window_counts() {
+        let mut w = Windows {
+            windows: vec![rooted("a")],
+        };
+        assert!(!w.has_unsaved());
+        w.windows.push(one_tab("x"));
+        assert!(w.has_unsaved());
+    }
+
+    #[test]
+    fn sanitized_windows_keep_every_window_and_never_end_up_with_none() {
+        let w = Windows {
+            windows: vec![rooted("a"), one_tab("x")],
+        }
+        .sanitized();
+        assert_eq!(w.windows.len(), 2);
+        assert_eq!(w.windows[0].root, Some(PathBuf::from("a")));
+        assert_eq!(w.windows[1].panes.len(), 1);
+        let none = Windows { windows: vec![] }.sanitized();
+        assert_eq!(none.windows, vec![Session::default()]);
+    }
+
+    #[test]
+    fn snapshots_of_all_windows_become_one_file() {
+        let w = Windows::from_snapshots(vec![snapshot(1, 0), snapshot(2, 1)]);
+        assert_eq!(w.windows.len(), 2);
+        assert_eq!(w.windows[1].panes[0].tabs[0].sels, vec![(1, 1)]);
     }
 }

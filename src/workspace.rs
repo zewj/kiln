@@ -76,6 +76,8 @@ actions!(
         JumpForward,
         ToggleFullScreen,
         ToggleDistractionFree,
+        NewWindow,
+        CloseWindow,
     ]
 );
 
@@ -131,6 +133,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-r", GotoSymbol, c),
         K::new("ctrl-k ctrl-b", ToggleSidebar, c),
         K::new("ctrl-n", NewFile, c),
+        K::new("ctrl-shift-n", NewWindow, c),
+        K::new("ctrl-shift-w", CloseWindow, c),
         K::new("ctrl-w", CloseTab, c),
         K::new("ctrl-k ctrl-w", CloseAllTabs, c),
         K::new("ctrl-shift-t", ReopenClosedTab, c),
@@ -1324,6 +1328,34 @@ impl Workspace {
         (n > 0).then(|| window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx))
     }
 
+    /// Ctrl+Shift+N: another window on the same folder with one untitled tab, offset a little
+    /// from this one so both show.
+    fn new_window(&mut self, _: &NewWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let s = Session {
+            root: Some(self.root.clone()),
+            sidebar: self.show_sidebar,
+            ..Default::default()
+        };
+        let mut b = window.bounds();
+        b.origin += gpui::point(px(30.), px(30.));
+        let bounds = match window.window_bounds() {
+            gpui::WindowBounds::Maximized(_) => gpui::WindowBounds::Maximized(b),
+            _ => gpui::WindowBounds::Windowed(b),
+        };
+        cx.defer(move |cx| crate::open_window(None, Some(s), Some(bounds), None, cx));
+    }
+
+    /// Ctrl+Shift+W: close this window as its close button does.
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.entity();
+        // `should_close` reads this workspace, so run it once this update is over.
+        window.defer(cx, move |window, cx| {
+            if crate::should_close(&ws, window, cx) {
+                window.remove_window();
+            }
+        });
+    }
+
     fn show_palette(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
         self.restore_origin(cx);
         self.palette = Some(palette);
@@ -1831,6 +1863,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &JumpForward, w, cx| this.jump_history(false, w, cx)))
             .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(Self::toggle_distraction_free))
+            .on_action(cx.listener(Self::new_window))
+            .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
