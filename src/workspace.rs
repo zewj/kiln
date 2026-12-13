@@ -499,6 +499,10 @@ impl Workspace {
             ws.restore(s, window, cx);
         }
         if ws.tabs().items().is_empty() {
+            // A file named on the command line counts as opened.
+            if let Some(p) = path.as_deref().filter(|p| p.is_file()) {
+                crate::recent::update(cx, |r| r.add_file(p));
+            }
             let editor = cx.new(|cx| Editor::new(path, cx));
             ws.add(editor.clone(), window, cx);
             crate::plugin_glue::opened(&editor, cx);
