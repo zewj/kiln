@@ -539,6 +539,12 @@ impl Workspace {
             }
         })
         .detach();
+        // A closed window's project settings come off (another open project's apply).
+        let id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            crate::settings::set_overrides(id, None, cx);
+        })
+        .detach();
         if let Some(s) = session {
             ws.restore(s, window, cx);
         }
@@ -1060,6 +1066,9 @@ impl Workspace {
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_find = false;
+        // A search still running in the background must not select its match now.
+        self.find_task = None;
+        self.find_count += 1;
         window.focus(&self.active_editor().focus_handle(cx), cx);
         cx.notify();
     }
@@ -1159,7 +1168,7 @@ impl Workspace {
         if step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {
             self.find_count += 1;
             let request = self.find_count;
-            let (rope, literal) = (b.rope().clone(), !q.regex);
+            let (rope, literal, asked_at) = (b.rope().clone(), !q.regex, sel.clone());
             let found = cx.background_spawn(async move {
                 let s = scopes.as_deref();
                 let found = search::locate(&rope, &re, &sel, step, literal, s, MATCH_LIMIT);
@@ -1168,9 +1177,13 @@ impl Workspace {
             self.find_task = Some(cx.spawn(async move |this, cx| {
                 let (found, re) = found.await;
                 this.update(cx, |this, cx| {
+                    // Not after Esc, a click or an edit, nor in another tab.
+                    let b = ed.read(cx).buffer();
                     let current = this.find_count == request
+                        && this.show_find
                         && *this.active_editor() == ed
-                        && ed.read(cx).buffer().version() == version;
+                        && b.version() == version
+                        && b.sel.range() == asked_at;
                     if current {
                         this.show_match(&ed, found, step, re, cx);
                     }
@@ -2606,12 +2619,9 @@ impl Workspace {
     /// Put the project's settings over the user's (or take them off without a project).
     /// Returns what went wrong, as a status suffix.
     fn apply_project_settings(&mut self, cx: &mut Context<Self>) -> String {
-        let o = self
-            .project
-            .as_ref()
-            .map(Project::overrides)
-            .unwrap_or_default();
-        crate::settings::set_overrides(o, cx).map_or_else(String::new, |e| format!("; {e}"))
+        let o = self.project.as_ref().map(Project::overrides);
+        crate::settings::set_overrides(cx.entity_id(), o, cx)
+            .map_or_else(String::new, |e| format!("; {e}"))
     }
 
     /// Open the project file `path`: its folders replace the window's; open tabs stay.
@@ -2725,6 +2735,12 @@ impl Workspace {
                 let mut name = path.file_name().unwrap_or_default().to_os_string();
                 name.push(".sublime-project");
                 path.set_file_name(name);
+                // The dialog asked before replacing what was picked, not this name.
+                if path.exists() {
+                    let msg = format!("{} exists: not replaced", path.display());
+                    this.update(cx, |this, cx| this.set_status(msg, cx)).ok();
+                    return;
+                }
             }
             let text = crate::project::new_text(&path, &folders, from.as_ref());
             let written = std::fs::write(&path, text);
@@ -2809,7 +2825,12 @@ impl Workspace {
 
     fn add_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if let Some(path) = self.project_path().map(Path::to_path_buf) {
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            // Only a missing file starts afresh: an unreadable one must not be overwritten.
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return self.set_status(format!("Folder not added: {e}"), cx),
+            };
             let written = crate::project::with_folder(&text, &path, &dir)
                 .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
             return match written {

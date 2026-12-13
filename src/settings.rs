@@ -726,9 +726,35 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
     (!errors.is_empty()).then(|| errors.join("; "))
 }
 
-/// Put a project's settings over settings.json (empty: none) and reload. Returns the problems
-/// found, if any. App-wide: the last project opened in any window wins.
-pub fn set_overrides(overrides: Overrides, cx: &mut App) -> Option<String> {
+/// The project settings of each window that has a project, the latest last.
+#[derive(Default)]
+struct ProjectOverrides(Vec<(gpui::EntityId, Overrides)>);
+impl Global for ProjectOverrides {}
+
+/// Record `owner`'s project settings (None: it has no project, or is gone) and return the
+/// ones that apply: the latest still open.
+fn record_overrides(
+    list: &mut Vec<(gpui::EntityId, Overrides)>,
+    owner: gpui::EntityId,
+    overrides: Option<Overrides>,
+) -> Overrides {
+    list.retain(|(id, _)| *id != owner);
+    if let Some(o) = overrides {
+        list.push((owner, o));
+    }
+    list.last().map(|(_, o)| o.clone()).unwrap_or_default()
+}
+
+/// Put window `owner`'s project settings (None: no project) over settings.json and reload.
+/// Returns the problems found, if any. App-wide: the last project opened in a window that is
+/// still open wins.
+pub fn set_overrides(
+    owner: gpui::EntityId,
+    overrides: Option<Overrides>,
+    cx: &mut App,
+) -> Option<String> {
+    let list = &mut cx.default_global::<ProjectOverrides>().0;
+    let overrides = record_overrides(list, owner, overrides);
     let c = cx.try_global::<Config>()?;
     if c.overrides == overrides {
         return None;
@@ -772,6 +798,22 @@ mod tests {
     fn strip_jsonc_leaves_strings_alone() {
         let src = r#"{"url": "http://x//y", "c": "/* no */", "q": "say \"//hi\" \\", "z": "a\\"}"#;
         assert_eq!(strip_jsonc(src), src);
+    }
+
+    #[test]
+    fn closing_a_project_window_brings_back_the_previous_projects_settings() {
+        let (a, b) = (gpui::EntityId::from(1u64), gpui::EntityId::from(2u64));
+        let o = |n: i64| {
+            serde_json::json!({ "tab_size": n })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let mut list = vec![];
+        assert_eq!(record_overrides(&mut list, a, Some(o(2))), o(2));
+        assert_eq!(record_overrides(&mut list, b, Some(o(3))), o(3));
+        assert_eq!(record_overrides(&mut list, b, None), o(2));
+        assert_eq!(record_overrides(&mut list, a, None), Overrides::new());
     }
 
     #[test]
