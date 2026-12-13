@@ -766,6 +766,8 @@ pub struct Editor {
     tab: usize,
     /// The mouse is over the gutter: show the fold arrows.
     gutter_hover: bool,
+    /// The definitions popup for the word under the mouse (hover.rs).
+    pub(crate) hover: crate::hover::Hover,
     /// The last frame's top line and how many of its rows were scrolled past.
     top: Option<(usize, f32)>,
     /// A top line from a session, to scroll to once a frame knows the layout.
@@ -863,6 +865,7 @@ impl Editor {
             folds: FoldSet::default(),
             tab: 4,
             gutter_hover: false,
+            hover: Default::default(),
             top: None,
             pending_top: None,
             diff_base: None,
@@ -1299,6 +1302,7 @@ impl Editor {
 
     /// Right-click on a misspelled word: caret there, then its suggestions.
     fn on_right_click(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hover.dismiss();
         window.focus(&self.focus_handle, cx);
         let at = self.index_for_point(ev.position);
         if self.misspelling_at(at, cx).is_none() {
@@ -1904,6 +1908,27 @@ impl Editor {
         }
     }
 
+    /// The identifier drawn under `pos` and its bounds on screen; none off the text.
+    pub(crate) fn hover_word(&mut self, pos: Point<Pixels>) -> Option<(String, Bounds<Pixels>)> {
+        self.sync_edits();
+        let l = self.layout.as_ref()?;
+        let i = self.row_at(pos).1.filter(|_| pos.x >= l.text_origin.x)?;
+        let d = &l.rows[i];
+        // Left of the row's text (a wrapped row's indent) is no word either.
+        if d.line >= self.buffer.len_lines() || pos.x < d.x0 {
+            return None;
+        }
+        // None past the row's end, unlike a click's closest index.
+        let byte = d.shaped.index_for_x(pos.x - d.x0)?;
+        let text = self.buffer.line_text(d.line);
+        let r = crate::hover::word_range(&text, d.dl.char_for_byte(byte))?;
+        let x = |c| d.x0 + d.shaped.x_for_index(d.dl.byte_for_char(c));
+        let top = l.text_origin.y + l.line_height * i as f32;
+        let bounds =
+            Bounds::from_corners(point(x(r.start), top), point(x(r.end), top + l.line_height));
+        Some((text.chars().skip(r.start).take(r.len()).collect(), bounds))
+    }
+
     /// Display (line, column) under `pos`, counting columns past a line's end (monospace).
     fn line_col_for_point(&mut self, pos: Point<Pixels>) -> (usize, usize) {
         self.sync_edits();
@@ -1923,6 +1948,7 @@ impl Editor {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.hover.dismiss();
         self.close_completion();
         if ev.modifiers.alt && ev.modifiers.control && ev.button == MouseButton::Left {
             // Ctrl+Alt+click: caret there, then Goto Definition on the word.
@@ -2001,6 +2027,7 @@ impl Editor {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        crate::hover::mouse_moved(self, ev.position, ev.pressed_button.is_some(), cx);
         let hover = self
             .layout
             .as_ref()
@@ -2034,6 +2061,9 @@ impl Editor {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hover.dismiss() {
+            cx.notify();
+        }
         let lh = window.line_height();
         let d = ev.delta.pixel_delta(lh);
         // Windows already turns shift+wheel into x; other platforms may not.
@@ -2541,6 +2571,7 @@ impl Render for Editor {
                 });
             }));
 
+        let el = el.children(crate::hover::popup(self, cx));
         el.child(
             div()
                 .flex_1()
@@ -2557,7 +2588,10 @@ impl Render for Editor {
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .id("text-area")
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    if !hovered {
+                        crate::hover::left_text(this, window, cx);
+                    }
                     if !hovered && this.gutter_hover {
                         this.gutter_hover = false;
                         cx.notify();

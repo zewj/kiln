@@ -68,6 +68,8 @@ pub struct Settings {
     pub menu_visible: bool,
     /// Git branch in the status bar and file marks in the sidebar; off spawns no git.
     pub show_git_status: bool,
+    /// Resting the mouse on a symbol shows a popup of its definitions.
+    pub show_definitions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -159,6 +161,7 @@ impl Default for Settings {
             vintage_use_clipboard: false,
             menu_visible: true,
             show_git_status: true,
+            show_definitions: true,
         }
     }
 }
@@ -348,6 +351,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "auto_complete": true,
     // In HTML/XML, typing </ completes the closing tag.
     "auto_close_tags": true,
+    // Resting the mouse on a symbol shows where it is defined in the project.
+    "show_definitions": true,
     // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
     "word_wrap": false,
     // Columns to draw vertical rulers at, e.g. [80, 100]. Alt+Q wraps at the first one.
@@ -819,6 +824,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     v.extend(crate::sidebar::key_bindings());
     v.extend(crate::findbar::key_bindings());
     v.extend(crate::lsp::key_bindings());
+    v.extend(crate::hover::key_bindings());
     v.extend(crate::menubar::key_bindings());
     v.extend(key_bindings());
     v

@@ -20,6 +20,7 @@ mod fold;
 mod fuzzy;
 mod git;
 mod highlight;
+mod hover;
 mod index;
 mod jumps;
 mod lsp;
