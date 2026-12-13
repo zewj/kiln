@@ -3,8 +3,9 @@
 use crate::highlight::THEME;
 use crate::tree::FileTree;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, actions, div, prelude::*, px, rgb, uniform_list,
+    App, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    actions, div, prelude::*, px, rgb, uniform_list,
 };
 use std::path::{Path, PathBuf};
 use syntect::highlighting::{Color as SynColor, ThemeSettings};
@@ -24,6 +25,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 
 pub enum SidebarEvent {
     Open(PathBuf),
+    /// Right-click on a row (or the title, for the root folder) at this window position.
+    Menu(Target, Point<Pixels>),
+}
+
+/// What a context menu acts on.
+#[derive(Clone)]
+pub struct Target {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    /// The tree's root folder: no Rename or Delete.
+    pub is_root: bool,
 }
 
 pub struct Sidebar {
@@ -107,6 +119,23 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// `from` was renamed to `to`: re-reads, keeping its open folders and the selection.
+    pub fn renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        self.tree.renamed(from, to);
+        self.scroll_to_selected(cx);
+    }
+
+    /// Re-reads after a delete; a deleted selection moves to the row now in its place.
+    pub fn refresh_after_delete(&mut self, cx: &mut Context<Self>) {
+        let was = self.tree.selected();
+        self.tree.refresh();
+        if let (None, Some(i)) = (self.tree.selected(), was) {
+            self.tree
+                .select(i.min(self.tree.rows().len().saturating_sub(1)));
+        }
+        self.scroll_to_selected(cx);
+    }
+
     fn scroll_to_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.tree.selected() {
             self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
@@ -187,6 +216,18 @@ impl Render for Sidebar {
                     .flex()
                     .items_center()
                     .text_color(dim)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            window.prevent_default(); // keep focus off the sidebar
+                            let target = Target {
+                                path: this.tree.root().to_path_buf(),
+                                is_dir: true,
+                                is_root: true,
+                            };
+                            cx.emit(SidebarEvent::Menu(target, ev.position));
+                        }),
+                    )
                     .child(self.title.clone()),
             )
             .child(
@@ -224,6 +265,23 @@ impl Render for Sidebar {
                                             if let Some(i) = this.tree.index_of(&path) {
                                                 this.activate(i, cx);
                                             }
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let (path, is_dir) = (row.path.clone(), row.is_dir);
+                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                            // the menu takes focus, not the sidebar
+                                            window.prevent_default();
+                                            if let Some(i) = this.tree.index_of(&path) {
+                                                this.tree.select(i);
+                                                cx.notify();
+                                            }
+                                            let target = Target {
+                                                path: path.clone(),
+                                                is_dir,
+                                                is_root: false,
+                                            };
+                                            cx.emit(SidebarEvent::Menu(target, ev.position));
                                         })
                                     })
                                     .child(div().w(px(10.)).text_color(dim).child(chevron))

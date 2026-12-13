@@ -35,6 +35,10 @@ impl FileTree {
         t
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -85,6 +89,19 @@ impl FileTree {
     /// Re-reads every expanded dir from disk.
     pub fn refresh(&mut self) {
         self.rebuild();
+    }
+
+    /// `from` was renamed to `to` on disk: re-reads, keeping its expanded folders open and the
+    /// selection on the same entry.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let moved = |p: &PathBuf| crate::files::retarget(p, from, to).unwrap_or_else(|| p.clone());
+        self.expanded = self.expanded.iter().map(moved).collect();
+        let sel = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .map(|r| moved(&r.path));
+        self.rebuild();
+        self.selected = sel.and_then(|p| self.index_of(&p));
     }
 
     pub fn select(&mut self, i: usize) {
@@ -395,6 +412,19 @@ mod tests {
         fs::remove_file(d.0.join("src/b.rs")).unwrap();
         t.refresh();
         assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn renamed_keeps_expansion_and_selection() {
+        let d = tmp("renamed", &["src/a/b.rs", "z.txt"]);
+        let mut t = FileTree::new(&d.0);
+        t.toggle(0);
+        t.toggle(1);
+        t.select(index(&t, "b.rs"));
+        fs::rename(d.0.join("src"), d.0.join("lib")).unwrap();
+        t.renamed(&d.0.join("src"), &d.0.join("lib"));
+        assert_eq!(names(&t), ["lib", "  a", "    b.rs", "z.txt"]);
+        assert_eq!(t.selected(), Some(2));
     }
 
     #[test]

@@ -549,6 +549,8 @@ pub struct Editor {
     mini_shown: Cell<bool>,
     /// Set by the workspace: whether another open editor already has this path.
     pub(crate) path_taken: Option<PathTaken>,
+    /// Set by the workspace in distraction-free mode: no minimap, no status bar.
+    pub(crate) bare: bool,
     /// Words of the buffer for completion, rebuilt in the background after edits.
     words: Arc<WordIndex>,
     /// Buffer version the latest index build was started for.
@@ -634,6 +636,7 @@ impl Editor {
             mini_start: 0.,
             mini_shown: Cell::new(false),
             path_taken: None,
+            bare: false,
             words: Arc::default(),
             words_version: 0,
             words_task: None,
@@ -1707,11 +1710,12 @@ impl Render for Editor {
                 .child(div().flex_1().min_w_0().h_full().child(TextArea {
                     editor: cx.entity(),
                 }))
-                .children(self.minimap(cx)),
+                .children((!self.bare).then(|| self.minimap(cx)).flatten()),
         )
         .child(
             div()
                 .flex()
+                .when(self.bare, |d| d.hidden())
                 .justify_between()
                 .px_3()
                 .h(px(24.))

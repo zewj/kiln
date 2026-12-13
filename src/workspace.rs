@@ -5,7 +5,7 @@ use crate::build::{BuildEvent, BuildPanel, BuildSystem};
 use crate::editor::{
     ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
 };
-use crate::files::list_files;
+use crate::files::{self, list_files};
 use crate::findbar::{FindBar, FindEvent};
 use crate::findinfiles::{self, Generation, Hit};
 use crate::index::{self, Entry, Index};
@@ -14,7 +14,7 @@ use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
 use crate::search::{self, Query};
 use crate::session::{self, Session};
-use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::sidebar::{Sidebar, SidebarEvent, Target};
 use crate::symbols::{self, Symbol};
 use crate::tabbar::{TabInfo, tab_bar};
 use crate::tabs::Tabs;
@@ -74,6 +74,8 @@ actions!(
         GotoDefinition,
         JumpBack,
         JumpForward,
+        ToggleFullScreen,
+        ToggleDistractionFree,
     ]
 );
 
@@ -169,6 +171,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         // Windows may report shift+minus as the shifted symbol, like alt-@ above.
         K::new("alt-_", JumpForward, c),
         K::new("alt-shift-_", JumpForward, c),
+        K::new("f11", ToggleFullScreen, c),
+        K::new("shift-f11", ToggleDistractionFree, c),
     ]
 }
 
@@ -187,6 +191,10 @@ enum PickerKind {
     Build(PathBuf, Vec<BuildSystem>),
     /// Goto Symbol in Project, or Goto Definition's candidates: paths are under the root.
     ProjectSymbols(Vec<Entry>),
+    /// The sidebar's context menu for a row, drawn at a window position.
+    Menu(Target, Point<Pixels>, Vec<MenuItem>),
+    /// The name for a New File / New Folder / Rename of a sidebar row, typed at the bottom.
+    Name(NameOp, Target),
 }
 
 struct Palette {
@@ -235,6 +243,10 @@ pub struct Workspace {
     find_count: u64,
     /// Bumped per Find in Files query; a running search stops once it is superseded.
     fif: Generation,
+    /// The folder Find in Files searches: `root`, or one picked by Find in Folder.
+    fif_root: PathBuf,
+    /// Shift+F11: no sidebar, tabs, minimap or status bar; the text column centred.
+    distraction_free: bool,
     /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
     closed: Vec<(PathBuf, ViewState)>,
     /// Build output, shown under the panes.
@@ -299,6 +311,7 @@ impl Workspace {
             window,
             |this, _, ev: &SidebarEvent, window, cx| match ev {
                 SidebarEvent::Open(p) => this.open_path(p.clone(), window, cx),
+                SidebarEvent::Menu(t, at) => this.show_menu(t.clone(), *at, window, cx),
             },
         )
         .detach();
@@ -342,6 +355,8 @@ impl Workspace {
             title: String::new(),
             files_request: 0,
             fif: Generation::default(),
+            fif_root: PathBuf::new(),
+            distraction_free: false,
             closed: Vec::new(),
             build,
             show_build: false,
@@ -466,7 +481,7 @@ impl Workspace {
 
     /// Width the panes share, excluding the sidebar and the dividers between panes.
     fn usable_width(&self, window: &Window) -> f32 {
-        let sidebar = if self.show_sidebar {
+        let sidebar = if self.sidebar_shown() {
             crate::sidebar::WIDTH
         } else {
             0.
@@ -482,6 +497,8 @@ impl Workspace {
 
     /// Hook a new editor up to the workspace (redraws, duplicate-path check, pane focus).
     fn watch(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        let bare = self.distraction_free;
+        editor.update(cx, |ed, _| ed.bare = bare);
         // Redraw (title, tabs) whenever an editor changes; re-index its file once it is written.
         let file = |ed: &Editor| (ed.path().map(Path::to_path_buf), ed.buffer().disk_mtime);
         let mut seen = file(editor.read(cx));
@@ -1090,7 +1107,7 @@ impl Workspace {
 
     /// Each pane (tab bar over its active editor) with a draggable divider between panes.
     fn render_panes(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let sidebar = if self.show_sidebar {
+        let sidebar = if self.sidebar_shown() {
             crate::sidebar::WIDTH
         } else {
             0.
@@ -1125,8 +1142,23 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_tabs(p, cx))
-                    .child(div().flex_1().min_h_0().children(editor))
+                    .when(!self.distraction_free, |d| d.child(self.render_tabs(p, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .justify_center()
+                            .bg(themed(|s| s.background, BG))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when_some(self.text_column(window, cx), |d, w| d.max_w(px(w)))
+                                    .children(editor),
+                            ),
+                    )
                     .into_any_element(),
             );
         }
@@ -1542,6 +1574,11 @@ impl Workspace {
     }
 
     fn picker_confirm(&mut self, _: &PickerConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        match self.palette.as_ref().map(|p| &p.kind) {
+            Some(PickerKind::Name(..)) => return self.confirm_name(window, cx),
+            Some(PickerKind::Menu(..)) => return self.confirm_menu(window, cx),
+            _ => {}
+        }
         // Line/Symbols: land on the pick even if nothing previewed it yet; then keep it.
         self.preview(cx);
         let Some(p) = self.palette.take() else { return };
@@ -1572,12 +1609,16 @@ impl Workspace {
                 self.run_build(&path, &systems[i], cx);
             }
             PickerKind::ProjectSymbols(entries) => self.open_entry(&entries[i], window, cx),
+            PickerKind::Menu(..) | PickerKind::Name(..) => {} // handled above
         }
     }
 
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         const ROWS: usize = 12;
         let p = self.palette.as_ref()?;
+        if matches!(p.kind, PickerKind::Menu(..) | PickerKind::Name(..)) {
+            return None; // render_file_palette
+        }
         let sel = p.picker.selected();
         let start = sel.saturating_sub(ROWS - 1);
         let hit = HighlightStyle {
@@ -1625,16 +1666,23 @@ impl Workspace {
                     )
                     .child(StyledText::new(text).with_highlights(marks))
                     .child(div().text_color(rgb(GUTTER_FG)).child(key))
-            });
+            })
+            .collect::<Vec<_>>();
         let query = format!("{}{}", p.prefix(), p.picker.query());
+        let in_folder = match self.fif_root.strip_prefix(&self.root) {
+            Ok(rel) if rel.as_os_str().is_empty() => "Find in files".to_string(),
+            Ok(rel) => format!("Find in {}", rel.display()),
+            Err(_) => format!("Find in {}", self.fif_root.display()),
+        };
         let prompt = match p.kind {
             PickerKind::Files(_) => "Go to file",
             PickerKind::Commands(_) => "Run a command",
             PickerKind::Line(_) => "Go to line",
             PickerKind::Symbols(_) => "Go to symbol",
-            PickerKind::FindInFiles(..) => "Find in files",
+            PickerKind::FindInFiles(..) => &in_folder,
             PickerKind::Build(..) => "Build with",
             PickerKind::ProjectSymbols(_) => "Go to symbol in project",
+            PickerKind::Menu(..) | PickerKind::Name(..) => "",
         };
         let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
         let empty = match &p.kind {
@@ -1646,16 +1694,6 @@ impl Workspace {
             PickerKind::ProjectSymbols(s) if s.is_empty() => "No symbols".into(),
             _ => "No matches".into(),
         };
-        // Typed text reaches the query through this input handler while the picker has focus.
-        let (focus, entity) = (self.palette_focus.clone(), cx.entity());
-        let input = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
-            },
-        )
-        .absolute()
-        .size_full();
         Some(
             div()
                 .absolute()
@@ -1665,41 +1703,8 @@ impl Workspace {
                 .flex()
                 .justify_center()
                 .child(
-                    div()
-                        .key_context("Picker")
-                        .track_focus(&self.palette_focus)
-                        .on_action(cx.listener(Self::picker_confirm))
-                        .on_action(cx.listener(|this, _: &PickerClose, window, cx| {
-                            this.restore_origin(cx);
-                            this.close_palette(window, cx)
-                        }))
-                        .on_action(cx.listener(|this, _: &PickerUp, _, cx| {
-                            if let Some(p) = &mut this.palette {
-                                p.picker.select_prev();
-                            }
-                            this.preview(cx);
-                            cx.notify();
-                        }))
-                        .on_action(cx.listener(|this, _: &PickerDown, _, cx| {
-                            if let Some(p) = &mut this.palette {
-                                p.picker.select_next();
-                            }
-                            this.preview(cx);
-                            cx.notify();
-                        }))
-                        .on_action(cx.listener(|this, _: &PickerBackspace, _, cx| {
-                            this.edit_query(cx, |q| {
-                                q.pop();
-                            })
-                        }))
+                    self.picker_frame(cx)
                         .w(px(640.))
-                        .p_1()
-                        .bg(rgb(STATUS_BG))
-                        .border_1()
-                        .border_color(rgb(GUTTER_FG))
-                        .rounded_md()
-                        .shadow_lg()
-                        .occlude()
                         .child(
                             div()
                                 .relative()
@@ -1715,7 +1720,7 @@ impl Workspace {
                                 } else {
                                     div().child(format!("{query}\u{2502}"))
                                 })
-                                .child(input),
+                                .child(self.query_input(cx)),
                         )
                         .children(rows)
                         .when(p.picker.matches().is_empty(), |d| {
@@ -1727,6 +1732,57 @@ impl Workspace {
                         }),
                 ),
         )
+    }
+
+    /// Typed text reaches the query through this input handler while the picker has focus.
+    fn query_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focus, entity) = (self.palette_focus.clone(), cx.entity());
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// The picker's box: focus, keys (up/down/enter/escape/backspace) and frame.
+    fn picker_frame(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .key_context("Picker")
+            .track_focus(&self.palette_focus)
+            .on_action(cx.listener(Self::picker_confirm))
+            .on_action(cx.listener(|this, _: &PickerClose, window, cx| {
+                this.restore_origin(cx);
+                this.close_palette(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PickerUp, _, cx| {
+                if let Some(p) = &mut this.palette {
+                    p.picker.select_prev();
+                }
+                this.preview(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PickerDown, _, cx| {
+                if let Some(p) = &mut this.palette {
+                    p.picker.select_next();
+                }
+                this.preview(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PickerBackspace, _, cx| {
+                this.edit_query(cx, |q| {
+                    q.pop();
+                })
+            }))
+            .p_1()
+            .bg(rgb(STATUS_BG))
+            .border_1()
+            .border_color(rgb(GUTTER_FG))
+            .rounded_md()
+            .shadow_lg()
+            .occlude()
     }
 }
 
@@ -1770,6 +1826,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::goto_definition))
             .on_action(cx.listener(|this, _: &JumpBack, w, cx| this.jump_history(true, w, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, w, cx| this.jump_history(false, w, cx)))
+            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
@@ -1888,7 +1946,7 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.divider_drag = None),
             )
-            .when(self.show_sidebar, |d| d.child(self.sidebar.clone()))
+            .when(self.sidebar_shown(), |d| d.child(self.sidebar.clone()))
             .child(
                 div()
                     .flex_1()
@@ -1907,6 +1965,7 @@ impl Render for Workspace {
                     .when(self.show_find, |d| d.child(self.find.clone())),
             )
             .children(self.render_palette(cx))
+            .children(self.render_file_palette(cx))
     }
 }
 
@@ -1946,14 +2005,15 @@ impl EntityInputHandler for Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Goto Line takes only digits and the ':' before a column.
-        let line = matches!(
-            self.palette.as_ref().map(|p| &p.kind),
-            Some(PickerKind::Line(_))
-        );
+        // Goto Line takes only digits and the ':' before a column; a context menu takes no text.
+        let kind = self.palette.as_ref().map(|p| &p.kind);
+        if matches!(kind, Some(PickerKind::Menu(..))) {
+            return;
+        }
+        let line = matches!(kind, Some(PickerKind::Line(_)));
         let text: String = text
             .chars()
-            .filter(|c| !line || c.is_ascii_digit() || *c == ':')
+            .filter(|c| !c.is_control() && (!line || c.is_ascii_digit() || *c == ':'))
             .collect();
         self.edit_query(cx, |q| q.push_str(&text));
     }
@@ -1992,6 +2052,12 @@ impl EntityInputHandler for Workspace {
 impl Workspace {
     /// Open the Find in Files picker, searching for a single-line selection right away.
     fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_in(self.root.clone(), window, cx);
+    }
+
+    /// Find in Files limited to the folder `dir`.
+    fn find_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.fif_root = dir;
         let text = self.active_editor().read(cx).buffer().selected_text();
         let palette = Palette {
             picker: Picker::fixed(vec![]),
@@ -2024,7 +2090,7 @@ impl Workspace {
             p.kind = PickerKind::FindInFiles(vec![], false);
             return;
         };
-        let (root, generation) = (self.root.clone(), self.fif.clone());
+        let (root, generation) = (self.fif_root.clone(), self.fif.clone());
         let found =
             cx.background_spawn(async move { findinfiles::search(&root, &re, &generation, n) });
         cx.spawn(async move |this, cx| {
@@ -2051,7 +2117,7 @@ impl Workspace {
 
     /// Open the hit's file and select the match, unless the file could not be opened.
     fn open_hit(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.root.join(&hit.path);
+        let path = self.fif_root.join(&hit.path);
         self.open_path(path.clone(), window, cx);
         let ed = self.active_editor().clone();
         let want = canonical(&path);
@@ -2067,6 +2133,409 @@ impl Workspace {
             })
         });
     }
+}
+
+// ---- sidebar file operations, window modes ----
+
+/// An entry of the sidebar's context menu.
+#[derive(Clone, Copy)]
+enum MenuItem {
+    NewFile,
+    NewFolder,
+    Rename,
+    Delete,
+    CopyPath,
+    Reveal,
+    FindInFolder,
+}
+
+impl MenuItem {
+    fn label(self) -> &'static str {
+        match self {
+            MenuItem::NewFile => "New File",
+            MenuItem::NewFolder => "New Folder",
+            MenuItem::Rename => "Rename\u{2026}",
+            MenuItem::Delete => "Delete",
+            MenuItem::CopyPath => "Copy Path",
+            MenuItem::Reveal => "Reveal in Explorer",
+            MenuItem::FindInFolder => "Find in Folder\u{2026}",
+        }
+    }
+}
+
+/// What a name typed at the bottom of the window is for.
+#[derive(Clone, Copy, PartialEq)]
+enum NameOp {
+    NewFile,
+    NewFolder,
+    Rename,
+}
+
+impl NameOp {
+    fn prompt(self) -> &'static str {
+        match self {
+            NameOp::NewFile => "File Name:",
+            NameOp::NewFolder => "Folder Name:",
+            NameOp::Rename => "New Name:",
+        }
+    }
+
+    /// The folder the name is in: a folder target's own, or its parent for a file or a rename.
+    fn dir(self, t: &Target) -> PathBuf {
+        if t.is_dir && self != NameOp::Rename {
+            t.path.clone()
+        } else {
+            t.path.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+        }
+    }
+
+    /// Where the typed `name` puts the entry, or why it is refused.
+    fn target(self, t: &Target, name: &str) -> Result<PathBuf, String> {
+        let renaming = (self == NameOp::Rename).then_some(t.path.as_path());
+        files::validate_name(name, &self.dir(t), renaming)
+    }
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map_or_else(
+        || p.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+impl Workspace {
+    /// The sidebar is drawn (it is on, and distraction-free mode is off).
+    fn sidebar_shown(&self) -> bool {
+        self.show_sidebar && !self.distraction_free
+    }
+
+    /// Distraction-free mode's text column: about 100 columns plus the gutter.
+    fn text_column(&self, window: &Window, cx: &Context<Self>) -> Option<f32> {
+        if !self.distraction_free {
+            return None;
+        }
+        let s = crate::settings::get(cx);
+        let ts = window.text_system();
+        let em = ts
+            .em_width(
+                ts.resolve_font(&gpui::font(s.font_family.clone())),
+                px(s.font_size),
+            )
+            .map_or(s.font_size * 0.6, |w| w / px(1.));
+        Some(em * 108.)
+    }
+
+    fn toggle_distraction_free(
+        &mut self,
+        _: &ToggleDistractionFree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.distraction_free = !self.distraction_free;
+        let bare = self.distraction_free;
+        for ed in self.all_editors() {
+            ed.update(cx, |ed, cx| {
+                ed.bare = bare;
+                cx.notify();
+            });
+        }
+        if bare && self.sidebar.focus_handle(cx).contains_focused(window, cx) {
+            window.focus(&self.active_editor().focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn all_editors(&self) -> Vec<Entity<Editor>> {
+        (0..self.panes.len())
+            .filter_map(|p| self.panes.get(p))
+            .flat_map(|t| t.items().iter().cloned())
+            .collect()
+    }
+
+    /// Open editors on `from` or a file under it, with where each goes if `from` becomes `to`.
+    /// Call before `from` changes on disk: its canonical form is gone afterwards.
+    fn tabs_under(
+        &self,
+        from: &Path,
+        to: &Path,
+        cx: &Context<Self>,
+    ) -> Vec<(Entity<Editor>, PathBuf)> {
+        let canon = canonical(from);
+        self.all_editors()
+            .into_iter()
+            .filter_map(|ed| {
+                let p = ed.read(cx).path()?;
+                let new = files::retarget(p, from, to)
+                    .or_else(|| files::retarget(&canonical(p), &canon, to))?;
+                Some((ed, new))
+            })
+            .collect()
+    }
+
+    fn show_menu(
+        &mut self,
+        t: Target,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use MenuItem::*;
+        let mut items = vec![NewFile, NewFolder];
+        if !t.is_root {
+            items.extend([Rename, Delete]);
+        }
+        items.extend([CopyPath, Reveal]);
+        if t.is_dir {
+            items.push(FindInFolder);
+        }
+        let palette = Palette {
+            picker: Picker::new(items.iter().map(|i| i.label().to_string()).collect()),
+            kind: PickerKind::Menu(t, at, items),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    fn confirm_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.palette.take() else { return };
+        self.close_palette(window, cx);
+        let (PickerKind::Menu(t, _, items), Some(i)) = (p.kind, p.picker.confirm()) else {
+            return;
+        };
+        match items[i] {
+            MenuItem::NewFile => self.ask_name(NameOp::NewFile, t, window, cx),
+            MenuItem::NewFolder => self.ask_name(NameOp::NewFolder, t, window, cx),
+            MenuItem::Rename => self.ask_name(NameOp::Rename, t, window, cx),
+            MenuItem::Delete => self.ask_delete(t.path, window, cx),
+            MenuItem::CopyPath => {
+                let text = std::path::absolute(&t.path)
+                    .unwrap_or(t.path)
+                    .display()
+                    .to_string();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                self.set_status(format!("Copied {text}"), cx);
+            }
+            MenuItem::Reveal => reveal_in_explorer(&t.path),
+            MenuItem::FindInFolder => self.find_in(t.path, window, cx),
+        }
+    }
+
+    /// Ask for a name at the bottom of the window; Rename starts from the current one, selected.
+    fn ask_name(&mut self, op: NameOp, t: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let mut picker = Picker::fixed(vec![]);
+        if op == NameOp::Rename {
+            picker.set_query(&name_of(&t.path)); // edited from its end
+        }
+        let palette = Palette {
+            picker,
+            kind: PickerKind::Name(op, t),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    /// Enter in the name prompt: do it, or stay open while the name is refused.
+    fn confirm_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Palette {
+            kind: PickerKind::Name(op, t),
+            picker,
+            ..
+        }) = &self.palette
+        else {
+            return;
+        };
+        let (op, t) = (*op, t.clone());
+        let Ok(to) = op.target(&t, picker.query()) else {
+            return; // the prompt shows why
+        };
+        self.close_palette(window, cx);
+        let moved = if op == NameOp::Rename {
+            self.tabs_under(&t.path, &to, cx)
+        } else {
+            vec![]
+        };
+        let done = match op {
+            NameOp::NewFile => files::create_file(&to),
+            NameOp::NewFolder => files::create_dir(&to),
+            NameOp::Rename => std::fs::rename(&t.path, &to),
+        };
+        if let Err(e) = done {
+            let what = if op == NameOp::Rename {
+                "rename to"
+            } else {
+                "create"
+            };
+            return self.set_status(format!("Could not {what} {}: {e}", to.display()), cx);
+        }
+        match op {
+            NameOp::NewFile => {
+                self.sidebar.update(cx, |s, cx| s.refresh(cx));
+                self.open_path(to, window, cx);
+            }
+            NameOp::NewFolder => self.sidebar.update(cx, |s, cx| {
+                s.refresh(cx);
+                s.reveal(&to, true, cx);
+            }),
+            NameOp::Rename => {
+                // The buffers keep their text and unsaved state; only the path moves.
+                for (ed, new) in moved {
+                    ed.update(cx, |ed, cx| ed.act(cx, |b| b.path = Some(new)));
+                }
+                for (p, _) in &mut self.closed {
+                    if let Some(new) = files::retarget(p, &t.path, &to) {
+                        *p = new;
+                    }
+                }
+                self.sidebar.update(cx, |s, cx| s.renamed(&t.path, &to, cx));
+            }
+        }
+    }
+
+    /// Delete after a confirm. Tabs of deleted files close unless they have unsaved changes:
+    /// those stay open on their path, and saving writes the file again.
+    fn ask_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let how = if cfg!(windows) {
+            "It goes to the Recycle Bin."
+        } else {
+            "It is deleted permanently: this cannot be undone."
+        };
+        let detail = format!("{how} Open tabs with unsaved changes stay open.");
+        let msg = format!("Delete {}?", name_of(&path));
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &msg,
+            Some(&detail),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| this.delete_now(&path, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn delete_now(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs_under(path, path, cx);
+        if let Err(e) = files::trash(path) {
+            return self.set_status(format!("Could not delete {}: {e}", path.display()), cx);
+        }
+        let mut kept = 0;
+        for (ed, _) in tabs {
+            if ed.read(cx).is_dirty() {
+                kept += 1;
+            } else {
+                self.remove(&ed, window, cx);
+            }
+        }
+        self.sidebar.update(cx, |s, cx| s.refresh_after_delete(cx));
+        if kept > 0 {
+            self.set_status(
+                format!("Deleted; {kept} tab(s) with unsaved changes kept open"),
+                cx,
+            );
+        }
+    }
+
+    /// The context menu at its click position, or the name prompt at the bottom.
+    fn render_file_palette(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let p = self.palette.as_ref()?;
+        match &p.kind {
+            PickerKind::Menu(_, at, _) => {
+                let sel = p.picker.selected();
+                let rows = p.picker.matches().iter().enumerate().map(|(n, (i, _))| {
+                    div()
+                        .px_2()
+                        .when(n == sel, |d| d.bg(themed(|s| s.selection, SELECTION)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                // the frame would focus the closed menu's handle afterwards
+                                window.prevent_default();
+                                if let Some(p) = &mut this.palette {
+                                    p.picker.select(n);
+                                }
+                                this.confirm_menu(window, cx);
+                            }),
+                        )
+                        .child(p.picker.item(*i).to_string())
+                });
+                let rows = rows.collect::<Vec<_>>();
+                let menu = self
+                    .picker_frame(cx)
+                    .min_w(px(200.))
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                    )
+                    .children(rows);
+                Some(
+                    gpui::anchored()
+                        .position(*at)
+                        .snap_to_window()
+                        .child(menu)
+                        .into_any_element(),
+                )
+            }
+            PickerKind::Name(op, t) => {
+                let name = p.picker.query();
+                let error = (!name.is_empty())
+                    .then(|| op.target(t, name).err())
+                    .flatten();
+                let field = if p.picker.replace {
+                    div().bg(rgb(SELECTION)).child(name.to_string())
+                } else {
+                    div().child(format!("{name}\u{2502}"))
+                };
+                let bar = self
+                    .picker_frame(cx)
+                    .w_full()
+                    .rounded_none()
+                    .flex()
+                    .gap_2()
+                    .child(div().text_color(rgb(GUTTER_FG)).child(op.prompt()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .px_2()
+                            .bg(themed(|s| s.background, BG))
+                            .child(field)
+                            .child(self.query_input(cx)),
+                    )
+                    .children(error.map(|e| div().text_color(rgb(0xe06c75)).child(e)));
+                Some(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .child(bar)
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Opens Explorer with `path` selected.
+fn reveal_in_explorer(path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(
+        &mut cmd,
+        format!("/select,\"{}\"", path.display()),
+    );
+    #[cfg(not(windows))]
+    cmd.arg(&path);
+    // explorer's exit code is 1 even when it worked
+    let _ = cmd.spawn();
 }
 
 // ---- build systems ----

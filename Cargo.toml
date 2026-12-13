@@ -15,6 +15,10 @@ syntect = { version = "=5.3.0", default-features = false, features = ["default-f
 walkdir = "2.5"
 mlua = { version = "=0.12.3", features = ["lua54", "vendored"] }
 
+# Recycle Bin delete (SHFileOperationW). Already built for gpui with these features: no new crate.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_UI_Shell"] }
+
 # Optimise dependencies in debug builds: syntax highlighting is ~10x slower unoptimised.
 [profile.dev.package."*"]
 opt-level = 2
