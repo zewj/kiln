@@ -54,6 +54,10 @@ actions!(
         Open,
         Save,
         SaveAs,
+        SingleCursor,
+        AddNextOccurrence,
+        AddCursorAbove,
+        AddCursorBelow,
     ]
 );
 
@@ -100,6 +104,10 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-o", Open, c),
         K::new("ctrl-s", Save, c),
         K::new("ctrl-shift-s", SaveAs, c),
+        K::new("escape", SingleCursor, c),
+        K::new("ctrl-d", AddNextOccurrence, c),
+        K::new("ctrl-alt-up", AddCursorAbove, c),
+        K::new("ctrl-alt-down", AddCursorBelow, c),
     ]
 }
 
@@ -266,7 +274,9 @@ impl Editor {
                     head: end,
                 });
             }
+            _ if ev.modifiers.control => self.buffer.add_cursor(at),
             _ => {
+                self.buffer.collapse();
                 self.buffer.move_to(at, ev.modifiers.shift);
                 self.selecting = true;
             }
@@ -305,35 +315,19 @@ impl Editor {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let text = if self.buffer.sel.is_empty() {
-            // Sublime-style: copy the whole line when nothing is selected.
-            let line = self.buffer.line_of(self.buffer.sel.head);
-            self.buffer.line_text(line) + "\n"
-        } else {
-            self.buffer.selected_text()
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.copy_text()));
     }
 
-    fn cut(&mut self, _: &Cut, w: &mut Window, cx: &mut Context<Self>) {
-        self.copy(&Copy, w, cx);
-        self.act(cx, |b| {
-            if b.sel.is_empty() {
-                let line = b.line_of(b.sel.head);
-                let end = (b.line_end(line) + 1).min(b.len_chars());
-                b.set_selection(Selection {
-                    anchor: b.line_start(line),
-                    head: end,
-                });
-            }
-            b.insert("");
-        });
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let mut text = String::new();
+        self.act(cx, |b| text = b.cut());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
             let text = text.replace("\r\n", "\n");
-            self.act(cx, |b| b.insert(&text));
+            self.act(cx, |b| b.paste(&text));
         }
     }
 
@@ -486,8 +480,11 @@ impl Render for Editor {
         }
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
+            let n = self.buffer.selections().len();
             let sel = self.buffer.sel.range().len();
-            if sel > 0 {
+            if n > 1 {
+                format!("{n} selections").into()
+            } else if sel > 0 {
                 format!("Ln {}, Col {} ({sel} selected)", line + 1, col + 1).into()
             } else {
                 format!("Ln {}, Col {}", line + 1, col + 1).into()
@@ -511,6 +508,16 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.act(cx, |b| b.insert(TAB))))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
+            .on_action(cx.listener(|this, _: &SingleCursor, _, cx| this.act(cx, Buffer::collapse)))
+            .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| {
+                this.act(cx, Buffer::add_next_occurrence)
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorAbove, _, cx| {
+                this.act(cx, |b| b.add_cursor_vertical(-1))
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorBelow, _, cx| {
+                this.act(cx, |b| b.add_cursor_vertical(1))
+            }))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.act(cx, Buffer::undo)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.act(cx, Buffer::redo)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
@@ -651,9 +658,13 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.input_range(range_utf16);
         // Enter and Tab arrive as actions; anything else typed is plain text.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if range_utf16.is_none() && self.marked.is_none() {
+            // Plain typing goes to every cursor; IME compositions stay at the primary.
+            return self.act(cx, |b| b.insert(&text));
+        }
+        let range = self.input_range(range_utf16);
         self.act(cx, |b| b.replace(range, &text));
     }
 
@@ -741,7 +752,7 @@ struct Prepaint {
     gutter: Vec<(Point<Pixels>, ShapedLine)>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     quads: Vec<gpui::PaintQuad>,
-    caret: Option<gpui::PaintQuad>,
+    carets: Vec<gpui::PaintQuad>,
 }
 
 fn visible_lines(
@@ -848,14 +859,23 @@ impl Element for TextArea {
         let space_w = digit_w / digits as f32;
 
         let (cur_line, _) = b.cursor_pos();
-        let sel = b.sel.range();
+        let sels = b.selections();
+        let single_caret = sels.len() == 1 && sels[0].is_empty();
+        // (line, column) of every caret, found once rather than per drawn line.
+        let carets: Vec<(usize, usize)> = sels
+            .iter()
+            .map(|s| {
+                let l = b.line_of(s.head);
+                (l, s.head - b.line_start(l))
+            })
+            .collect();
         let focused = ed.focus_handle.is_focused(window);
 
         let mut out = Prepaint {
             gutter: vec![],
             lines: vec![],
             quads: vec![],
-            caret: None,
+            carets: vec![],
         };
         let mut shaped_lines = Vec::with_capacity(last - first);
 
@@ -870,7 +890,7 @@ impl Element for TextArea {
                 None,
             );
 
-            if line == cur_line && sel.is_empty() {
+            if line == cur_line && single_caret {
                 out.quads.push(fill(
                     Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)),
                     themed(|s| s.line_highlight, CURRENT_LINE),
@@ -892,10 +912,13 @@ impl Element for TextArea {
             out.gutter
                 .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
 
-            // Selection on this line.
+            // Selections on this line.
             let ls = b.line_start(line);
             let le = b.line_end(line);
-            if !sel.is_empty() && sel.start <= le && sel.end >= ls {
+            for sel in sels.iter().map(|s| s.range()) {
+                if sel.is_empty() || sel.start > le || sel.end < ls {
+                    continue;
+                }
                 let s = sel.start.max(ls) - ls;
                 let e = sel.end.min(le) - ls;
                 let x0 = shaped.x_for_index(dl.byte_for_char(s));
@@ -911,13 +934,14 @@ impl Element for TextArea {
                 }
             }
 
-            if focused && line == cur_line {
-                let col = b.sel.head - ls;
-                let x = shaped.x_for_index(dl.byte_for_char(col));
-                out.caret = Some(fill(
-                    Bounds::new(point(text_x + x, y), size(px(2.), lh)),
-                    themed(|s| s.caret, CARET),
-                ));
+            if focused {
+                for &(_, col) in carets.iter().filter(|c| c.0 == line) {
+                    let x = shaped.x_for_index(dl.byte_for_char(col));
+                    out.carets.push(fill(
+                        Bounds::new(point(text_x + x, y), size(px(2.), lh)),
+                        themed(|s| s.caret, CARET),
+                    ));
+                }
             }
 
             // Underline text being composed by an IME.
@@ -977,7 +1001,7 @@ impl Element for TextArea {
                 line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
                     .ok();
             }
-            if let Some(c) = p.caret.take() {
+            for c in p.carets.drain(..) {
                 window.paint_quad(c);
             }
         });

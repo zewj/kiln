@@ -181,14 +181,12 @@ impl Buffer {
     }
 
     /// All selections sorted by start (for drawing).
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn selections(&self) -> Vec<Selection> {
         self.all()
     }
 
     /// Text to put on the clipboard: non-empty selections joined by "\n",
     /// or each caret's whole line when every cursor is a caret.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn copy_text(&self) -> String {
         let all = self.all();
         if all.iter().all(|s| s.is_empty()) {
@@ -434,7 +432,6 @@ impl Buffer {
     }
 
     /// Cut: with only carets, cut their whole lines. Returns the copied text.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn cut(&mut self) -> String {
         let text = self.copy_text();
         let all = self.all();
@@ -458,7 +455,6 @@ impl Buffer {
 
     /// Paste: one line per cursor when the line count matches (and there
     /// are several cursors), else the full text at each cursor.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn paste(&mut self, text: &str) {
         let pieces: Vec<&str> = text
             .strip_suffix('\n')
@@ -533,7 +529,6 @@ impl Buffer {
     }
 
     /// Keep only the primary selection.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn collapse(&mut self) {
         self.extra.clear();
         self.goals.clear();
@@ -541,7 +536,6 @@ impl Buffer {
     }
 
     /// Add a caret at `at`, keeping the primary.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn add_cursor(&mut self, at: usize) {
         let mut v = self.all();
         let pi = self.primary_index(&v);
@@ -572,7 +566,6 @@ impl Buffer {
     }
 
     /// Add a caret on the line above/below each cursor, at its goal column.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn add_cursor_vertical(&mut self, delta: isize) {
         let all = self.all();
         let goals = self.current_goals(&all);
@@ -591,7 +584,6 @@ impl Buffer {
 
     /// Ctrl+D: select the word at each caret, or add the next match of the
     /// primary's text (wrapping) as the new primary.
-    #[allow(dead_code)] // used by multi-cursor actions in editor.rs (next step)
     pub fn add_next_occurrence(&mut self) {
         if self.sel.is_empty() {
             return self.map(|b, s| {
