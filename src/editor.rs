@@ -2035,6 +2035,15 @@ impl Render for Editor {
             ToggleBookmark => |b| b.toggle_bookmarks(), ClearBookmarks => |b| b.clear_bookmarks(),
             SelectAllBookmarks => |b| b.select_bookmarks(),
         );
+        let el = {
+            use crate::commands2::*;
+            movement!(el, cx,
+                ConvertToSnakeCase => |b| b.convert_case(snake_case),
+                ConvertToCamelCase => |b| b.convert_case(camel_case),
+                ConvertToPascalCase => |b| b.convert_case(pascal_case),
+                ConvertToKebabCase => |b| b.convert_case(kebab_case),
+            )
+        };
         let el =
             el.on_action(cx.listener(|this, _: &NextBookmark, _, cx| {
                 this.jump(cx, |b| b.goto_bookmark(true))

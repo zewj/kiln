@@ -152,6 +152,12 @@ fn command_label(name: &str) -> String {
         "editor::ToggleSpellCheck" => "Spelling: Toggle Spell Check".into(),
         "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
         "editor::PrevMisspelling" => "Spelling: Prev Misspelling".into(),
+        "editor::SwapCase" => "Convert Case: Swap Case".into(),
+        "editor::TitleCase" => "Convert Case: Title Case".into(),
+        "editor::ConvertToSnakeCase" => "Convert Case: snake_case".into(),
+        "editor::ConvertToCamelCase" => "Convert Case: camelCase".into(),
+        "editor::ConvertToPascalCase" => "Convert Case: PascalCase".into(),
+        "editor::ConvertToKebabCase" => "Convert Case: kebab-case".into(),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);

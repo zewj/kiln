@@ -2113,6 +2113,11 @@ impl Buffer {
         self.map_text(crate::commands2::title_case);
     }
 
+    /// Convert Case (snake_case, camelCase, ...) on each selection, or the word at a caret.
+    pub fn convert_case(&mut self, f: fn(&str) -> String) {
+        self.map_text(f);
+    }
+
     /// Ctrl+T: with only carets, swap the chars around each (the two before it at a line
     /// end) and step past them; with several selections, each takes the next one's text.
     pub fn transpose(&mut self) {

@@ -2,8 +2,19 @@
 //! The `Buffer` methods that use these live in buffer.rs.
 
 use gpui::{
-    Action, App, BorderStyle, Bounds, Global, PaintQuad, Pixels, Subscription, point, px, rgb, size,
+    Action, App, BorderStyle, Bounds, Global, PaintQuad, Pixels, Subscription, actions, point, px,
+    rgb, size,
 };
+
+actions!(
+    editor,
+    [
+        ConvertToSnakeCase,
+        ConvertToCamelCase,
+        ConvertToPascalCase,
+        ConvertToKebabCase,
+    ]
+);
 
 /// Wrap Paragraph's width (kiln has no ruler or wrap_width setting).
 pub const WRAP_WIDTH: usize = 80;
@@ -35,6 +46,85 @@ pub fn title_case(s: &str) -> String {
             out
         })
         .collect()
+}
+
+/// The words of an identifier or phrase: split at non-alphanumerics and at case changes
+/// ("parseHTTPServer2" -> parse, HTTP, Server2).
+fn words(s: &str) -> Vec<String> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    for (i, &c) in cs.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev = cur.chars().last();
+        let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
+        let split = c.is_uppercase() && prev.is_some_and(|p| !p.is_uppercase() || next_lower);
+        if split {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Rejoin each line's words with `sep`, each word through `word(index, word)`. Indentation and
+/// trailing blanks stay; a line with no words is left alone.
+fn recase(s: &str, sep: &str, word: impl Fn(usize, &str) -> String) -> String {
+    s.split('\n')
+        .map(|line| {
+            let core = line.trim();
+            let ws = words(core);
+            if ws.is_empty() {
+                return line.to_string();
+            }
+            let start = line.len() - line.trim_start().len();
+            let joined: Vec<String> = ws.iter().enumerate().map(|(i, w)| word(i, w)).collect();
+            format!(
+                "{}{}{}",
+                &line[..start],
+                joined.join(sep),
+                &line[start + core.len()..]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn capitalised(w: &str) -> String {
+    let lower = w.to_lowercase();
+    let mut cs = lower.chars();
+    cs.next()
+        .map_or(String::new(), |c| c.to_uppercase().chain(cs).collect())
+}
+
+pub fn snake_case(s: &str) -> String {
+    recase(s, "_", |_, w| w.to_lowercase())
+}
+
+pub fn kebab_case(s: &str) -> String {
+    recase(s, "-", |_, w| w.to_lowercase())
+}
+
+pub fn camel_case(s: &str) -> String {
+    recase(s, "", |i, w| {
+        if i == 0 {
+            w.to_lowercase()
+        } else {
+            capitalised(w)
+        }
+    })
+}
+
+pub fn pascal_case(s: &str) -> String {
+    recase(s, "", |_, w| capitalised(w))
 }
 
 /// (open, close) char indices of the quoted strings in `line`, per quote kind. Backslash
@@ -290,6 +380,29 @@ mod tests {
         assert_eq!(b.selections(), vec![s(0, 5), s(8, 8)]);
         b.undo();
         assert_eq!(b.text(), "Hello wORLD x");
+    }
+
+    #[test]
+    fn case_styles_split_words_at_separators_and_case_changes() {
+        use super::{camel_case, kebab_case, pascal_case, snake_case};
+        assert_eq!(snake_case("parseHTTPServer2 now"), "parse_http_server2_now");
+        assert_eq!(kebab_case("Foo_bar baz"), "foo-bar-baz");
+        assert_eq!(camel_case("foo-bar_BAZ"), "fooBarBaz");
+        assert_eq!(pascal_case("my XMLParser"), "MyXmlParser");
+        // Per line, keeping indentation; a line without words stays.
+        assert_eq!(
+            snake_case("  Foo Bar \n--\n\tbazQux"),
+            "  foo_bar \n--\n\tbaz_qux"
+        );
+    }
+
+    #[test]
+    fn convert_case_maps_selections_and_caret_words_in_one_undo() {
+        let mut b = buf("fooBar x my thing", &[s(2, 2), s(9, 17)]);
+        b.convert_case(super::snake_case);
+        assert_eq!(b.text(), "foo_bar x my_thing");
+        b.undo();
+        assert_eq!(b.text(), "fooBar x my thing");
     }
 
     #[test]
