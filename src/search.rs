@@ -89,6 +89,167 @@ pub fn next_from(matches: &[Range<usize>], pos: usize, forward: bool) -> Option<
 /// count, and the scan stops there (wrapping around to the caret). Exact only for queries that
 /// can't match a newline, i.e. literal ones; a literal holding one searches the whole text.
 pub fn find_forward(rope: &Rope, re: &Regex, from: usize, before: usize) -> Option<Range<usize>> {
+    scan_forward(rope, re, from, before, false)
+}
+
+/// Whether no match of `re` can hold a `\n` nor depend on where the text starts or ends, so
+/// that matching from any line start tiles the rest of the text the way `find_all` does.
+/// Conservative: an allowlist over the pattern's text, so anything unsure is `false`.
+pub fn line_local(re: &Regex) -> bool {
+    let mut cs = re.as_str().chars().peekable();
+    while let Some(c) = cs.next() {
+        match c {
+            // Escaped punctuation is a literal; `\A`/`\z` anchor to the text's ends.
+            '\\' => match cs.next() {
+                Some(e) if e.is_ascii_punctuation() || "bBdwS".contains(e) => {}
+                _ => return false,
+            },
+            // Negated and POSIX classes (`[^x]`, `[[:space:]]`) can hold `\n`.
+            '[' if matches!(cs.peek(), Some('^' | ':')) => return false,
+            // Flags: `s` lets `.` match `\n`, `-m` makes `^`/`$` the text's ends.
+            '(' if cs.peek() == Some(&'?') => {
+                cs.next();
+                let mut flags = String::new();
+                while let Some(&f) = cs.peek().filter(|f| f.is_ascii_alphabetic() || **f == '-') {
+                    flags.push(f);
+                    cs.next();
+                }
+                let group = matches!(cs.peek(), Some(':' | ')'));
+                if group && !flags.chars().all(|f| "iUx-".contains(f)) {
+                    return false;
+                }
+            }
+            // A literal control char (or a class range from one) may be or include `\n`.
+            c if c.is_control() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The `find_all` match after `pos` (`forward`: the first starting at/after it) or before it
+/// (the last starting before it), wrapping around, and whether it wrapped: `next_from` over
+/// `find_all`. `line_local` queries search out from the caret's line, others scan it all.
+pub fn step(rope: &Rope, re: &Regex, pos: usize, forward: bool) -> Option<(Range<usize>, bool)> {
+    step_in(rope, re, pos, forward, 4096)
+}
+
+/// `step`, with backward windows starting at `window` bytes.
+fn step_in(
+    rope: &Rope,
+    re: &Regex,
+    pos: usize,
+    forward: bool,
+    window: usize,
+) -> Option<(Range<usize>, bool)> {
+    if !line_local(re) {
+        let all = find_all(rope, re, usize::MAX);
+        let i = next_from(&all, pos, forward)?;
+        return Some((all[i].clone(), (all[i].start < pos) == forward));
+    }
+    let found = if forward {
+        scan_forward(rope, re, pos, usize::MAX, true)
+    } else {
+        find_back(rope, re, pos, 0, window)
+    };
+    found.map(|r| (r, false)).or_else(|| {
+        let wrapped = if forward {
+            scan_forward(rope, re, 0, pos, true)
+        } else {
+            find_back(rope, re, usize::MAX, pos, window)
+        };
+        wrapped.map(|r| (r, true))
+    })
+}
+
+/// The start of the `\n`-ended line holding `byte`. Not ropey's lines: those also end at a
+/// lone `\r` and other breaks that a regex's `^` and `.` don't treat as one.
+fn line_start(rope: &Rope, byte: usize) -> usize {
+    let (chunk, at, _, _) = rope.chunk_at_byte(byte);
+    if let Some(p) = chunk.as_bytes()[..byte - at]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
+        return at + p + 1;
+    }
+    let (mut chunks, mut at, _, _) = rope.chunks_at_byte(at);
+    while let Some(c) = chunks.prev() {
+        at -= c.len();
+        if let Some(p) = c.as_bytes().iter().rposition(|&b| b == b'\n') {
+            return at + p + 1;
+        }
+    }
+    0
+}
+
+/// The end (past its `\n`) of the `\n`-ended line holding `byte`, or the text's end.
+fn line_end(rope: &Rope, byte: usize) -> usize {
+    let (chunks, mut at, _, _) = rope.chunks_at_byte(byte);
+    for c in chunks {
+        let skip = byte.saturating_sub(at);
+        if let Some(p) = c.as_bytes()[skip..].iter().position(|&b| b == b'\n') {
+            return at + skip + p + 1;
+        }
+        at += c.len();
+    }
+    rope.len_bytes()
+}
+
+/// The last `find_all` match starting in `stop..before` (chars), for `line_local` queries:
+/// matches whole-line windows of the text going back from `before`'s line, from `window`
+/// bytes and doubling, copied only where they span rope chunks.
+fn find_back(
+    rope: &Rope,
+    re: &Regex,
+    before: usize,
+    stop: usize,
+    mut window: usize,
+) -> Option<Range<usize>> {
+    let len = rope.len_chars();
+    let before = rope.char_to_byte(before.min(len));
+    let stop = rope.char_to_byte(stop.min(len));
+    // Past `before`'s line, so a match starting before it is whole.
+    let mut end = line_end(rope, before);
+    while end > stop {
+        let start = line_start(rope, end.saturating_sub(window));
+        let text = std::borrow::Cow::from(rope.byte_slice(start..end));
+        let (mut last, mut b) = (None, 0);
+        while let Some(m) = re.find_at(&text, b) {
+            let s = start + m.start();
+            if s >= before {
+                break;
+            }
+            if m.is_empty() {
+                match text[m.end()..].chars().next() {
+                    Some(c) => b = m.end() + c.len_utf8(),
+                    None => break,
+                }
+                continue;
+            }
+            if s >= stop {
+                last = Some(s..start + m.end());
+            }
+            b = m.end();
+        }
+        if let Some(r) = last {
+            return Some(rope.byte_to_char(r.start)..rope.byte_to_char(r.end));
+        }
+        end = start;
+        window = window.saturating_mul(2);
+    }
+    None
+}
+
+/// `find_forward`, or with `tile` the first `find_all` match starting at/after `from`: matches
+/// are taken one after another from `from`'s line start rather than looked for at `from`.
+/// `tile` needs a `line_local` query.
+fn scan_forward(
+    rope: &Rope,
+    re: &Regex,
+    from: usize,
+    before: usize,
+    tile: bool,
+) -> Option<Range<usize>> {
     // In bytes from here on: chars are counted only for the match.
     let before = rope.char_to_byte(before.min(rope.len_chars()));
     let from = rope.char_to_byte(from.min(rope.len_chars()));
@@ -107,15 +268,23 @@ pub fn find_forward(rope: &Rope, re: &Regex, from: usize, before: usize) -> Opti
         }
         return None;
     }
-    let start = rope.line_to_byte(rope.byte_to_line(from));
+    let start = line_start(rope, from);
     let (mut chunks, byte, _, _) = rope.chunks_at_byte(start);
     // The first match in whole lines `seg` starting at byte `at`: Some(answer) ends the scan.
     let search = |seg: &str, at: usize| -> Option<Option<Range<usize>>> {
         if at >= before {
             return Some(None);
         }
-        let mut b = from.saturating_sub(at).min(seg.len());
+        let mut b = if tile {
+            0
+        } else {
+            from.saturating_sub(at).min(seg.len())
+        };
         while let Some(m) = re.find_at(seg, b) {
+            if tile && !m.is_empty() && at + m.start() < from {
+                b = m.end();
+                continue;
+            }
             if !m.is_empty() {
                 let s = at + m.start();
                 let c = |b| rope.byte_to_char(b);
@@ -202,8 +371,9 @@ pub enum Step {
 pub type Found = (Range<usize>, bool, Option<(usize, usize)>);
 
 /// The match the find bar goes to from selection `sel` (see `Found`). Literal forward searches (`literal`, no
-/// `scopes`) jump with a scan from the caret and count nothing; the rest take one full pass of
-/// at most `limit` matches, kept to `scopes` when given.
+/// `scopes`) jump with a scan from the caret, and other `line_local` ones without `scopes` take
+/// `step`; neither counts, nor stops at `limit`. The rest take one full pass of at most `limit`
+/// matches, kept to `scopes` when given.
 pub fn locate(
     rope: &Rope,
     re: &Regex,
@@ -221,6 +391,10 @@ pub fn locate(
     };
     if forward && literal && scopes.is_none() {
         let (r, wrapped) = jump_forward(rope, re, sel, step == Step::Next)?;
+        return Some((r, wrapped, None));
+    }
+    if scopes.is_none() && line_local(re) {
+        let (r, wrapped) = self::step(rope, re, pos, forward)?;
         return Some((r, wrapped, None));
     }
     let mut matches = find_all(rope, re, limit);
@@ -595,20 +769,20 @@ mod tests {
         );
         assert_eq!(
             loc(&re, 1..1, Step::Here, false, None),
-            Some((3..5, false, Some((1, 3))))
+            Some((3..5, false, None))
         );
         assert_eq!(
             loc(&re, 3..5, Step::Next, false, None),
-            Some((6..8, false, Some((2, 3))))
+            Some((6..8, false, None))
         );
         assert_eq!(
             loc(&re, 0..2, Step::Prev, false, None),
-            Some((6..8, true, Some((2, 3))))
+            Some((6..8, true, None))
         );
-        // Literal backward searches and scoped ones count.
+        // Only scoped searches count up front.
         assert_eq!(
             loc(&lit, 3..5, Step::Prev, true, None),
-            Some((0..2, false, Some((0, 3))))
+            Some((0..2, false, None))
         );
         let scopes = [0..1, 3..8];
         let scoped = loc(&lit, 6..8, Step::Next, true, Some(&scopes));
@@ -665,6 +839,144 @@ mod tests {
         assert!(!is_match(&rope, &re, &(0..3)));
         let none = compile(&q("zz")).unwrap();
         assert_eq!(jump_forward(&rope, &none, &(3..3), true), None);
+    }
+
+    #[test]
+    fn locate_regex_and_prev_follow_the_full_scan_tiling() {
+        // `find_all` tiles "aaaa" as 0..2, 2..4: 1..3 overlaps both and is never picked.
+        let rope = Rope::from_str("aaaa\naa");
+        let (lit, re) = (compile(&q("aa")).unwrap(), compile(&rx("aa")).unwrap());
+        let loc = |re, sel: Range<usize>, step, literal| {
+            locate(&rope, re, &sel, step, literal, None, usize::MAX).map(|f| (f.0, f.1))
+        };
+        assert_eq!(loc(&re, 1..1, Step::Next, false), Some((2..4, false)));
+        assert_eq!(loc(&re, 1..3, Step::Next, false), Some((2..4, false)));
+        assert_eq!(loc(&re, 5..7, Step::Next, false), Some((0..2, true)));
+        assert_eq!(loc(&re, 1..1, Step::Here, false), Some((2..4, false)));
+        assert_eq!(loc(&re, 3..3, Step::Prev, false), Some((2..4, false)));
+        assert_eq!(loc(&lit, 3..3, Step::Prev, true), Some((2..4, false)));
+        assert_eq!(loc(&lit, 0..2, Step::Prev, true), Some((5..7, true)));
+        // `^`/`$` per line, and a match spanning lines.
+        let rope = Rope::from_str("ab\nab\nb");
+        let caret = compile(&rx("^a")).unwrap();
+        let end = compile(&rx("b$")).unwrap();
+        let span = compile(&rx(r"b\na")).unwrap();
+        let loc = |re, at: usize, step| {
+            locate(&rope, re, &(at..at), step, false, None, usize::MAX).map(|f| (f.0, f.1))
+        };
+        assert_eq!(loc(&caret, 1, Step::Next), Some((3..4, false)));
+        assert_eq!(loc(&caret, 1, Step::Prev), Some((0..1, false)));
+        assert_eq!(loc(&caret, 0, Step::Prev), Some((3..4, true)));
+        assert_eq!(loc(&end, 2, Step::Next), Some((4..5, false)));
+        assert_eq!(loc(&end, 7, Step::Next), Some((1..2, true)));
+        assert_eq!(loc(&span, 2, Step::Next), Some((1..4, true)));
+        assert_eq!(loc(&span, 2, Step::Prev), Some((1..4, false)));
+        // Searched from the caret, `limit` no longer applies: past it the next match is
+        // found instead of wrapping to the first (literal Next already did this).
+        let rope = Rope::from_str("ab ab ab");
+        let re = compile(&rx("ab")).unwrap();
+        let found = locate(&rope, &re, &(4..4), Step::Next, false, None, 1);
+        assert_eq!(found, Some((6..8, false, None)));
+    }
+
+    /// `step` against `next_from` over `find_all`, from every position both ways, for queries
+    /// it searches from the caret (`line_local`) and ones it scans in full. Backward windows
+    /// start at 8 bytes so most anchors and matches meet a window edge.
+    #[test]
+    fn step_matches_full_scan() {
+        let mut big = String::new();
+        for i in 0..400 {
+            big.push_str(match i % 5 {
+                0 => "aaaa ab\u{e9}a\r\n",
+                1 => "\n",
+                2 => "x a\ra\u{2028}aa ",
+                _ => "ba\u{1f600}ab aa\n",
+            });
+        }
+        big.push_str(&"a b ".repeat(400));
+        let texts = [
+            "aaaa\naa",
+            "a\raa\ra",
+            "ab\r\nab\r\n",
+            "\u{e9}a\u{1f600}aa\n\nb",
+            "x\ny",
+            "foo\nbar foo\n",
+            "",
+            "b",
+            "a a\u{2028}a\u{85}a",
+            big.as_str(),
+        ];
+        let local = [
+            "aa", "a.a", "^a", "a$", "^", "$", r"\b", "a*", r"\bab\b", "x?a", r"\w+$", "(?i)A",
+            r"a\.?", "[ab]+", r"\S+", "é|a", "(?:a|b)b", "(?x) a a", r"\d|a", "(?i:B)",
+        ];
+        let full = [
+            r"a\nb",
+            r"\s+",
+            "[^x]+",
+            "(?s)a.",
+            "(?-m)^a",
+            r"\Aa",
+            r"a\z",
+            r"\W",
+            r"\D+",
+            "[[:space:]]a",
+            r"\pCa",
+            r"\x0aa",
+            "[\t-\r]a",
+        ];
+        for p in local.iter().chain(&full) {
+            let re = compile(&Query {
+                case_sensitive: true,
+                ..rx(p)
+            })
+            .unwrap();
+            assert_eq!(line_local(&re), local.contains(p), "{p}");
+            for text in texts {
+                let rope = Rope::from_str(text);
+                let all = find_all(&rope, &re, usize::MAX);
+                let len = rope.len_chars();
+                let every = len < 100;
+                let at = (0..=len).filter(|i| every || i % 23 == 0 || i + 5 > len);
+                for pos in at {
+                    for forward in [true, false] {
+                        let want = next_from(&all, pos, forward)
+                            .map(|i| (all[i].clone(), (all[i].start < pos) == forward));
+                        let got = step_in(&rope, &re, pos, forward, 8);
+                        assert_eq!(got, want, "{p:?} in {text:.20?} at {pos} fwd {forward}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_edges_are_newline_ends_only() {
+        let mut text = String::new();
+        for i in 0..6000 {
+            text.push_str(["ab\r", "\u{e9}\n", "x\u{2028}", "\r\n", "yz"][i % 5]);
+        }
+        let rope = Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for b in 0..=bytes.len() {
+            if b > 0 && bytes[b - 1] == b'\n' {
+                start = b;
+            }
+            assert_eq!(line_start(&rope, b), start, "start {b}");
+        }
+        let mut end = bytes.len();
+        for b in (0..=bytes.len()).rev() {
+            if bytes.get(b) == Some(&b'\n') {
+                end = b + 1;
+            }
+            assert_eq!(line_end(&rope, b), end, "end {b}");
+        }
+        assert_eq!(
+            (line_start(&Rope::new(), 0), line_end(&Rope::new(), 0)),
+            (0, 0)
+        );
     }
 
     #[test]

@@ -16,7 +16,10 @@ pub struct Symbol {
 
 /// Symbols in `text_lines` ((0-based line, text) pairs), picked by the file extension `ext`.
 /// Unknown extensions yield nothing.
-pub fn symbols(text_lines: impl Iterator<Item = (usize, String)>, ext: &str) -> Vec<Symbol> {
+pub fn symbols<S: AsRef<str>>(
+    text_lines: impl Iterator<Item = (usize, S)>,
+    ext: &str,
+) -> Vec<Symbol> {
     let Some(lang) = Lang::from_ext(ext) else {
         return vec![];
     };
@@ -26,7 +29,7 @@ pub fn symbols(text_lines: impl Iterator<Item = (usize, String)>, ext: &str) -> 
         if out.len() >= LIMIT {
             break;
         }
-        let text = text.trim_end();
+        let text = text.as_ref().trim_end();
         let name = match lang {
             Lang::Rust => rust(text),
             Lang::Python => python(text),
@@ -96,6 +99,33 @@ fn kind_name(re: &Regex, text: &str) -> Option<String> {
 }
 
 fn rust(text: &str) -> Option<String> {
+    // Every pattern below starts with one of these after the indent (`\s` is `is_whitespace`);
+    // checking first skips the regexes on most lines.
+    const FIRST: [&str; 14] = [
+        "pub",
+        "const",
+        "async",
+        "unsafe",
+        "extern",
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "mod",
+        "type",
+        "static",
+        "macro_rules",
+        "impl",
+    ];
+    let t = text.trim_start();
+    if !FIRST.iter().any(|w| t.starts_with(w)) {
+        return None;
+    }
+    rust_any(text)
+}
+
+/// `rust` without its first-word check.
+fn rust_any(text: &str) -> Option<String> {
     if let Some(c) = re!(
         r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*fn\s+([A-Za-z_]\w*)"#
     )
@@ -228,6 +258,30 @@ fn markdown(text: &str, in_fence: &mut bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first-word check in `rust` drops only lines its regexes would not match: every
+    /// line of this crate's sources, plus odd indents and near-misses.
+    #[test]
+    fn rust_first_word_check_drops_no_symbol() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut text = String::from(
+            "\u{a0}fn a\n\u{3000}pub struct B\n\tunsafe impl C\n  impl<T> D\nfnx\n  r#fn e\n\
+             pub(crate) static F: u8\nmacro_rules!g\n async  fn h\n type I = u8;\n",
+        );
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|x| x == "rs") {
+                text += &std::fs::read_to_string(path).unwrap();
+            }
+        }
+        let mut found = 0;
+        for line in text.lines() {
+            let line = line.trim_end();
+            assert_eq!(rust(line), rust_any(line), "{line:?}");
+            found += usize::from(rust(line).is_some());
+        }
+        assert!(found > 500, "{found}");
+    }
 
     fn names(text: &str, ext: &str) -> Vec<(usize, String)> {
         let lines = text.lines().enumerate().map(|(i, l)| (i, l.to_string()));
