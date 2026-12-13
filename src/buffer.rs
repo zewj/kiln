@@ -876,6 +876,11 @@ impl Buffer {
         self.edited_from = Some(self.edited_from.map_or(line, |l| l.min(line)));
     }
 
+    /// Changes on every text edit; for caches built from the text.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn take_edited_line(&mut self) -> Option<usize> {
         self.edited_from.take()
     }
@@ -2542,6 +2547,19 @@ mod tests {
         b.replace(0..1, "X");
         assert_eq!(b.text(), "Xbcd");
         assert_eq!(b.selections(), vec![c(1)]);
+    }
+
+    #[test]
+    fn accepted_completion_is_its_own_undo_step() {
+        let mut b = buf("", 0);
+        b.type_text("f");
+        b.type_text("o");
+        b.replace_many(vec![(0..2, "foobar".into())]);
+        assert_eq!((b.text().as_str(), b.sel), ("foobar", Selection::caret(6)));
+        b.undo();
+        assert_eq!((b.text().as_str(), b.sel), ("fo", Selection::caret(2)));
+        b.undo();
+        assert_eq!(b.text(), "");
     }
 
     #[test]

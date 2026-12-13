@@ -1,6 +1,7 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
 use crate::buffer::{Buffer, SavedSelections, Selection, word_hits};
+use crate::completion::{CompletionState, WordIndex, is_word_text, prefix_at, should_open};
 use crate::display::{DisplayLine, cols, expand_cols, guide_indents, leading_cols};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::minimap::{Minimap, colored_blocks};
@@ -10,14 +11,16 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, size,
+    ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection, Window, actions, div, fill,
+    point, prelude::*, px, relative, rgb, size,
 };
 use std::{
     cell::Cell,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
+    time::Duration,
 };
 use syntect::highlighting::{Color as SynColor, FontStyle as SynFontStyle, ThemeSettings};
 
@@ -89,6 +92,7 @@ actions!(
         SelectAllOccurrences,
         SkipOccurrence,
         SoftUndo,
+        ShowCompletions,
     ]
 );
 
@@ -164,6 +168,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("alt-f3", SelectAllOccurrences, c),
         K::new("ctrl-k ctrl-d", SkipOccurrence, c),
         K::new("ctrl-u", SoftUndo, c),
+        K::new("ctrl-space", ShowCompletions, c),
     ]
 }
 
@@ -182,6 +187,11 @@ const WINDOW_FROM: usize = 1000;
 const GUIDE_LOOK: usize = 50;
 /// Leading chars read per line for indent guides.
 const GUIDE_SCAN: usize = 400;
+
+/// Quiet time after an edit before the completion word index is rebuilt.
+const INDEX_DELAY: Duration = Duration::from_millis(250);
+/// Chars before the caret read to find the word fragment being completed.
+const PREFIX_SCAN: usize = 100;
 
 /// Columns of a line the minimap draws.
 const MINI_COLS: usize = 100;
@@ -271,6 +281,17 @@ pub struct Editor {
     mini_shown: Cell<bool>,
     /// Set by the workspace: whether another open editor already has this path.
     pub(crate) path_taken: Option<PathTaken>,
+    /// Words of the buffer for completion, rebuilt in the background after edits.
+    words: Arc<WordIndex>,
+    /// Buffer version the latest index build was started for.
+    words_version: u64,
+    /// The pending (debounced) index build; replacing it cancels the old one.
+    words_task: Option<Task<()>>,
+    /// The open completion popup.
+    completion: Option<CompletionState>,
+    /// Bumped per suggestion request, so a late answer to an older one is dropped.
+    suggest_gen: u64,
+    suggest_task: Option<Task<()>>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -319,7 +340,7 @@ impl Editor {
     }
 
     pub fn with_buffer(buffer: Buffer, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut ed = Self {
             highlighter: Highlighter::for_buffer(&buffer),
             buffer,
             focus_handle: cx.focus_handle(),
@@ -336,7 +357,92 @@ impl Editor {
             mini_start: 0.,
             mini_shown: Cell::new(false),
             path_taken: None,
+            words: Arc::default(),
+            words_version: 0,
+            words_task: None,
+            completion: None,
+            suggest_gen: 0,
+            suggest_task: None,
+        };
+        ed.index_words(false, cx);
+        ed
+    }
+
+    /// Rebuild the word index off the UI thread, after `INDEX_DELAY` if `debounce`.
+    fn index_words(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.words_version = self.buffer.version();
+        let rope = self.buffer.rope().clone();
+        self.words_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(INDEX_DELAY).await;
+            }
+            let words = cx
+                .background_spawn(async move { WordIndex::from_rope(&rope) })
+                .await;
+            this.update(cx, |ed, _| ed.words = Arc::new(words)).ok();
+        }));
+    }
+
+    /// Look up completions for the word fragment before a lone caret and open the popup
+    /// with them (or close it if there are none). `manual`: Ctrl+Space rather than typing.
+    fn request_completions(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.suggest_gen += 1;
+        let b = &self.buffer;
+        let head = b.sel.head;
+        let from = head
+            .saturating_sub(PREFIX_SCAN)
+            .max(b.line_start(b.line_of(head)));
+        let before = b.slice(from..head);
+        let (col, prefix) = prefix_at(&before, usize::MAX);
+        let single = b.sel.is_empty() && b.selections().len() == 1;
+        if !should_open(prefix.chars().count(), manual, single) {
+            self.completion = None;
+            return;
         }
+        let (generation, version, start) = (self.suggest_gen, b.version(), from + col);
+        let (words, prefix) = (self.words.clone(), prefix.to_string());
+        // The fuzzy pass over a big index takes tens of ms: keep it off the UI thread.
+        let found = cx.background_spawn(async move {
+            crate::completion::suggest(&words, &prefix, crate::completion::MAX_ITEMS)
+        });
+        self.suggest_task = Some(cx.spawn(async move |this, cx| {
+            let items = found.await;
+            this.update(cx, |ed, cx| {
+                let b = &ed.buffer;
+                if ed.suggest_gen == generation && b.version() == version && b.sel.head == head {
+                    ed.completion = CompletionState::new(items, start);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Put the selected suggestion in place of the fragment; false if no popup is open.
+    fn accept_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.take() else {
+            return false;
+        };
+        let (range, word) = c.accept(self.buffer.sel.head);
+        self.act(cx, |b| b.replace_many(vec![(range, word)]));
+        true
+    }
+
+    /// Up/Down: move the popup selection while it is open, else the carets.
+    fn up_down(&mut self, delta: isize, cx: &mut Context<Self>) {
+        match &mut self.completion {
+            Some(c) => {
+                c.move_by(delta);
+                cx.notify();
+            }
+            None => self.act(cx, |b| b.vertical(delta, false)),
+        }
+    }
+
+    /// Close the popup and drop any suggestions still on their way.
+    fn close_completion(&mut self) {
+        self.completion = None;
+        self.suggest_gen += 1;
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -376,6 +482,8 @@ impl Editor {
         self.buffer.indent_unit = crate::settings::get(cx).indent_unit();
         self.buffer.tracked(f);
         self.marked = None;
+        // Any edit or caret move closes the popup; typing a word char reopens it.
+        self.close_completion();
         self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
         cx.notify();
@@ -521,6 +629,7 @@ impl Editor {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.close_completion();
         if ev.modifiers.alt || ev.button == MouseButton::Middle {
             let at = self.line_col_for_point(ev.position);
             let tab = crate::settings::get(cx).tab_size;
@@ -605,6 +714,7 @@ impl Editor {
             }
         }
         self.autoscroll = None;
+        self.close_completion();
         cx.notify();
     }
 
@@ -747,6 +857,10 @@ impl Render for Editor {
         if !self.highlighter.theme_is_current() {
             self.reset_highlighter();
         }
+        // Checked here rather than per edit path: every edit renders.
+        if self.buffer.version() != self.words_version {
+            self.index_words(true, cx);
+        }
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
             let n = self.buffer.selections().len();
@@ -787,11 +901,20 @@ impl Render for Editor {
             .line_height(px(lh))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.act(cx, Buffer::backspace)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.act(cx, Buffer::delete_forward)))
-            .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| {
-                let unit = crate::settings::get(cx).indent_unit();
-                this.act(cx, |b| b.insert(&unit))
+            .on_action(cx.listener(|this, _: &Newline, _, cx| {
+                if !this.accept_completion(cx) {
+                    this.act(cx, Buffer::newline)
+                }
             }))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| {
+                if !this.accept_completion(cx) {
+                    let unit = crate::settings::get(cx).indent_unit();
+                    this.act(cx, |b| b.insert(&unit))
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &ShowCompletions, _, cx| this.request_completions(true, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleComment, _, cx| {
                 let ext = this
                     .path()
@@ -803,7 +926,16 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
-            .on_action(cx.listener(|this, _: &SingleCursor, _, cx| this.act(cx, Buffer::collapse)))
+            .on_action(cx.listener(|this, _: &SingleCursor, _, cx| {
+                if this.completion.is_some() {
+                    this.close_completion();
+                    cx.notify();
+                } else {
+                    this.act(cx, Buffer::collapse)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.up_down(-1, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.up_down(1, cx)))
             .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| {
                 this.act(cx, Buffer::add_next_occurrence)
             }))
@@ -839,7 +971,6 @@ impl Render for Editor {
         let el = movement!(el, cx,
             Left => |b| b.left(false), Right => |b| b.right(false),
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
-            Up => |b| b.vertical(-1, false), Down => |b| b.vertical(1, false),
             SelectUp => |b| b.vertical(-1, true), SelectDown => |b| b.vertical(1, true),
             WordLeft => |b| b.word_left(false), WordRight => |b| b.word_right(false),
             SelectWordLeft => |b| b.word_left(true), SelectWordRight => |b| b.word_right(true),
@@ -983,7 +1114,16 @@ impl EntityInputHandler for Editor {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if range_utf16.is_none() && self.marked.is_none() {
             // Plain typing goes to every cursor; IME compositions stay at the primary.
-            return self.act(cx, |b| b.type_text(&text));
+            // Keep an open popup's list up until the new one arrives, so it doesn't flicker.
+            let open = self.completion.take();
+            self.act(cx, |b| b.type_text(&text));
+            // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
+            let was_open = open.is_some();
+            if is_word_text(&text) && (was_open || crate::settings::get(cx).auto_complete) {
+                self.completion = open;
+                self.request_completions(was_open, cx);
+            }
+            return;
         }
         let range = self.input_range(range_utf16);
         self.act(cx, |b| b.replace(range, &text));
@@ -1078,6 +1218,9 @@ struct Prepaint {
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     quads: Vec<gpui::PaintQuad>,
     carets: Vec<gpui::PaintQuad>,
+    /// Completion popup box and its rows, over everything else.
+    popup: Vec<gpui::PaintQuad>,
+    popup_lines: Vec<(Point<Pixels>, ShapedLine)>,
 }
 
 fn visible_lines(
@@ -1098,6 +1241,67 @@ fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
         background_color: None,
         underline: None,
         strikethrough: None,
+    }
+}
+
+/// The completion list as a box under the caret cell at `at` (above it if there is no room
+/// below), kept inside `area`.
+fn completion_popup(
+    c: &CompletionState,
+    at: Point<Pixels>,
+    lh: Pixels,
+    area: Bounds<Pixels>,
+    window: &Window,
+    out: &mut Prepaint,
+) {
+    let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+    let fg = themed(|s| s.foreground, TEXT_FG);
+    let pad = px(6.);
+    let rows: Vec<ShapedLine> = c
+        .items
+        .iter()
+        .map(|w| {
+            let text: SharedString = w.clone().into();
+            let runs = [run(text.len(), fg, window)];
+            window
+                .text_system()
+                .shape_line(text, font_size, &runs, None)
+        })
+        .collect();
+    let widest = rows
+        .iter()
+        .map(|r| r.width)
+        .fold(px(0.), |a, b| if b > a { b } else { a });
+    let (w, h) = (widest + pad * 2., lh * rows.len() as f32);
+    let x = if at.x + w > area.right() {
+        area.right() - w
+    } else {
+        at.x
+    };
+    let x = if x < area.left() { area.left() } else { x };
+    let below = at.y + lh;
+    let y = if below + h > area.bottom() && at.y - h >= area.top() {
+        at.y - h
+    } else {
+        below
+    };
+    out.popup.push(gpui::quad(
+        Bounds::new(point(x, y), size(w, h)),
+        px(3.),
+        rgb(STATUS_BG),
+        px(1.),
+        rgb(GUTTER_FG),
+        gpui::BorderStyle::Solid,
+    ));
+    out.popup.push(fill(
+        Bounds::new(
+            point(x + px(1.), y + lh * c.selected as f32),
+            size(w - px(2.), lh),
+        ),
+        themed(|s| s.selection, SELECTION),
+    ));
+    for (i, r) in rows.into_iter().enumerate() {
+        out.popup_lines.push((point(x + pad, y + lh * i as f32), r));
     }
 }
 
@@ -1267,7 +1471,11 @@ impl Element for TextArea {
             lines: vec![],
             quads: vec![],
             carets: vec![],
+            popup: vec![],
+            popup_lines: vec![],
         };
+        // Top-left of the primary caret's cell, for the completion popup.
+        let mut primary_at = None;
         let mut shaped_lines = Vec::with_capacity(last - first);
 
         for (row, line) in (first..last).enumerate() {
@@ -1372,6 +1580,11 @@ impl Element for TextArea {
                 ));
             }
 
+            if line == cur_line {
+                let x = shaped.x_for_index(dl.byte_for_char(b.sel.head - ls));
+                primary_at = Some(point(ox + x, y));
+            }
+
             if focused {
                 for &(_, col) in carets.iter().filter(|c| c.0 == line) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
@@ -1400,6 +1613,10 @@ impl Element for TextArea {
 
             out.lines.push((point(ox, y), shaped.clone()));
             shaped_lines.push((ox, shaped, dl));
+        }
+
+        if let (Some(c), Some(at), true) = (&ed.completion, primary_at, focused) {
+            completion_popup(c, at, lh, out.text_bounds, window, &mut out);
         }
 
         self.editor.update(cx, |ed, _| {
@@ -1457,6 +1674,13 @@ impl Element for TextArea {
             }
             for c in p.carets.drain(..) {
                 window.paint_quad(c);
+            }
+            for q in p.popup.drain(..) {
+                window.paint_quad(q);
+            }
+            for (origin, line) in p.popup_lines.drain(..) {
+                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
             }
         });
     }

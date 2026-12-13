@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: the popup is wired into the editor in a later step
-
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
@@ -55,10 +53,12 @@ impl WordIndex {
         Self::from_str(&rope.to_string())
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.counts.len()
     }
 
+    #[cfg(test)]
     pub fn count(&self, word: &str) -> u32 {
         self.counts.get(word).copied().unwrap_or(0)
     }
@@ -125,6 +125,54 @@ pub fn prefix_at(line: &str, col: usize) -> (usize, &str) {
         .last()
         .map_or(end, |(b, _)| b);
     (head[..start].chars().count(), &head[start..])
+}
+
+/// Most suggestions the popup lists.
+pub const MAX_ITEMS: usize = 8;
+
+/// The open completion popup: suggestions for the word fragment before the caret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionState {
+    pub items: Vec<String>,
+    pub selected: usize,
+    /// Char index where the fragment being completed starts.
+    pub start: usize,
+}
+
+impl CompletionState {
+    /// None when there is nothing to suggest.
+    pub fn new(items: Vec<String>, start: usize) -> Option<Self> {
+        (!items.is_empty()).then_some(Self {
+            items,
+            selected: 0,
+            start,
+        })
+    }
+
+    /// Move the selection `d` rows, wrapping at either end.
+    pub fn move_by(&mut self, d: isize) {
+        let n = self.items.len() as isize;
+        self.selected = (self.selected as isize + d).rem_euclid(n) as usize;
+    }
+
+    /// The edit accepting the selection makes with the caret at `head`: (range, word).
+    pub fn accept(&self, head: usize) -> (std::ops::Range<usize>, String) {
+        (
+            self.start.min(head)..head,
+            self.items[self.selected].clone(),
+        )
+    }
+}
+
+/// Whether a fragment of `prefix_chars` before the caret opens the popup: two chars while
+/// typing, one for Ctrl+Space, and only with a single caret.
+pub fn should_open(prefix_chars: usize, manual: bool, single_caret: bool) -> bool {
+    single_caret && prefix_chars >= if manual { 1 } else { 2 }
+}
+
+/// Whether typed `text` is word chars, which keep the popup going; anything else closes it.
+pub fn is_word_text(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(is_word)
 }
 
 #[cfg(test)]
@@ -210,6 +258,51 @@ mod tests {
         assert_eq!(prefix_at("x.len", 5), (2, "len"));
         assert_eq!(prefix_at("foo(", 4), (4, ""));
         assert_eq!(prefix_at("foo", 99), (0, "foo"));
+    }
+
+    #[test]
+    fn popup_opens_only_for_suggestions() {
+        assert!(CompletionState::new(vec![], 3).is_none());
+        let s = CompletionState::new(vec!["foo".into()], 3).unwrap();
+        assert_eq!((s.selected, s.start), (0, 3));
+    }
+
+    #[test]
+    fn popup_selection_wraps_both_ways() {
+        let mut s = CompletionState::new(vec!["a1".into(), "a2".into(), "a3".into()], 0).unwrap();
+        s.move_by(-1);
+        assert_eq!(s.selected, 2);
+        s.move_by(1);
+        assert_eq!(s.selected, 0);
+        s.move_by(1);
+        assert_eq!(s.selected, 1);
+    }
+
+    #[test]
+    fn accept_replaces_fragment_up_to_caret() {
+        let mut s = CompletionState::new(vec!["foobar".into(), "food".into()], 4).unwrap();
+        s.move_by(1);
+        assert_eq!(s.accept(6), (4..6, "food".to_string()));
+        // A caret that moved before the fragment start replaces nothing.
+        assert_eq!(s.accept(2), (2..2, "food".to_string()));
+    }
+
+    #[test]
+    fn open_rules() {
+        assert!(should_open(2, false, true));
+        assert!(!should_open(1, false, true), "typed fragment too short");
+        assert!(should_open(1, true, true), "ctrl+space takes one char");
+        assert!(!should_open(0, true, true));
+        assert!(!should_open(3, true, false), "several cursors");
+    }
+
+    #[test]
+    fn only_word_chars_keep_completing() {
+        assert!(is_word_text("o"));
+        assert!(is_word_text("é_2"));
+        assert!(!is_word_text("."));
+        assert!(!is_word_text("a b"));
+        assert!(!is_word_text(""));
     }
 
     #[test]

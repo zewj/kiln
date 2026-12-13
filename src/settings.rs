@@ -28,6 +28,7 @@ pub struct Settings {
     pub sidebar: bool,
     #[allow(dead_code)]
     pub word_wrap: bool,
+    pub auto_complete: bool,
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
     pub hot_exit: bool,
@@ -45,6 +46,7 @@ impl Default for Settings {
             minimap: true,
             sidebar: true,
             word_wrap: false,
+            auto_complete: true,
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
@@ -186,6 +188,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Closing the window keeps unsaved changes without asking, and the next launch without a
     // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
     "hot_exit": true,
+    // Suggest words from the file while typing; Ctrl+Space asks for them any time.
+    "auto_complete": true,
 
     // Not applied yet:
     "word_wrap": false,
