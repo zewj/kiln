@@ -4,6 +4,8 @@ use std::cmp::Reverse;
 const WORD_START: i64 = 1000;
 const CONSECUTIVE: i64 = 500;
 const FILE_NAME: i64 = 200;
+// Per query char, for a whole-query contiguous run (m >= n is guaranteed once dp matched).
+const CONTIGUOUS: i64 = WORD_START + FILE_NAME;
 
 fn lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
@@ -66,6 +68,23 @@ pub fn score(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
     let (mut j, total) = (0..m)
         .filter_map(|j| dp[n - 1][j].map(|v| (j, v)))
         .max_by_key(|&(j, v)| (v, Reverse(j)))?;
+
+    // A contiguous occurrence of the whole query starting at a word start outranks any
+    // scattered alignment: the bonus exceeds the most a scatter can gain per char.
+    // Mid-word runs get no bonus, so acronyms (fb -> foo_bar) still beat surfboard.
+    let run = (0..=m - n)
+        .filter(|&s| bonus[s] >= WORD_START && (0..n).all(|k| lower(c[s + k]) == q[k]))
+        .map(|s| {
+            let v = bonus[s..s + n].iter().sum::<i64>() + (n as i64 - 1) * CONSECUTIVE;
+            (s, v + CONTIGUOUS * n as i64)
+        })
+        .max_by_key(|&(s, v)| (v, Reverse(s)));
+    if let Some((s, v)) = run
+        && v > total
+    {
+        return Some((v - m as i64, (s..s + n).collect()));
+    }
+
     let mut idx = vec![j];
     for i in (1..n).rev() {
         j = from[i][j];
@@ -154,6 +173,69 @@ mod tests {
         let a = score("ab", "xa_bx").unwrap().0;
         let b = score("ab", "xxabx").unwrap().0;
         assert!(a > b, "{a} vs {b}");
+    }
+
+    #[test]
+    fn test_score_word_start_run_beats_scatter_and_mid_word() {
+        let w = score("ab", "x_abx").unwrap().0;
+        let a = score("ab", "xa_bx").unwrap().0;
+        let b = score("ab", "xxabx").unwrap().0;
+        assert!(w > a && w > b, "{w} vs {a}, {b}");
+    }
+
+    #[test]
+    fn test_score_acronym_beats_mid_word_run() {
+        assert_eq!(order("fb", &["surfboard", "foo_bar"])[0], "foo_bar");
+    }
+
+    fn order(query: &str, items: &[&str]) -> Vec<String> {
+        let items = s(items);
+        filter(query, &items)
+            .into_iter()
+            .map(|m| items[m.0].clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_score_exact_word_beats_scattered_word_starts() {
+        let r = order(
+            "bounds",
+            &[
+                "fn test_window_opened_from_bounds_observer_uses_new_bounds",
+                "fn test_scale_factor_change_preserves_bounds_and_survives_resize",
+                "fn bounds",
+                "fn snap_bounds",
+                "struct TooltipBounds",
+            ],
+        );
+        assert_eq!(r[0], "fn bounds", "{r:?}");
+        let pos = |x: &str| r.iter().position(|y| y == x).unwrap();
+        assert!(
+            pos("fn snap_bounds")
+                < pos("fn test_window_opened_from_bounds_observer_uses_new_bounds"),
+            "{r:?}"
+        );
+        assert!(
+            pos("fn snap_bounds")
+                < pos("fn test_scale_factor_change_preserves_bounds_and_survives_resize"),
+            "{r:?}"
+        );
+        let idx = score(
+            "bounds",
+            "fn test_window_opened_from_bounds_observer_uses_new_bounds",
+        )
+        .unwrap()
+        .1;
+        assert!(idx.windows(2).all(|w| w[1] == w[0] + 1), "{idx:?}");
+
+        let r = order(
+            "draw",
+            &[
+                "fn file_drag_is_promoted_once_and_restored_in_source_window",
+                "fn draw",
+            ],
+        );
+        assert_eq!(r[0], "fn draw", "{r:?}");
     }
 
     #[test]
