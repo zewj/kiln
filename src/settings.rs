@@ -75,6 +75,8 @@ pub struct Settings {
     /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
     /// Backspace between an empty pair deletes both.
     pub auto_match_enabled: bool,
+    /// Scroll until the last line is at the top; off, only until it is at the bottom.
+    pub scroll_past_end: bool,
     /// Extra pixels above and below each line of text.
     pub line_padding_top: f32,
     pub line_padding_bottom: f32,
@@ -177,6 +179,7 @@ impl Default for Settings {
             show_definitions: true,
             caret_extra_width: 1.,
             auto_match_enabled: true,
+            scroll_past_end: true,
             line_padding_top: 0.,
             line_padding_bottom: 0.,
             word_separators: WORD_SEPARATORS.into(),
@@ -399,6 +402,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Dots for spaces and arrows for tabs: "none", "selection" (inside selections), "all",
     // or a list of "selection", "leading" (indentation), "trailing" and "all".
     "draw_white_space": "none",
+    // Scroll until the last line is at the top of the view. false: only until it is at the bottom.
+    "scroll_past_end": true,
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,

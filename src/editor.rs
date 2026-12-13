@@ -564,6 +564,16 @@ fn row_white_space(
     crate::display::white_space_marks(chars, lead_end, trail_start, &sels, mode)
 }
 
+/// Furthest the view scrolls down, in px: the last row at the top, or with `past_end` off, at
+/// the bottom of a `view_h` px view.
+fn scroll_max(rows: usize, lh: f32, view_h: f32, past_end: bool) -> f32 {
+    if past_end {
+        lh * rows.saturating_sub(1) as f32
+    } else {
+        (lh * rows as f32 - view_h).max(0.)
+    }
+}
+
 /// The end of the last line not folded away: where a move past the last row stops.
 fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
     let last = b.len_lines() - 1;
@@ -1851,6 +1861,7 @@ impl Editor {
             lh,
             view_h: l.height,
             mini_h: l.height,
+            past_end: crate::settings::get(cx).scroll_past_end,
         };
         let y = self.line_space_y(lh);
         let lines = m.visible_lines(y);
@@ -1882,7 +1893,9 @@ impl Editor {
             let k = (to / lh).floor().max(0.);
             let line = (ed.folds.nth_visible(k as usize)).min(ed.buffer.len_lines() - 1);
             let to = ed.y_for_row((line, 0), to - k * lh, lh);
-            let max = lh * ed.total_rows().saturating_sub(1) as f32;
+            let view_h = ed.layout.as_ref().map_or(0., |l| l.height);
+            let past_end = crate::settings::get(cx).scroll_past_end;
+            let max = scroll_max(ed.total_rows(), lh, view_h, past_end);
             ed.scroll.pixels(ed.scroll.y - to, max);
             cx.notify();
         };
@@ -2133,7 +2146,9 @@ impl Editor {
         };
         // The end of the file in the line height the text is drawn with, not the window default.
         let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
-        let max = (drawn_lh * self.total_rows().saturating_sub(1) as f32) / px(1.);
+        let view_h = self.layout.as_ref().map_or(0., |l| l.height);
+        let past_end = crate::settings::get(cx).scroll_past_end;
+        let max = scroll_max(self.total_rows(), drawn_lh / px(1.), view_h, past_end);
         // max_x is 0 while wrapping: nothing to scroll sideways.
         let max_x = self.layout.as_ref().map_or(0., |l| l.max_x);
         // Fractional line deltas come from hi-res wheels and touchpads: already smooth.
@@ -3018,6 +3033,7 @@ impl Element for TextArea {
         let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
         let caret_w = px(1. + prefs.caret_extra_width);
         let white_space = prefs.draw_white_space;
+        let past_end = prefs.scroll_past_end;
         let space_w = digit_w / digits as f32;
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
@@ -3069,7 +3085,7 @@ impl Element for TextArea {
                 ed.scroll.set_y(y);
             }
             let total_rows = ed.total_rows();
-            let max = lh_f * total_rows.saturating_sub(1) as f32;
+            let max = scroll_max(total_rows, lh_f, bounds.size.height / px(1.), past_end);
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
             let reveal = ed.autoscroll.take();
             if let Some(kind) = reveal {
@@ -4014,6 +4030,15 @@ impl FrameSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_max_stops_at_the_last_row_top_or_bottom() {
+        assert_eq!(scroll_max(100, 20., 400., true), 1980.);
+        assert_eq!(scroll_max(100, 20., 400., false), 1600.);
+        // Shorter than the view: no scrolling without past_end.
+        assert_eq!(scroll_max(5, 20., 400., false), 0.);
+        assert_eq!(scroll_max(0, 20., 400., true), 0.);
+    }
 
     #[test]
     fn row_counts_match_counting_each_line() {
