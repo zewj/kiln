@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod buffer;
+mod display;
 mod editor;
 mod files;
 mod fuzzy;
