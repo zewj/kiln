@@ -40,6 +40,7 @@ mod spell;
 mod symbols;
 mod tabbar;
 mod tabs;
+mod tags;
 mod tree;
 mod vintage;
 mod workspace;

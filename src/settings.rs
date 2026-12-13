@@ -39,6 +39,8 @@ pub struct Settings {
     /// Spell check new tabs; F6 flips it per tab.
     pub spell_check: bool,
     pub auto_complete: bool,
+    /// Typing `</` in HTML/XML completes the closing tag.
+    pub auto_close_tags: bool,
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
     pub hot_exit: bool,
@@ -128,6 +130,7 @@ impl Default for Settings {
             wrap_width: 0,
             spell_check: false,
             auto_complete: true,
+            auto_close_tags: true,
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
@@ -331,6 +334,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // "build_systems": [{ "selector": "py", "cmd": ["py", "-3", "-u", "$file"], "working_dir": "$file_path" }],
     // Suggest words from the file while typing; Ctrl+Space asks for them any time.
     "auto_complete": true,
+    // In HTML/XML, typing </ completes the closing tag.
+    "auto_close_tags": true,
     // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
     "word_wrap": false,
     // Columns to draw vertical rulers at, e.g. [80, 100]. Alt+Q wraps at the first one.
