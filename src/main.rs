@@ -20,6 +20,7 @@ mod fuzzy;
 mod highlight;
 mod index;
 mod jumps;
+mod lsp;
 mod minimap;
 mod minimap_view;
 mod palette;
@@ -72,6 +73,7 @@ fn main() {
         let config_errors = settings::reload(settings::config_dir(), cx);
         let plugin_errors = plugin_glue::load(cx);
         cx.set_global(Open::default());
+        lsp::init(cx);
         // Quit when the last window is gone. GPUI drops a window from `cx.windows()` before this.
         cx.on_window_closed(|cx, id| {
             let open = cx.global_mut::<Open>();
