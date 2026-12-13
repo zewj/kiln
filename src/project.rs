@@ -8,30 +8,33 @@ use std::path::{Path, PathBuf};
 /// Case-insensitive on Windows, like its file names.
 pub fn glob(pat: &str, name: &str) -> bool {
     let eq = |a: char, b: char| a == b || cfg!(windows) && a.to_lowercase().eq(b.to_lowercase());
-    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
-    // Greedy match with one backtrack point: the last `*` and where it started matching.
-    let (mut i, mut j, mut star) = (0, 0, None);
-    while j < n.len() {
-        match p.get(i) {
+    let (mut p, mut n) = (pat.chars(), name.chars());
+    // Greedy, with one backtrack point: the pattern after the last `*`, and the name where
+    // that `*`'s match ends. No allocation: this runs per pattern per file of every walk.
+    let mut star: Option<(std::str::Chars, std::str::Chars)> = None;
+    loop {
+        match p.next() {
             Some('*') => {
-                star = Some((i, j));
-                i += 1;
+                star = Some((p.clone(), n.clone()));
+                continue;
             }
-            Some(&c) if c == '?' || eq(c, n[j]) => {
-                i += 1;
-                j += 1;
-            }
-            _ => match star {
-                Some((si, sj)) => {
-                    star = Some((si, sj + 1));
-                    i = si + 1;
-                    j = sj + 1;
+            Some(c) => {
+                if n.next().is_some_and(|m| c == '?' || eq(c, m)) {
+                    continue;
                 }
-                None => return false,
-            },
+            }
+            None if n.clone().next().is_none() => return true,
+            None => {}
         }
+        // Mismatch: the last `*` takes one more char, if any is left.
+        let Some((sp, sn)) = &mut star else {
+            return false;
+        };
+        if sn.next().is_none() {
+            return false;
+        }
+        (p, n) = (sp.clone(), sn.clone());
     }
-    p[i..].iter().all(|&c| c == '*')
 }
 
 /// Name patterns hidden from the sidebar, Goto Anything, Find in Files and the symbol index.

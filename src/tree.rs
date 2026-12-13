@@ -49,8 +49,10 @@ impl FileTree {
     /// With several roots, a root not shown before starts open.
     pub fn set_roots(&mut self, roots: Roots) {
         if roots.0.len() > 1 {
+            // A lone root had no row of its own: it shows open once it gets one.
+            let lone = self.roots.len() <= 1;
             for r in &roots.0 {
-                if !self.roots.iter().any(|o| o.path == r.path) {
+                if lone || !self.roots.iter().any(|o| o.path == r.path) {
                     self.expanded.insert(r.path.clone());
                 }
             }
@@ -495,6 +497,13 @@ mod tests {
             names(&t),
             ["First", "  a.rs", "  x.tmp", "Second", "  b.rs"]
         );
+        // Adding a second folder to a lone one shows both open.
+        let mut t = FileTree::with_roots(Roots(vec![root(d.0.join("one"), "First", &[])]));
+        t.set_roots(Roots(vec![
+            root(d.0.join("one"), "First", &[]),
+            root(d.0.join("two"), "Second", &[]),
+        ]));
+        assert!(t.rows()[0].expanded, "{:?}", names(&t));
     }
 
     #[test]

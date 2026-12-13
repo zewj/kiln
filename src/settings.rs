@@ -375,28 +375,33 @@ pub fn load(dir: &Path, overrides: &Overrides) -> (Settings, Option<String>) {
         Err(e) => return (Settings::default(), Some(format!("{SETTINGS_FILE}: {e}"))),
     };
     match parse_with(&text, overrides) {
-        Ok(s) => (s, None),
+        Ok(s) => s,
         Err(e) => (Settings::default(), Some(e)),
     }
 }
 
 #[cfg(test)]
 fn parse_settings(text: &str) -> Result<Settings, String> {
-    parse_with(text, &Default::default())
+    parse_with(text, &Default::default()).map(|(s, _)| s)
 }
 
 /// Settings from settings.json `text` with a project's `overrides` on top; their
 /// `build_systems` are added to the user's.
-fn parse_with(text: &str, overrides: &Overrides) -> Result<Settings, String> {
+fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<String>), String> {
     use serde_json::Value;
-    let mut v = if text.trim().is_empty() {
+    let v = if text.trim().is_empty() {
         Value::Object(Default::default())
     } else {
         serde_json::from_str::<Value>(&strip_jsonc(text))
             .map_err(|e| format!("{SETTINGS_FILE}: {e}"))?
     };
-    if let Value::Object(user) = &mut v {
-        for (k, o) in overrides {
+    let parse = |v: &Value| serde_json::from_value::<Settings>(v.clone());
+    let mut good = parse(&v).map_err(|e| format!("{SETTINGS_FILE}: {e}"))?;
+    let (mut v, mut dropped) = (v, vec![]);
+    // One key at a time, so a project value kiln can't use loses only that key.
+    for (k, o) in overrides {
+        let mut next = v.clone();
+        if let Value::Object(user) = &mut next {
             match (user.get_mut(k), o) {
                 (Some(Value::Array(mine)), Value::Array(more)) if k == "build_systems" => {
                     mine.extend(more.iter().cloned())
@@ -406,15 +411,15 @@ fn parse_with(text: &str, overrides: &Overrides) -> Result<Settings, String> {
                 }
             }
         }
+        match parse(&next) {
+            Ok(s) => (good, v) = (s, next),
+            Err(e) => dropped.push(format!("project setting {k:?} ignored: {e}")),
+        }
     }
-    let from = if overrides.is_empty() {
-        SETTINGS_FILE
-    } else {
-        "settings.json + project settings"
-    };
-    serde_json::from_value::<Settings>(v)
-        .map(Settings::sanitized)
-        .map_err(|e| format!("{from}: {e}"))
+    Ok((
+        good.sanitized(),
+        (!dropped.is_empty()).then(|| dropped.join("; ")),
+    ))
 }
 
 /// A project's `settings`, keyed by setting name.
@@ -760,7 +765,7 @@ mod tests {
             "tab_size": 2,
             "build_systems": [{ "selector": "py", "cmd": ["py"] }],
         });
-        let s = parse_with(user, o.as_object().unwrap()).unwrap();
+        let (s, _) = parse_with(user, o.as_object().unwrap()).unwrap();
         assert_eq!((s.tab_size, s.font_size), (2, 20.));
         let sel: Vec<_> = s
             .build_systems
@@ -768,8 +773,16 @@ mod tests {
             .map(|b| b.selector.as_str())
             .collect();
         assert_eq!(sel, ["c", "py"]);
-        let none = parse_with("", o.as_object().unwrap()).unwrap();
+        let (none, _) = parse_with("", o.as_object().unwrap()).unwrap();
         assert_eq!(none.tab_size, 2);
+    }
+
+    #[test]
+    fn a_project_setting_kiln_cannot_use_is_dropped_alone() {
+        let o = serde_json::json!({ "word_wrap": "auto", "tab_size": 2 });
+        let (s, err) = parse_with(r#"{"font_size": 20}"#, o.as_object().unwrap()).unwrap();
+        assert_eq!((s.font_size, s.tab_size), (20., 2));
+        assert!(err.unwrap().contains("word_wrap"));
     }
 
     #[test]
