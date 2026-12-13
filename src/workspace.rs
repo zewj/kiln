@@ -2106,7 +2106,9 @@ impl Workspace {
                 gpui::WindowBounds::Windowed(offset(b))
             }
         };
-        cx.defer(move |cx| crate::open_window(None, Some(s), Some(bounds), None, cx));
+        cx.defer(move |cx| {
+            crate::open_window(None, Some(s), Some(bounds), None, cx).detach_and_log_err(cx)
+        });
     }
 
     /// Exit (palette): close every window and quit, a hot exit of all of them if it is on.
@@ -4452,6 +4454,64 @@ impl Workspace {
                 b.set_selection(Selection::caret(b.goto_target(t.line, t.col)))
             })
         });
+    }
+
+    /// Open what a command line named (absolute paths). Folders become the window's, or with
+    /// `add` join them; files open at their 1-based line and column (a missing one as a new
+    /// file); `stdin` goes in a new tab. Returns the tabs it opened, for `--wait`.
+    pub fn open_request(
+        &mut self,
+        folders: Vec<PathBuf>,
+        add: bool,
+        files: Vec<crate::cli::Location>,
+        stdin: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Entity<Editor>> {
+        let mut folders = folders.into_iter();
+        if !add && let Some(dir) = folders.next() {
+            self.set_root(dir, window, cx);
+        }
+        for dir in folders {
+            self.add_folder(dir, cx);
+        }
+        let mut opened = vec![];
+        for f in files {
+            let path = f.path;
+            if crate::project::is_project_file(&path) && path.is_file() {
+                self.open_project(path, cx);
+                continue;
+            }
+            let want = canonical(&path);
+            let is_open = |this: &Self, cx: &gpui::App| {
+                this.find(|e| e.read(cx).path().is_some_and(|p| canonical(p) == want))
+            };
+            if is_open(self, cx).is_none() && !path.exists() {
+                let ed = cx.new(|cx| Editor::new(Some(path), cx));
+                self.add(ed.clone(), window, cx);
+                crate::plugin_glue::opened(&ed, cx);
+            } else if let Some(line) = f.line {
+                let col = f.col.map(|c| c.saturating_sub(1));
+                let line = line.saturating_sub(1);
+                self.jump_to(crate::build::Target { path, line, col }, window, cx);
+            } else {
+                self.open_path(path, window, cx);
+            }
+            if let Some((p, i)) = is_open(self, cx) {
+                opened.extend(self.panes.get(p).and_then(|t| t.items().get(i)).cloned());
+            }
+        }
+        if let Some(text) = stdin {
+            let ed = cx.new(|cx| Editor::with_buffer(Buffer::from_str(&text), cx));
+            self.add(ed.clone(), window, cx);
+            opened.push(ed);
+        }
+        opened
+    }
+
+    /// Whether `ed` is one of this window's tabs.
+    pub(crate) fn holds(&self, ed: &Entity<Editor>) -> bool {
+        self.find(|e| e == ed).is_some()
     }
 }
 
