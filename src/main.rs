@@ -40,6 +40,7 @@ mod symbols;
 mod tabbar;
 mod tabs;
 mod tree;
+mod vintage;
 mod workspace;
 
 use gpui::{

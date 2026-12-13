@@ -768,6 +768,9 @@ pub struct Editor {
     snippet: Option<crate::snippets::Session>,
     /// Diagnostics and hover from the file's language server (lsp.rs).
     pub(crate) lsp: crate::lsp::View,
+    /// vi mode state (vintage.rs), and the keystroke hook that feeds it.
+    vintage: crate::vintage::Vintage,
+    _vintage_keys: gpui::Subscription,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -856,6 +859,21 @@ impl Editor {
             base_task: None,
             snippet: None,
             lsp: Default::default(),
+            vintage: crate::vintage::Vintage::new(
+                crate::settings::get(cx).vintage_start_in_command_mode,
+            ),
+            _vintage_keys: {
+                // Before key bindings, so command-mode keys don't type or run editor actions.
+                let me = cx.weak_entity();
+                cx.intercept_keystrokes(move |e, window, cx| {
+                    if crate::settings::get(cx).vintage
+                        && let Some(ed) = me.upgrade()
+                        && ed.read(cx).focus_handle.is_focused(window)
+                    {
+                        ed.update(cx, |ed, cx| ed.vintage_key(&e.keystroke, window, cx));
+                    }
+                })
+            },
         };
         ed.index_words(false, cx);
         ed.load_diff_base(cx);
@@ -1515,6 +1533,73 @@ impl Editor {
         cx.notify();
     }
 
+    /// A keystroke while vintage is on: command-mode keys go to the state machine instead of
+    /// the bindings and text input; Ctrl+[ is Esc.
+    fn vintage_key(&mut self, ks: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::vintage::{BACKSPACE, ENTER, Effect, Mode, REDO};
+        let m = &ks.modifiers;
+        let ctrl_only = m.control && !m.alt && !m.shift && !m.platform;
+        if ctrl_only && ks.key == "[" {
+            cx.stop_propagation();
+            return window.dispatch_action(Box::new(SingleCursor), cx);
+        }
+        // AltGr arrives as Ctrl+Alt with the character it types.
+        let alt_gr = m.control && m.alt && ks.key_char.is_some();
+        let k = match (ks.key.as_str(), &ks.key_char) {
+            _ if self.vintage.mode == Mode::Insert => return,
+            ("r", _) if ctrl_only => REDO,
+            _ if (m.control || m.alt || m.platform) && !alt_gr => return,
+            // Their bindings would edit: in command mode they do nothing.
+            ("tab" | "delete", _) => return cx.stop_propagation(),
+            ("enter", _) => ENTER,
+            ("backspace", _) => BACKSPACE,
+            ("space", _) => ' ',
+            (_, Some(c)) if c.chars().count() == 1 => c.chars().next().unwrap(),
+            _ => return,
+        };
+        cx.stop_propagation();
+        if self.vintage.wants_clipboard(k)
+            && let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
+        {
+            self.vintage.set_clipboard(&text);
+        }
+        let mut v = std::mem::take(&mut self.vintage);
+        let mut effect = Effect::None;
+        self.act(cx, |b| effect = v.key(b, k));
+        self.vintage = v;
+        let close = || Box::new(crate::workspace::CloseTab);
+        match effect {
+            Effect::None => {}
+            Effect::Yank(text) => {
+                crate::commands2::remember_clip(&text, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Effect::Save => window.dispatch_action(Box::new(Save), cx),
+            Effect::Close => window.dispatch_action(close(), cx),
+            Effect::SaveClose => {
+                window.dispatch_action(Box::new(Save), cx);
+                window.dispatch_action(close(), cx);
+            }
+            Effect::Status(msg) => self.status = Some(msg.into()),
+        }
+    }
+
+    /// Esc's vintage step: leave insert or visual mode, or drop a half-typed command.
+    fn vintage_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if !crate::settings::get(cx).vintage {
+            return false;
+        }
+        let (mut v, mut used) = (std::mem::take(&mut self.vintage), false);
+        self.act(cx, |b| used = v.escape(b));
+        self.vintage = v;
+        used
+    }
+
+    /// Typed or IME text is dropped outside insert mode.
+    fn vintage_blocks_text(&self, cx: &App) -> bool {
+        crate::settings::get(cx).vintage && self.vintage.mode != crate::vintage::Mode::Insert
+    }
+
     /// Re-read the file from disk (see `Buffer::reload`) and re-highlight from scratch.
     pub fn reload(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
         self.buffer.reload()?;
@@ -2127,6 +2212,10 @@ impl Render for Editor {
                 }
             });
         let font = crate::settings::get(cx);
+        let status_left = match self.vintage.label().filter(|_| font.vintage) {
+            Some(mode) => format!("{mode}   {status_left}").into(),
+            None => status_left,
+        };
         let (spaces, tab_size) = self.buffer.indent_style(font);
         let server = crate::lsp::status(cx.entity_id(), cx).map_or(String::new(), |s| s + "   ");
         let status_right = format!(
@@ -2202,7 +2291,7 @@ impl Render for Editor {
                 } else if this.snippet.is_some() {
                     this.end_snippet();
                     cx.notify();
-                } else {
+                } else if !this.vintage_escape(cx) {
                     this.act(cx, Buffer::collapse)
                 }
             }))
@@ -2507,6 +2596,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vintage_blocks_text(cx) {
+            return;
+        }
         // Enter and Tab arrive as actions; anything else typed is plain text.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         crate::commands2::record_text(&text, cx);
@@ -2535,6 +2627,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vintage_blocks_text(cx) {
+            return;
+        }
         let range = self.input_range(range_utf16);
         let start = range.start;
         let len = text.chars().count();
@@ -2898,6 +2993,7 @@ impl Element for TextArea {
         });
 
         let ed = self.editor.read(cx);
+        let block = crate::settings::get(cx).vintage && ed.vintage.block_caret();
         let b = &ed.buffer;
         let total = b.len_lines();
         let first = rows.first().map_or(0, |r| r.0);
@@ -3209,10 +3305,14 @@ impl Element for TextArea {
             if focused {
                 for &(_, col) in carets.iter().filter(|c| c.0 == line && on_row(ls + c.1)) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
-                    out.carets.push(fill(
-                        Bounds::new(point(ox + x, y), size(px(2.), lh)),
+                    let (w, caret) = (
+                        if block { px(cw) } else { px(2.) },
                         themed(|s| s.caret, CARET),
-                    ));
+                    );
+                    // A see-through block in vintage command mode, so the char shows.
+                    let caret = if block { caret.opacity(0.5) } else { caret };
+                    out.carets
+                        .push(fill(Bounds::new(point(ox + x, y), size(w, lh)), caret));
                 }
             }
 
