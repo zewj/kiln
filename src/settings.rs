@@ -511,6 +511,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     v.extend(crate::workspace::key_bindings());
     v.extend(crate::sidebar::key_bindings());
     v.extend(crate::findbar::key_bindings());
+    v.extend(crate::lsp::key_bindings());
     v.extend(key_bindings());
     v
 }

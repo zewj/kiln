@@ -504,17 +504,17 @@ fn run_step(
 }
 
 #[cfg(windows)]
-fn no_window(cmd: &mut Command) {
+pub(crate) fn no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn no_window(_: &mut Command) {}
+pub(crate) fn no_window(_: &mut Command) {}
 
 /// Kill `pid` and everything it started (cargo's rustc, the program `cargo run` runs).
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("taskkill");
         c.args(["/PID", &pid.to_string(), "/T", "/F"]);

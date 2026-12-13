@@ -154,6 +154,7 @@ fn command_label(name: &str) -> String {
         "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
         "editor::PrevMisspelling" => "Spelling: Prev Misspelling".into(),
         "workspace::NewSnippet" => "Tools: New Snippet...".into(),
+        n if n.starts_with("lsp::") => format!("LSP: {}", humanize(n)),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);
@@ -614,9 +615,11 @@ impl Workspace {
                 seen = now;
                 this.index_saved(&ed, cx);
             }
+            crate::lsp::sync(&ed, &this.root, cx);
             cx.notify()
         })
         .detach();
+        crate::lsp::sync(editor, &self.root, cx);
         let (ws, me) = (cx.entity().downgrade(), editor.entity_id());
         editor.update(cx, |ed, _| {
             ed.path_taken = Some(std::rc::Rc::new(move |path, cx| {
@@ -2138,6 +2141,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::goto_symbol_in_project))
             .on_action(cx.listener(Self::goto_definition))
+            .on_action(cx.listener(Self::show_diagnostics))
             .on_action(cx.listener(|this, _: &JumpBack, w, cx| this.jump_history(true, w, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, w, cx| this.jump_history(false, w, cx)))
             .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
@@ -3117,8 +3121,71 @@ impl Workspace {
         self.show_palette(palette, window, cx);
     }
 
-    /// F12: the definition of the word at the caret, in this file first, then in the project.
+    /// F12: ask the file's language server, if it has one; if it knows no answer, fall back to
+    /// the symbol index.
     fn goto_definition(&mut self, _: &GotoDefinition, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.active_editor().clone();
+        let (rope, version, head) = {
+            let b = ed.read(cx).buffer();
+            (b.rope().clone(), b.version(), b.sel.head)
+        };
+        let id = ed.entity_id();
+        let method = "textDocument/definition";
+        let Some(rx) = crate::lsp::ask(id, &rope, version, head, method, cx) else {
+            return self.goto_symbol_definition(window, cx);
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let target = rx.await.ok().and_then(|v| crate::lsp::first_location(&v));
+            this.update_in(cx, |ws, window, cx| {
+                let ed = ws.active_editor().clone();
+                let b = ed.read(cx).buffer();
+                if ed.entity_id() != id || (b.version(), b.sel.head) != (version, head) {
+                    return; // the user moved on
+                }
+                let Some((path, pos)) = target else {
+                    return ws.goto_symbol_definition(window, cx);
+                };
+                let here = ws.here(cx);
+                ws.jumps.push(here);
+                ws.open_path(path.clone(), window, cx);
+                let ed = ws.active_editor().clone();
+                if ed
+                    .read(cx)
+                    .path()
+                    .is_some_and(|p| canonical(p) == canonical(&path))
+                {
+                    ed.update(cx, |ed, cx| {
+                        ed.jump(cx, |b| {
+                            let at = crate::lsp::from_lsp(b.rope(), pos);
+                            b.set_selection(Selection::caret(at))
+                        })
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// LSP: Show Diagnostics Panel: the file's diagnostics in a picker; picking one jumps there.
+    fn show_diagnostics(
+        &mut self,
+        _: &crate::lsp::ShowDiagnostics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = crate::lsp::diagnostics_list(self.active_editor().read(cx));
+        if list.is_empty() {
+            return self.set_status("No diagnostics".into(), cx);
+        }
+        self.restore_origin(cx);
+        let p = self.symbols_palette(list, false, cx);
+        self.show_palette(p, window, cx);
+        self.preview(cx);
+    }
+
+    /// The definition of the word at the caret, in this file first, then in the project.
+    fn goto_symbol_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_index(cx);
         let b = self.active_editor().read(cx).buffer();
         let sel = b.selected_text();

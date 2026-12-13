@@ -620,6 +620,8 @@ pub struct Editor {
     base_task: Option<Task<()>>,
     /// Snippet field mode: Tab / Shift+Tab move between the fields.
     snippet: Option<crate::snippets::Session>,
+    /// Diagnostics and hover from the file's language server (lsp.rs).
+    pub(crate) lsp: crate::lsp::View,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -707,6 +709,7 @@ impl Editor {
             diff_task: None,
             base_task: None,
             snippet: None,
+            lsp: Default::default(),
         };
         ed.index_words(false, cx);
         ed.load_diff_base(cx);
@@ -828,6 +831,9 @@ impl Editor {
         }
         let (generation, version, start) = (self.suggest_gen, b.version(), from + col);
         let (words, prefix) = (self.words.clone(), prefix.to_string());
+        let method = "textDocument/completion";
+        let lsp = crate::lsp::ask(cx.entity_id(), b.rope(), version, head, method, cx);
+        let lsp_prefix = prefix.clone();
         let triggers: Vec<String> = self.snippets().into_iter().map(|s| s.trigger).collect();
         // The fuzzy pass over a big index takes tens of ms: keep it off the UI thread.
         let found = cx.background_spawn(async move {
@@ -838,9 +844,30 @@ impl Editor {
         });
         self.suggest_task = Some(cx.spawn(async move |this, cx| {
             let items = found.await;
-            this.update(cx, |ed, cx| {
+            let current = |ed: &Self| {
                 let b = &ed.buffer;
-                if ed.suggest_gen == generation && b.version() == version && b.sel.head == head {
+                ed.suggest_gen == generation && b.version() == version && b.sel.head == head
+            };
+            this.update(cx, |ed, cx| {
+                if current(ed) {
+                    ed.completion = CompletionState::new(items, start);
+                    cx.notify();
+                }
+            })
+            .ok();
+            // The language server's words go ahead of the buffer's once it answers.
+            let Some(Ok(answer)) = (match lsp {
+                Some(rx) => Some(rx.await),
+                None => None,
+            }) else {
+                return;
+            };
+            this.update(cx, |ed, cx| {
+                if current(ed) {
+                    let words = crate::lsp::completion_words(&answer, &lsp_prefix);
+                    let buffer = ed.completion.take().map_or(vec![], |c| c.items);
+                    let max = crate::completion::MAX_ITEMS;
+                    let items = crate::lsp::merge_words(words, buffer, max);
                     ed.completion = CompletionState::new(items, start);
                     cx.notify();
                 }
@@ -1385,6 +1412,10 @@ impl Editor {
     /// Set Syntax's choice, if one is in force.
     pub fn forced_syntax(&self) -> Option<&'static str> {
         self.highlighter.forced_syntax()
+    }
+
+    pub fn syntax_name(&self) -> &'static str {
+        self.highlighter.syntax_name()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1936,21 +1967,28 @@ impl Render for Editor {
         }
         let (line, col) = self.buffer.cursor_pos();
         let recording = crate::commands2::is_recording(cx).then(|| "Recording macro".into());
-        let status_left = self.status.clone().or(recording).unwrap_or_else(|| {
-            let n = self.buffer.selections().len();
-            let sel = self.buffer.sel.range().len();
-            if n > 1 {
-                format!("{n} selections").into()
-            } else if sel > 0 {
-                format!("Ln {}, Col {} ({sel} selected)", line + 1, col + 1).into()
-            } else {
-                format!("Ln {}, Col {}", line + 1, col + 1).into()
-            }
-        });
+        let diag = crate::lsp::caret_message(self).map(Into::into);
+        let status_left = self
+            .status
+            .clone()
+            .or(recording)
+            .or(diag)
+            .unwrap_or_else(|| {
+                let n = self.buffer.selections().len();
+                let sel = self.buffer.sel.range().len();
+                if n > 1 {
+                    format!("{n} selections").into()
+                } else if sel > 0 {
+                    format!("Ln {}, Col {} ({sel} selected)", line + 1, col + 1).into()
+                } else {
+                    format!("Ln {}, Col {}", line + 1, col + 1).into()
+                }
+            });
         let font = crate::settings::get(cx);
         let (spaces, tab_size) = self.buffer.indent_style(font);
+        let server = crate::lsp::status(cx.entity_id(), cx).map_or(String::new(), |s| s + "   ");
         let status_right = format!(
-            "{}   {}   {}: {}   {}",
+            "{server}{}   {}   {}: {}   {}",
             self.buffer.line_ending_name(),
             self.buffer.encoding.name(),
             if spaces { "Spaces" } else { "Tab Size" },
@@ -2004,7 +2042,17 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
+            .on_action(
+                cx.listener(|this, _: &crate::lsp::Hover, _, cx| crate::lsp::hover(this, cx)),
+            )
+            .on_action(cx.listener(|this, _: &crate::lsp::NextDiagnostic, _, cx| {
+                crate::lsp::step_diagnostic(this, true, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::lsp::PrevDiagnostic, _, cx| {
+                crate::lsp::step_diagnostic(this, false, cx)
+            }))
             .on_action(cx.listener(|this, _: &SingleCursor, _, cx| {
+                this.lsp.hover = None;
                 this.sync_snippet();
                 if this.completion.is_some() {
                     this.close_completion();
@@ -2428,10 +2476,11 @@ fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
     }
 }
 
-/// The completion list as a box under the caret cell at `at` (above it if there is no room
-/// below), kept inside `area`.
-fn completion_popup(
-    c: &CompletionState,
+/// The completion list (or hover text) as a box under the caret cell at `at` (above it if there
+/// is no room below), kept inside `area`.
+fn text_popup(
+    items: &[String],
+    selected: Option<usize>,
     at: Point<Pixels>,
     lh: Pixels,
     area: Bounds<Pixels>,
@@ -2441,8 +2490,7 @@ fn completion_popup(
     let font_size = window.text_style().font_size.to_pixels(window.rem_size());
     let fg = themed(|s| s.foreground, TEXT_FG);
     let pad = px(6.);
-    let rows: Vec<ShapedLine> = c
-        .items
+    let rows: Vec<ShapedLine> = items
         .iter()
         .map(|w| {
             let text: SharedString = w.clone().into();
@@ -2477,13 +2525,12 @@ fn completion_popup(
         rgb(GUTTER_FG),
         gpui::BorderStyle::Solid,
     ));
-    out.popup.push(fill(
-        Bounds::new(
-            point(x + px(1.), y + lh * c.selected as f32),
-            size(w - px(2.), lh),
-        ),
-        themed(|s| s.selection, SELECTION),
-    ));
+    if let Some(sel) = selected {
+        out.popup.push(fill(
+            Bounds::new(point(x + px(1.), y + lh * sel as f32), size(w - px(2.), lh)),
+            themed(|s| s.selection, SELECTION),
+        ));
+    }
     for (i, r) in rows.into_iter().enumerate() {
         out.popup_lines.push((point(x + pad, y + lh * i as f32), r));
     }
@@ -2742,6 +2789,14 @@ impl Element for TextArea {
         };
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
         let hunks = ed.hunks.clone();
+        // LSP diagnostics as (chars, colour); an empty range still marks one char.
+        let diag_marks: Vec<(Range<usize>, u32)> = (ed.lsp.diags.iter())
+            .map(|d| {
+                let r = d.range(b.rope());
+                let c = crate::lsp::severity_color(d.severity);
+                (r.start..r.end.max(r.start + 1), c)
+            })
+            .collect();
 
         let mut out = Prepaint {
             text_bounds: Bounds::from_corners(point(text_x, bounds.top()), bounds.bottom_right()),
@@ -2826,6 +2881,22 @@ impl Element for TextArea {
                 if b.is_bookmarked(line) {
                     out.bg
                         .push(crate::commands2::bookmark_dot(bounds.left(), y, lh));
+                } else if let Some(s) = (ed.lsp.diags.iter())
+                    .filter(|d| d.start.0 as usize == line)
+                    .map(|d| d.severity)
+                    .min()
+                {
+                    let (d, c) = (lh * 0.4, rgb(crate::lsp::severity_color(s)));
+                    let at = point(bounds.left() + px(4.), y + (lh - d) / 2.);
+                    let sq = Bounds::new(at, size(d, d));
+                    out.bg.push(gpui::quad(
+                        sq,
+                        d / 2.,
+                        c,
+                        px(0.),
+                        c,
+                        gpui::BorderStyle::Solid,
+                    ));
                 }
                 // Fold arrows: always on folded lines, on every foldable line while hovered.
                 let arrow = if folds.at(line).is_some() {
@@ -2939,6 +3010,22 @@ impl Element for TextArea {
                 }
             }
 
+            // Squiggles under LSP diagnostics: 2px steps alternating up and down.
+            for (m, c) in &diag_marks {
+                let (s, e) = (m.start.max(rs), m.end.min(re));
+                if s < e {
+                    let x0 = ox + shaped.x_for_index(dl.byte_for_char(s - ls));
+                    let x1 = ox + shaped.x_for_index(dl.byte_for_char(e - ls));
+                    let (mut x, mut up) = (x0, false);
+                    while x < x1 {
+                        let dy = if up { px(3.) } else { px(2.) };
+                        let dot = Bounds::new(point(x, y + lh - dy), size(px(2.), px(1.)));
+                        out.quads.push(fill(dot, rgb(*c)));
+                        (x, up) = (x + px(2.), !up);
+                    }
+                }
+            }
+
             if on_row(b.sel.head) {
                 let x = shaped.x_for_index(dl.byte_for_char(b.sel.head - ls));
                 primary_at = Some(point(ox + x, y));
@@ -3008,7 +3095,22 @@ impl Element for TextArea {
         }
 
         if let (Some(c), Some(at), true) = (&ed.completion, primary_at, focused) {
-            completion_popup(c, at, lh, out.text_bounds, window, &mut out);
+            text_popup(
+                &c.items,
+                Some(c.selected),
+                at,
+                lh,
+                out.text_bounds,
+                window,
+                &mut out,
+            );
+        } else if let (Some(t), Some(at), true) = (crate::lsp::shown_hover(ed), primary_at, focused)
+        {
+            // shortcut: long hovers are cut to 20 lines of 120 chars; no scrolling popup.
+            let lines: Vec<String> = (t.lines().take(20))
+                .map(|l| l.chars().take(120).collect())
+                .collect();
+            text_popup(&lines, None, at, lh, out.text_bounds, window, &mut out);
         }
 
         self.editor.update(cx, |ed, _| {
