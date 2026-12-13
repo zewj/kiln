@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the editor next
-
 //! Line-comment toggling (Sublime Ctrl+/ semantics).
 
 use ropey::Rope;

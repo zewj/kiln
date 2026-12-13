@@ -503,11 +503,16 @@ impl Buffer {
     }
 
     pub fn backspace(&mut self) {
-        let parts = self
-            .all()
+        let all = self.all();
+        let pairs = all
+            .iter()
+            .all(|s| s.is_empty() && crate::brackets::backspace_pair(&self.rope, s.head));
+        let parts = all
             .into_iter()
             .map(|s| {
-                let r = if s.is_empty() {
+                let r = if pairs {
+                    s.head - 1..s.head + 1
+                } else if s.is_empty() {
                     s.head.saturating_sub(1)..s.head
                 } else {
                     s.range()
@@ -1203,6 +1208,11 @@ impl Buffer {
                 (at..at + n, text)
             })
             .collect();
+        self.commit_mapped(all, parts);
+    }
+
+    /// Commit line-start edits, moving every selection with its text.
+    fn commit_mapped(&mut self, all: Vec<Selection>, parts: Vec<(Range<usize>, String)>) {
         // A selection edge at column 0 stays there, so whole-line selections stay whole.
         let map = |s: &Selection, p: usize| {
             let col0 = p == self.line_start(self.line_of(p));
@@ -1213,6 +1223,58 @@ impl Buffer {
             .map(|s| Selection {
                 anchor: map(s, s.anchor),
                 head: map(s, s.head),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+/: comment or uncomment every touched line with `token`.
+    pub fn toggle_comment(&mut self, token: &str) {
+        let all = self.all();
+        let parts = crate::comment::toggle(&self.rope, &self.touched_lines(&all), token);
+        self.commit_mapped(all, parts);
+    }
+
+    /// Typed text with bracket and quote auto-pairing (single chars at empty cursors).
+    pub fn type_text(&mut self, text: &str) {
+        use crate::brackets::{PairAction, auto_pair};
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return self.insert(text);
+        };
+        let all = self.all();
+        if all.iter().any(|s| !s.is_empty()) {
+            return self.insert(text);
+        }
+        let acts: Vec<_> = all
+            .iter()
+            .map(|s| auto_pair(&self.rope, s.head, ch))
+            .collect();
+        if acts.iter().all(|a| *a == PairAction::SkipOver) {
+            return self.right(false);
+        }
+        if !acts.iter().all(|a| matches!(a, PairAction::Insert(..))) {
+            return self.insert(text);
+        }
+        let parts: Vec<_> = all
+            .iter()
+            .zip(&acts)
+            .map(|(s, a)| match a {
+                PairAction::Insert(t, _) => (s.head..s.head, t.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        let sels = all
+            .iter()
+            .zip(&acts)
+            .map(|(s, a)| {
+                let off = if let PairAction::Insert(_, o) = a {
+                    *o
+                } else {
+                    0
+                };
+                Selection::caret(shift(&parts, s.head, false) + off)
             })
             .collect();
         let pi = self.primary_index(&all);
@@ -1286,6 +1348,63 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_comment_comments_then_uncomments_keeping_cursor() {
+        let mut b = Buffer::from_str("a\n  b\n");
+        b.set_selection(Selection::caret(1));
+        b.toggle_comment("//");
+        assert_eq!(b.text(), "// a\n  b\n");
+        assert_eq!(b.sel, Selection::caret(4));
+        b.toggle_comment("//");
+        assert_eq!(b.text(), "a\n  b\n");
+        assert_eq!(b.sel, Selection::caret(1));
+        b.undo();
+        assert_eq!(b.text(), "// a\n  b\n");
+    }
+
+    #[test]
+    fn toggle_comment_aligns_selected_lines_at_min_indent() {
+        let mut b = Buffer::from_str("  a\n    b\n");
+        b.select_all();
+        b.toggle_comment("#");
+        assert_eq!(b.text(), "  # a\n  #   b\n");
+    }
+
+    #[test]
+    fn type_text_pairs_brackets_and_skips_closer() {
+        let mut b = Buffer::from_str("");
+        b.type_text("(");
+        assert_eq!(b.text(), "()");
+        assert_eq!(b.sel, Selection::caret(1));
+        b.type_text(")");
+        assert_eq!(b.text(), "()");
+        assert_eq!(b.sel, Selection::caret(2));
+    }
+
+    #[test]
+    fn type_text_pairs_at_every_cursor() {
+        let mut b = multi("a\nb\n", &[c(1), c(3)], 1);
+        b.type_text("[");
+        assert_eq!(b.text(), "a[]\nb[]\n");
+        assert_eq!(b.selections(), vec![c(2), c(6)]);
+    }
+
+    #[test]
+    fn type_text_plain_after_word_quote() {
+        let mut b = Buffer::from_str("don");
+        b.set_selection(Selection::caret(3));
+        b.type_text("'");
+        assert_eq!(b.text(), "don'");
+    }
+
+    #[test]
+    fn backspace_deletes_empty_pair() {
+        let mut b = Buffer::from_str("()");
+        b.set_selection(Selection::caret(1));
+        b.backspace();
+        assert_eq!(b.text(), "");
+    }
 
     fn buf(text: &str, at: usize) -> Buffer {
         let mut b = Buffer::from_str(text);

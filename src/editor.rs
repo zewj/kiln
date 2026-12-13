@@ -73,6 +73,7 @@ actions!(
         Outdent,
         SplitIntoLines,
         JoinLines,
+        ToggleComment,
     ]
 );
 
@@ -131,6 +132,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-[", Outdent, c),
         K::new("ctrl-shift-l", SplitIntoLines, c),
         K::new("ctrl-j", JoinLines, c),
+        K::new("ctrl-/", ToggleComment, c),
     ]
 }
 
@@ -584,6 +586,16 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.act(cx, Buffer::delete_forward)))
             .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.act(cx, |b| b.insert(TAB))))
+            .on_action(cx.listener(|this, _: &ToggleComment, _, cx| {
+                let ext = this
+                    .path()
+                    .and_then(|p| p.extension())
+                    .map(|e| e.to_string_lossy().to_lowercase());
+                match ext.as_deref().and_then(crate::comment::line_token) {
+                    Some(token) => this.act(cx, |b| b.toggle_comment(token)),
+                    None => this.set_status("No comment syntax for this file type".into(), cx),
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
             .on_action(cx.listener(|this, _: &SingleCursor, _, cx| this.act(cx, Buffer::collapse)))
             .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| {
@@ -744,7 +756,7 @@ impl EntityInputHandler for Editor {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if range_utf16.is_none() && self.marked.is_none() {
             // Plain typing goes to every cursor; IME compositions stay at the primary.
-            return self.act(cx, |b| b.insert(&text));
+            return self.act(cx, |b| b.type_text(&text));
         }
         let range = self.input_range(range_utf16);
         self.act(cx, |b| b.replace(range, &text));
@@ -955,6 +967,13 @@ impl Element for TextArea {
 
         let (cur_line, _) = b.cursor_pos();
         let sels = b.selections();
+        // The bracket at a lone caret and its partner get underlined.
+        let pair: Vec<usize> = match sels.as_slice() {
+            [s] if s.is_empty() => crate::brackets::matching(b.rope(), s.head)
+                .map(|(a, z)| vec![a, z])
+                .unwrap_or_default(),
+            _ => vec![],
+        };
         let single_caret = sels.len() == 1 && sels[0].is_empty();
         // (line, column) of every caret, found once rather than per drawn line.
         let carets: Vec<(usize, usize)> = sels
@@ -1027,6 +1046,18 @@ impl Element for TextArea {
                         themed(|s| s.selection, SELECTION),
                     ));
                 }
+            }
+
+            for &p in pair.iter().filter(|p| (ls..le).contains(*p)) {
+                let x0 = shaped.x_for_index(dl.byte_for_char(p - ls));
+                let x1 = shaped.x_for_index(dl.byte_for_char(p - ls + 1));
+                out.quads.push(fill(
+                    Bounds::from_corners(
+                        point(text_x + x0, y + lh - px(2.)),
+                        point(text_x + x1, y + lh),
+                    ),
+                    themed(|s| s.caret, CARET),
+                ));
             }
 
             if focused {

@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the editor next
-
 //! Bracket matching and auto-pairing. Positions are char indices.
 
 use ropey::Rope;
