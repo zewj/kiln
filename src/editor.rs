@@ -580,7 +580,7 @@ pub struct Editor {
     /// The mouse is over the gutter: show the fold arrows.
     gutter_hover: bool,
     /// The last frame's top line and how many of its rows were scrolled past.
-    top: (usize, f32),
+    top: Option<(usize, f32)>,
     /// A top line from a session, to scroll to once a frame knows the layout.
     pending_top: Option<(usize, f32)>,
 }
@@ -659,7 +659,7 @@ impl Editor {
             folds: FoldSet::default(),
             tab: 4,
             gutter_hover: false,
-            top: (0, 0.),
+            top: None,
             pending_top: None,
         };
         ed.index_words(false, cx);
@@ -1100,8 +1100,8 @@ impl Editor {
 
     /// The top line and the rows of it scrolled past, for the session; a restored tab not
     /// drawn yet gives back what it was restored with.
-    pub(crate) fn top_line(&self) -> (usize, f32) {
-        self.pending_top.unwrap_or(self.top)
+    pub(crate) fn top_line(&self) -> Option<(usize, f32)> {
+        self.pending_top.or(self.top)
     }
 
     /// Put back a session's folds (by header, dropping any whose region is gone), wrap
@@ -1139,6 +1139,8 @@ impl Editor {
             self.mini_shown.set(false);
             return None;
         }
+        // Folds follow any edit since the last frame before their lines are counted.
+        self.sync_edits();
         // Judge the whole pane (text + minimap if it was drawn), so hiding it can't flip it back.
         let l = self.layout.as_ref()?;
         let pane = l.width
@@ -1165,22 +1167,26 @@ impl Editor {
         let lines = m.visible_lines(y);
         let fg = themed(|s| s.foreground, TEXT_FG);
         let mut line = self.folds.nth_visible(lines.start);
+        let len = self.buffer.len_lines();
         let rows = lines
             .clone()
-            .map(|_| {
+            .map_while(|_| {
                 let i = line;
+                if i >= len {
+                    return None;
+                }
                 line = self.folds.next_visible(line + 1);
                 let spans: Option<Vec<(usize, Hsla)>> = self.highlighter.cached(i).map(|sp| {
                     sp.iter()
                         .map(|(n, st)| (*n, to_hsla(st.foreground)))
                         .collect()
                 });
-                colored_blocks(
+                Some(colored_blocks(
                     &self.buffer.line_prefix(i, MINI_COLS),
                     spans.as_deref(),
                     fg,
                     MINI_COLS,
-                )
+                ))
             })
             .collect();
         let jump = move |ed: &mut Self, to: f32, cx: &mut Context<Self>| {
@@ -2235,7 +2241,7 @@ impl Element for TextArea {
             };
             if let Some(&(line, r, _)) = rows.first() {
                 let into = (ed.scroll.y / lh_f - first_row as f32).clamp(0., 1.);
-                ed.top = (line, r as f32 + into);
+                ed.top = Some((line, r as f32 + into));
             }
             // The lines in view, ascending; folds can leave gaps between them.
             let mut shown: Vec<usize> = rows.iter().map(|r| r.0).collect();

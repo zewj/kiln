@@ -436,7 +436,7 @@ impl Workspace {
                     syntax: ed.forced_syntax().map(String::from),
                     folds: ed.fold_headers(),
                     wrap: ed.wrap_choice(),
-                    top: Some(ed.top_line()),
+                    top: ed.top_line(),
                 });
             }
             out
