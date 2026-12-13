@@ -213,10 +213,11 @@ struct Macros {
 impl Global for Macros {}
 
 /// Editor actions a macro leaves out: its own controls and ones that open a picker.
-const NOT_RECORDED: [&str; 3] = [
+const NOT_RECORDED: [&str; 4] = [
     "editor::ToggleMacroRecording",
     "editor::PlayMacro",
     "editor::PasteFromHistory",
+    "editor::SpellingSuggestions",
 ];
 
 pub fn is_recording(cx: &App) -> bool {

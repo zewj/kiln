@@ -126,6 +126,10 @@ actions!(
         FoldLevel7,
         FoldLevel8,
         FoldLevel9,
+        ToggleSpellCheck,
+        NextMisspelling,
+        PrevMisspelling,
+        SpellingSuggestions,
     ]
 );
 
@@ -232,12 +236,18 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-k ctrl-7", FoldLevel7, c),
         K::new("ctrl-k ctrl-8", FoldLevel8, c),
         K::new("ctrl-k ctrl-9", FoldLevel9, c),
+        K::new("f6", ToggleSpellCheck, c),
+        K::new("ctrl-f6", NextMisspelling, c),
+        K::new("ctrl-shift-f6", SpellingSuggestions, c),
     ]
 }
 
 pub(crate) const BG: u32 = 0x1e1f22;
 pub(crate) const GUTTER_FG: u32 = 0x6b6f76;
 const GUTTER_ACTIVE: u32 = 0xc8ccd4;
+/// Misspelled-word underline.
+const SPELL_FG: u32 = 0xe05252;
+const SPELL_MISSING: &str = "Spell check is not available on this system";
 pub(crate) const TEXT_FG: u32 = 0xd4d4d4;
 pub(crate) const SELECTION: u32 = 0x264f78;
 const CURRENT_LINE: u32 = 0x26282d;
@@ -574,6 +584,8 @@ pub struct Editor {
     suggest_task: Option<Task<()>>,
     /// Word wrap for this tab, set by Toggle Word Wrap; None follows the setting.
     wrap_on: Option<bool>,
+    /// Spell check for this tab, set by F6; None follows the setting.
+    spell_on: Option<bool>,
     /// Row layout while wrapping or folding, made by the first frame that knows the width.
     wrap: Option<WrapView>,
     folds: FoldSet,
@@ -658,6 +670,7 @@ impl Editor {
             suggest_gen: 0,
             suggest_task: None,
             wrap_on: None,
+            spell_on: None,
             wrap: None,
             folds: FoldSet::default(),
             tab: 4,
@@ -743,6 +756,140 @@ impl Editor {
     fn wrapping(&self, cx: &App) -> bool {
         self.wrap_on
             .unwrap_or_else(|| crate::settings::get(cx).word_wrap)
+    }
+
+    // ---- Spell check (logic in spell.rs) ----
+
+    fn spell_enabled(&self, cx: &App) -> bool {
+        self.spell_on
+            .unwrap_or_else(|| crate::settings::get(cx).spell_check)
+    }
+
+    fn spell_mode(&self) -> crate::spell::Mode {
+        let ext = self.buffer.path.as_deref().and_then(|p| p.extension());
+        crate::spell::mode_for(self.highlighter.syntax_name(), ext.and_then(|e| e.to_str()))
+    }
+
+    /// F6: spell check this tab on or off.
+    fn toggle_spell(&mut self, cx: &mut Context<Self>) {
+        let on = !self.spell_enabled(cx) && crate::spell::available();
+        self.spell_on = Some(on);
+        self.status = Some(match (on, crate::spell::available()) {
+            (_, false) => SPELL_MISSING.into(),
+            (true, _) => "Spell check on".into(),
+            (false, _) => "Spell check off".into(),
+        });
+        cx.notify();
+    }
+
+    /// Check `words` on the spell thread, then redraw; spell check goes off if that fails.
+    fn spell_ask(&mut self, words: Vec<String>, cx: &mut Context<Self>) {
+        if words.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_spawn(async move { crate::spell::ask_and_wait(words) })
+                .await;
+            this.update(cx, |ed, cx| {
+                if !ok {
+                    ed.spell_on = Some(false);
+                    ed.status = Some(SPELL_MISSING.into());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Next/Prev Misspelling: select the next (or previous) misspelled word, wrapping around.
+    /// The whole text is checked off the UI thread first.
+    fn spell_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.spell_enabled(cx) {
+            self.toggle_spell(cx);
+        }
+        let (rope, mode, version) = (
+            self.buffer.rope().clone(),
+            self.spell_mode(),
+            self.buffer.version(),
+        );
+        cx.spawn(async move |this, cx| {
+            let words = cx
+                .background_spawn(async move {
+                    let words = crate::spell::doc_words(&rope, mode);
+                    let unknown = crate::spell::cache().unknown(words.iter().map(|w| w.1.as_str()));
+                    crate::spell::ask_and_wait(unknown);
+                    words
+                })
+                .await;
+            this.update(cx, |ed, cx| {
+                if ed.buffer.version() != version || !ed.spell_enabled(cx) {
+                    return;
+                }
+                let flags: Vec<(Range<usize>, bool)> = {
+                    let c = crate::spell::cache();
+                    words
+                        .iter()
+                        .map(|(r, w)| (r.clone(), c.get(w) == Some(false)))
+                        .collect()
+                };
+                match crate::spell::next_bad(&flags, ed.buffer.sel.head, forward) {
+                    Some(r) => ed.jump(cx, |b| {
+                        b.set_selection(Selection {
+                            anchor: r.start,
+                            head: r.end,
+                        })
+                    }),
+                    None => {
+                        ed.status = Some("No misspellings".into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The misspelled word touching char `at`: its char range and text.
+    fn misspelling_at(&self, at: usize, cx: &App) -> Option<(Range<usize>, String)> {
+        if !self.spell_enabled(cx) {
+            return None;
+        }
+        let b = &self.buffer;
+        let line = b.line_of(at);
+        let (ls, text) = (b.line_start(line), b.line_text(line));
+        let col = at - ls;
+        let c = crate::spell::cache();
+        crate::spell::line_words(text.trim_end_matches(['\n', '\r']), self.spell_mode())
+            .into_iter()
+            .find(|(r, w)| r.start <= col && col <= r.end && c.get(w) == Some(false))
+            .map(|(r, w)| (ls + r.start..ls + r.end, w.to_string()))
+    }
+
+    /// For Spelling: Suggestions, the misspelled word at the caret.
+    pub(crate) fn misspelling_at_caret(&self, cx: &App) -> Option<(Range<usize>, String)> {
+        self.misspelling_at(self.buffer.sel.head, cx)
+    }
+
+    /// Right-click on a misspelled word: caret there, then its suggestions.
+    fn on_right_click(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let at = self.index_for_point(ev.position);
+        if self.misspelling_at(at, cx).is_none() {
+            return;
+        }
+        self.act(cx, |b| {
+            b.collapse();
+            b.move_to(at, false);
+        });
+        // Two frames on, as for Ctrl+Alt+click: the workspace must see this pane focused.
+        window.on_next_frame(|window, _| {
+            window.on_next_frame(|window, cx| {
+                window.dispatch_action(Box::new(SpellingSuggestions), cx)
+            })
+        });
     }
 
     /// Apply edits made since the last look to the highlighter, the folds and the wrap rows,
@@ -1715,7 +1862,25 @@ impl Render for Editor {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::save_as));
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(|this, _: &ToggleSpellCheck, _, cx| this.toggle_spell(cx)))
+            .on_action(cx.listener(|this, _: &NextMisspelling, _, cx| this.spell_jump(true, cx)))
+            .on_action(cx.listener(|this, _: &PrevMisspelling, _, cx| this.spell_jump(false, cx)))
+            .on_action(cx.listener(|this, a: &crate::spell::SpellReplace, _, cx| {
+                let r = a.start..a.end;
+                if r.end <= this.buffer.len_chars() && this.buffer.slice(r.clone()) == a.from {
+                    let to = a.to.clone();
+                    this.act(cx, |b| b.replace_many(vec![(r, to)]));
+                }
+            }))
+            .on_action(cx.listener(|_, a: &crate::spell::SpellAdd, _, cx| {
+                crate::spell::add(a.0.clone());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, a: &crate::spell::SpellIgnore, _, cx| {
+                crate::spell::ignore(a.0.clone());
+                cx.notify();
+            }));
         let el = movement!(el, cx,
             Left => |b| b.left(false), Right => |b| b.right(false),
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
@@ -1807,6 +1972,7 @@ impl Render for Editor {
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
                 .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -2169,7 +2335,7 @@ impl Element for TextArea {
         // One column spare for the caret after a full row.
         let wrap_cols = ((text_w / cw).floor() as usize).saturating_sub(1).max(1);
         let focused = self.editor.read(cx).focus_handle.is_focused(window);
-        let (rows, shown, spans, mx, first_row) = self.editor.update(cx, |ed, _| {
+        let (rows, shown, spans, mx, first_row, misspelled) = self.editor.update(cx, |ed, cx| {
             ed.tab = tab_size;
             ed.sync_edits();
             // Focus went elsewhere (palette, find bar): the popup goes, or it would come back.
@@ -2290,7 +2456,16 @@ impl Element for TextArea {
                 let e = self.editor.clone();
                 window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
-            (rows, shown, spans, mx, first_row)
+            // Misspelled char ranges per shown line, from the cache; new words go to the checker.
+            let misspelled = if ed.spell_enabled(cx) {
+                let (marks, unknown) =
+                    crate::spell::marks(ed.buffer.rope(), &shown, ed.spell_mode());
+                ed.spell_ask(unknown, cx);
+                marks
+            } else {
+                vec![]
+            };
+            (rows, shown, spans, mx, first_row, misspelled)
         });
 
         let ed = self.editor.read(cx);
@@ -2506,6 +2681,22 @@ impl Element for TextArea {
                     Bounds::from_corners(point(ox + x0, y + lh - px(2.)), point(ox + x1, y + lh)),
                     themed(|s| s.caret, CARET),
                 ));
+            }
+
+            // Red dots under misspelled words.
+            let k = shown.binary_search(&line).unwrap_or(0);
+            for m in misspelled.get(k).into_iter().flatten() {
+                let (s, e) = ((ls + m.start).max(rs), (ls + m.end).min(re));
+                if s < e {
+                    let x0 = ox + shaped.x_for_index(dl.byte_for_char(s - ls));
+                    let x1 = ox + shaped.x_for_index(dl.byte_for_char(e - ls));
+                    let mut x = x0;
+                    while x < x1 {
+                        let dot = Bounds::new(point(x, y + lh - px(2.)), size(px(2.), px(2.)));
+                        out.quads.push(fill(dot, rgb(SPELL_FG)));
+                        x += px(4.);
+                    }
+                }
             }
 
             if on_row(b.sel.head) {
