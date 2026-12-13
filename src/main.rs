@@ -14,6 +14,8 @@ mod minimap;
 mod minimap_view;
 mod palette;
 mod panes;
+mod plugin_glue;
+mod plugins;
 mod scroll;
 mod search;
 mod settings;
@@ -34,6 +36,7 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         let config_errors = settings::reload(settings::config_dir(), cx);
+        let plugin_errors = plugin_glue::load(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
@@ -44,8 +47,9 @@ fn main() {
             },
             move |window, cx| {
                 let ws = cx.new(|cx| Workspace::new(path, window, cx));
-                if let Some(msg) = config_errors {
-                    ws.update(cx, |ws, cx| ws.set_status(msg, cx));
+                let errors: Vec<String> = config_errors.into_iter().chain(plugin_errors).collect();
+                if !errors.is_empty() {
+                    ws.update(cx, |ws, cx| ws.set_status(errors.join(" | "), cx));
                 }
 
                 // Ask before closing with unsaved changes.

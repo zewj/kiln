@@ -234,7 +234,8 @@ impl Workspace {
             closed: Vec::new(),
         };
         let editor = cx.new(|cx| Editor::new(path, cx));
-        ws.add(editor, window, cx);
+        ws.add(editor.clone(), window, cx);
+        crate::plugin_glue::opened(&editor, cx);
         ws
     }
 
@@ -338,7 +339,8 @@ impl Workspace {
         match Buffer::open(&path) {
             Ok(b) => {
                 let editor = cx.new(|cx| Editor::with_buffer(b, cx));
-                self.add(editor, window, cx);
+                self.add(editor.clone(), window, cx);
+                crate::plugin_glue::opened(&editor, cx);
             }
             Err(e) => {
                 let msg = format!("Could not open {}: {e}", path.display());
@@ -960,13 +962,28 @@ impl Workspace {
             .collect();
         cmds.sort_by_key(|(a, _)| humanize(a.name()));
         cmds.dedup_by_key(|(a, _)| a.name());
+        let mut labels: Vec<String> = cmds.iter().map(|(a, _)| humanize(a.name())).collect();
+        for name in crate::plugin_glue::command_names(cx) {
+            labels.push(format!("Plugin: {name}"));
+            cmds.push((Box::new(crate::plugin_glue::RunPlugin(name)), String::new()));
+        }
         let palette = Palette {
-            picker: Picker::new(cmds.iter().map(|(a, _)| humanize(a.name())).collect()),
+            picker: Picker::new(labels),
             kind: PickerKind::Commands(cmds),
             origin: None,
             anything: false,
         };
         self.show_palette(palette, window, cx);
+    }
+
+    fn run_plugin(
+        &mut self,
+        a: &crate::plugin_glue::RunPlugin,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ed = self.active_editor().clone();
+        ed.update(cx, |ed, cx| crate::plugin_glue::run_command(ed, &a.0, cx));
     }
 
     fn edit_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
@@ -1196,6 +1213,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::run_plugin))
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::find_in_files))
