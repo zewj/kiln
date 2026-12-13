@@ -83,6 +83,8 @@ actions!(
         OpenFolder,
         CloseOtherTabs,
         CloseTabsToTheRight,
+        CloseUnmodifiedTabs,
+        CloseDeletedFiles,
         CopyFilePath,
         RevealInSideBar,
         SideBarCollapseAll,
@@ -1131,6 +1133,18 @@ impl Workspace {
         self.close_editors(eds, window, cx);
     }
 
+    /// Close the focused pane's tabs that `sweep` takes, asking about unsaved ones.
+    fn close_sweep(&mut self, sweep: Sweep, window: &mut Window, cx: &mut Context<Self>) {
+        let eds = (self.tabs().items().iter())
+            .filter(|e| {
+                let e = e.read(cx);
+                sweeps(sweep, e.is_dirty(), e.path())
+            })
+            .cloned()
+            .collect();
+        self.close_editors(eds, window, cx);
+    }
+
     /// Close `eds`, asking about each unsaved one in turn; Cancel keeps that tab and the ones
     /// after it.
     fn close_editors(
@@ -1910,10 +1924,12 @@ impl Workspace {
 
     /// The tab context menu; its entries run their actions on the active tab.
     fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let entries: [(&str, Box<dyn Action>); 5] = [
+        let entries: [(&str, Box<dyn Action>); 7] = [
             ("Close", Box::new(CloseTab)),
             ("Close Others", Box::new(CloseOtherTabs)),
             ("Close Tabs to the Right", Box::new(CloseTabsToTheRight)),
+            ("Close Unmodified Tabs", Box::new(CloseUnmodifiedTabs)),
+            ("Close Deleted Files", Box::new(CloseDeletedFiles)),
             ("Copy File Path", Box::new(CopyFilePath)),
             ("Reveal in Side Bar", Box::new(RevealInSideBar)),
         ];
@@ -3411,6 +3427,12 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &CloseTabsToTheRight, w, cx| this.close_others(true, w, cx)),
             )
+            .on_action(cx.listener(|this, _: &CloseUnmodifiedTabs, w, cx| {
+                this.close_sweep(Sweep::Unmodified, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseDeletedFiles, w, cx| {
+                this.close_sweep(Sweep::Deleted, w, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.show_sidebar = !this.show_sidebar;
                 // Don't leave focus on a sidebar that is no longer drawn.
@@ -5098,6 +5120,22 @@ fn others(len: usize, active: usize, right_only: bool) -> impl Iterator<Item = u
     (0..left).chain(active + 1..len)
 }
 
+/// Close Unmodified Tabs or Close Deleted Files.
+#[derive(Clone, Copy)]
+enum Sweep {
+    Unmodified,
+    Deleted,
+}
+
+/// Whether `sweep` closes a tab, `dirty` or not, showing `path`.
+/// Only a file known to be missing counts as deleted: an unreachable drive does not.
+fn sweeps(sweep: Sweep, dirty: bool, path: Option<&Path>) -> bool {
+    match sweep {
+        Sweep::Unmodified => !dirty,
+        Sweep::Deleted => path.is_some_and(|p| matches!(p.try_exists(), Ok(false))),
+    }
+}
+
 /// Same file, whatever spelling the path was opened with.
 fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -5145,6 +5183,26 @@ mod tests {
     }
 
     #[test]
+    fn sweeps_take_clean_tabs_or_files_gone_from_disk() {
+        use Sweep::*;
+        let dir = std::env::temp_dir().join(format!("kiln-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("here.txt");
+        std::fs::write(&here, "x").unwrap();
+        let gone = dir.join("gone.txt");
+        assert!(sweeps(Unmodified, false, Some(&here)));
+        assert!(sweeps(Unmodified, false, None));
+        assert!(!sweeps(Unmodified, true, Some(&here)));
+        assert!(sweeps(Deleted, false, Some(&gone)));
+        // Unsaved edits to a deleted file still go, after the discard prompt.
+        assert!(sweeps(Deleted, true, Some(&gone)));
+        assert!(!sweeps(Deleted, false, Some(&here)));
+        // Untitled tabs have no file to lose.
+        assert!(!sweeps(Deleted, false, None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn command_labels_use_sublime_wording() {
         assert_eq!(
             command_label("workspace::SideBarCollapseAll"),
@@ -5156,6 +5214,14 @@ mod tests {
         );
         assert_eq!(command_label("workspace::OpenFolder"), "Open Folder");
         assert_eq!(command_label("editor::FoldLevel2"), "Fold Level 2");
+        assert_eq!(
+            command_label("workspace::CloseUnmodifiedTabs"),
+            "Close Unmodified Tabs"
+        );
+        assert_eq!(
+            command_label("workspace::CloseDeletedFiles"),
+            "Close Deleted Files"
+        );
     }
 
     #[test]
