@@ -1242,7 +1242,24 @@ impl Editor {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.close_completion();
-        if ev.modifiers.alt || ev.button == MouseButton::Middle {
+        if ev.modifiers.alt && ev.modifiers.control && ev.button == MouseButton::Left {
+            // Ctrl+Alt+click: caret there, then Goto Definition on the word.
+            let at = self.index_for_point(ev.position);
+            self.buffer.tracked(|b| {
+                b.collapse();
+                b.move_to(at, false);
+            });
+            self.marked = None;
+            cx.notify();
+            // Two frames on: the first draw tells the workspace this pane now has focus.
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, cx| {
+                    window.dispatch_action(Box::new(crate::workspace::GotoDefinition), cx)
+                })
+            });
+            return;
+        }
+        if (ev.modifiers.alt && !ev.modifiers.control) || ev.button == MouseButton::Middle {
             let at = self.line_col_for_point(ev.position);
             let tab = crate::settings::get(cx).tab_size;
             self.buffer.tracked(|b| b.column_select(at, at, tab));
