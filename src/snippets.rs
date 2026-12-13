@@ -241,6 +241,9 @@ struct Parser<'a> {
     s: Vec<char>,
     i: usize,
     v: &'a Vars<'a>,
+    /// Where `dollar` found a plain `$`. It parses the same from a given position whatever
+    /// encloses it, so this stops unclosed `${1:` nests from re-parsing exponentially.
+    plain: Vec<bool>,
 }
 
 impl Parser<'_> {
@@ -256,12 +259,13 @@ impl Parser<'_> {
                 }
                 '$' => {
                     let at = self.i;
-                    match self.dollar() {
+                    match (!self.plain[at]).then(|| self.dollar()).flatten() {
                         Some(nodes) => {
                             out.push(Node::Text(std::mem::take(&mut text), true));
                             out.extend(nodes);
                         }
                         None => {
+                            self.plain[at] = true;
                             self.i = at + 1;
                             text.push('$');
                         }
@@ -456,8 +460,10 @@ fn defaults<'n>(nodes: &'n [Node], d: &mut HashMap<u32, &'n [Node]>) {
 }
 
 pub fn render(body: &str, v: &Vars) -> Rendered {
+    let s: Vec<char> = body.chars().collect();
     let nodes = Parser {
-        s: body.chars().collect(),
+        plain: vec![false; s.len()],
+        s,
         i: 0,
         v,
     }
@@ -517,6 +523,12 @@ pub fn trigger_at<'a>(
         .iter()
         .map(|c| ends_with_trigger(&before(c.head), &s.trigger).then(|| c.head - n..c.head))
         .collect::<Option<Vec<_>>>()?;
+    // Carets closer than the trigger's length: one expansion would eat the other's trigger.
+    let mut sorted = ranges.clone();
+    sorted.sort_by_key(|r| r.start);
+    if sorted.windows(2).any(|w| w[0].end > w[1].start) {
+        return None;
+    }
     Some((s, ranges))
 }
 
@@ -924,5 +936,73 @@ mod tests {
             vec!["fn", "fnord"]
         );
         assert_eq!(merge_items(&["fn"], "fn", words, 1), vec!["fn"]);
+    }
+}
+
+#[cfg(test)]
+mod review5 {
+    use super::*;
+    #[test]
+    fn rv_forty_unclosed_fields_are_fast() {
+        let v = Vars {
+            file_name: "",
+            selection: "",
+            indent: "",
+            unit: "\t",
+        };
+        let body = format!("{}${{2:a}}", "${1:".repeat(40));
+        let t = std::time::Instant::now();
+        let r = render(&body, &v);
+        assert!(t.elapsed().as_millis() < 50, "{:?}", t.elapsed());
+        // The closed field inside still works.
+        assert_eq!(r.text, format!("{}a", "${1:".repeat(40)));
+        assert!(r.fields.iter().any(|f| f.0 == 2));
+    }
+    #[test]
+    fn rv_unclosed_nested_fields_time() {
+        let body = "${1:".repeat(24);
+        let v = Vars {
+            file_name: "",
+            selection: "",
+            indent: "",
+            unit: "\t",
+        };
+        let t = std::time::Instant::now();
+        let r = render(&body, &v);
+        let el = t.elapsed();
+        assert_eq!(r.text, body);
+        assert!(
+            el.as_millis() < 200,
+            "render of 24 unclosed ${{1: took {el:?}"
+        );
+    }
+    #[test]
+    fn rv_overlapping_triggers() {
+        let snips = [Snippet {
+            trigger: "!!".into(),
+            content: "<${1:x}>".into(),
+            description: String::new(),
+            scope: String::new(),
+        }];
+        let mut b = Buffer::from_str("!!!");
+        b.select_ranges(&[2..2, 3..3]);
+        assert!(trigger_at(&b, &snips).is_none());
+        let mut b = Buffer::from_str("!! !!");
+        b.select_ranges(&[2..2, 5..5]);
+        assert_eq!(
+            trigger_at(&b, &snips).map(|(_, r)| r),
+            Some(vec![0..2, 3..5])
+        );
+    }
+    #[test]
+    fn rv_selection_with_dollar_and_brace() {
+        let v = Vars {
+            file_name: "",
+            selection: "a$1}${2:x}\\",
+            indent: "",
+            unit: "\t",
+        };
+        let r = render("<${1:$SELECTION}>$0", &v);
+        assert_eq!(r.text, "<a$1}${2:x}\\>");
     }
 }

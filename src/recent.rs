@@ -33,29 +33,46 @@ impl Recent {
     pub fn add_folder(&mut self, p: &Path) {
         push(&mut self.folders, p, MAX_FOLDERS);
     }
-
-    /// Forget paths that no longer exist.
-    pub fn prune(&mut self) {
-        self.files.retain(|p| p.is_file());
-        self.folders.retain(|p| p.is_dir());
-    }
 }
 
 /// `<dir>/Recent.json`, or an empty list if it is missing or unreadable.
 pub fn load(dir: &Path) -> Recent {
-    std::fs::read(dir.join(RECENT_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    try_load(dir).unwrap_or_default()
 }
 
-/// Write `<dir>/Recent.json` through a temp file and a rename, as session.rs does.
+/// `<dir>/Recent.json`; an empty list if it is missing, an error if it can't be read or parsed.
+fn try_load(dir: &Path) -> io::Result<Recent> {
+    match std::fs::read(dir.join(RECENT_FILE)) {
+        Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Recent::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `<dir>/Recent.json` through a temp file and a rename, as session.rs does. The temp
+/// name is per process, so two kiln processes saving at once don't write into one file.
 pub fn save(dir: &Path, recent: &Recent) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{RECENT_FILE}.tmp"));
+    let tmp = dir.join(format!("{RECENT_FILE}.{}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(recent).map_err(io::Error::other)?;
-    std::fs::write(&tmp, json)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    io::Write::write_all(&mut f, &json)?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, dir.join(RECENT_FILE))
+}
+
+/// Read, change and write back `<dir>/Recent.json`. A file that exists but can't be read or
+/// parsed is left alone: `f` sees an empty list and nothing is written.
+fn update_in<R>(dir: &Path, f: impl FnOnce(&mut Recent) -> R) -> R {
+    match try_load(dir) {
+        Ok(mut r) => {
+            let out = f(&mut r);
+            save(dir, &r).ok();
+            out
+        }
+        Err(_) => f(&mut Recent::default()),
+    }
 }
 
 /// The loaded config folder; None before startup has set one (and in tests).
@@ -64,13 +81,21 @@ fn dir(cx: &gpui::App) -> Option<PathBuf> {
         .and_then(|c| c.dir.clone())
 }
 
+/// The list as saved; empty before startup has set a config folder.
+pub fn get(cx: &gpui::App) -> Recent {
+    dir(cx).map(|d| load(&d)).unwrap_or_default()
+}
+
+/// Empty the list, even if the saved one can't be parsed.
+pub fn clear(cx: &gpui::App) {
+    if let Some(d) = dir(cx) {
+        save(&d, &Recent::default()).ok();
+    }
+}
+
 /// Read, change and write back the list. Read fresh each time, so several windows share it.
 pub fn update<R>(cx: &gpui::App, f: impl FnOnce(&mut Recent) -> R) -> Option<R> {
-    let dir = dir(cx)?;
-    let mut r = load(&dir);
-    let out = f(&mut r);
-    save(&dir, &r).ok();
-    Some(out)
+    Some(update_in(&dir(cx)?, f))
 }
 
 #[cfg(test)]
@@ -102,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn saves_loads_and_prunes_missing_paths() {
+    fn saves_and_loads() {
         let d = tmp_dir("roundtrip");
         assert_eq!(load(&d), Recent::default());
         let file = d.join("a.txt");
@@ -113,11 +138,28 @@ mod tests {
         r.add_folder(&d.join("no-such-dir"));
         r.add_folder(&d);
         save(&d, &r).unwrap();
-        let mut back = load(&d);
-        assert_eq!(back, r);
-        back.prune();
-        assert_eq!(back.files, vec![file]);
-        assert_eq!(back.folders, vec![d.clone()]);
+        assert_eq!(load(&d), r);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_not_overwritten() {
+        let d = tmp_dir("garbage");
+        let mut r = Recent::default();
+        for i in 0..5 {
+            r.add_file(Path::new(&format!("/f{i}")));
+        }
+        save(&d, &r).unwrap();
+        // Truncated: another process mid-write, or a crash.
+        let full = std::fs::read(d.join(RECENT_FILE)).unwrap();
+        let half = &full[..full.len() / 2];
+        std::fs::write(d.join(RECENT_FILE), half).unwrap();
+        update_in(&d, |r| r.add_file(Path::new("/new")));
+        assert_eq!(std::fs::read(d.join(RECENT_FILE)).unwrap(), half);
+        // A missing file is created.
+        std::fs::remove_file(d.join(RECENT_FILE)).unwrap();
+        update_in(&d, |r| r.add_file(Path::new("/new")));
+        assert_eq!(load(&d).files.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

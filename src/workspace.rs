@@ -1804,15 +1804,9 @@ impl Workspace {
 
     /// File: Open Recent (Folder): a picker of the recorded files or folders that still exist.
     fn open_recent(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = crate::recent::update(cx, |r| {
-            r.prune();
-            if folders {
-                r.folders.clone()
-            } else {
-                r.files.clone()
-            }
-        });
-        let paths = paths.unwrap_or_default();
+        // No stat per entry here: a missing path is reported when picked.
+        let r = crate::recent::get(cx);
+        let paths = if folders { r.folders } else { r.files };
         if paths.is_empty() {
             let what = if folders { "folders" } else { "files" };
             return self.set_status(format!("No recent {what}"), cx);
@@ -2226,14 +2220,22 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenRecentFolder, w, cx| this.open_recent(true, w, cx)),
             )
-            .on_action(
-                cx.listener(|this, a: &OpenRecentPath, w, cx| this.open_path(a.0.clone(), w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, a: &OpenRecentDir, w, cx| this.set_root(a.0.clone(), w, cx)),
-            )
+            .on_action(cx.listener(|this, a: &OpenRecentPath, w, cx| {
+                if a.0.is_file() {
+                    this.open_path(a.0.clone(), w, cx)
+                } else {
+                    this.set_status(format!("{} no longer exists", a.0.display()), cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &OpenRecentDir, w, cx| {
+                if a.0.is_dir() {
+                    this.set_root(a.0.clone(), w, cx)
+                } else {
+                    this.set_status(format!("{} no longer exists", a.0.display()), cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClearRecentItems, _, cx| {
-                crate::recent::update(cx, |r| *r = Default::default());
+                crate::recent::clear(cx);
                 this.set_status("Recent items cleared".into(), cx);
             }))
             .on_action(cx.listener(Self::copy_file_path))
