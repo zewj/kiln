@@ -1,6 +1,7 @@
 //! The window's root view: owns the open editors, the window title and the pickers.
 
 use crate::buffer::{Buffer, SavedSelections, Selection};
+use crate::build::{BuildEvent, BuildPanel, BuildSystem};
 use crate::editor::{
     ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
 };
@@ -81,6 +82,7 @@ fn command_label(name: &str) -> String {
         "workspace::CloseTabsToTheRight" => "Close Tabs to the Right".into(),
         "workspace::RevealInSideBar" => "Reveal in Side Bar".into(),
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
+        "build::BuildWith" => "Build With...".into(),
         _ => humanize(name),
     }
 }
@@ -138,6 +140,12 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("escape", PickerClose, p),
         K::new("backspace", PickerBackspace, p),
         K::new("ctrl-shift-f", FindInFiles, c),
+        K::new("ctrl-b", crate::build::Build, c),
+        K::new("ctrl-shift-b", crate::build::BuildWith, c),
+        K::new("f4", crate::build::NextResult, c),
+        K::new("shift-f4", crate::build::PrevResult, c),
+        // With the editor focused, Escape is editor::SingleCursor; see render's capture_action.
+        K::new("escape", crate::build::HideBuildPanel, c),
     ]
 }
 
@@ -152,6 +160,8 @@ enum PickerKind {
     Symbols(Vec<Symbol>),
     /// Find in Files: the query's hits under the workspace root, and whether more were cut.
     FindInFiles(Vec<Hit>, bool),
+    /// Build With...: the build systems for this file.
+    Build(PathBuf, Vec<BuildSystem>),
 }
 
 struct Palette {
@@ -202,6 +212,11 @@ pub struct Workspace {
     fif: Generation,
     /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
     closed: Vec<(PathBuf, ViewState)>,
+    /// Build output, shown under the panes.
+    build: Entity<BuildPanel>,
+    show_build: bool,
+    /// The build system last picked in Build With..., which Ctrl+B then runs where it applies.
+    build_choice: Option<String>,
 }
 
 /// Most closed tabs ctrl-shift-t remembers.
@@ -252,6 +267,15 @@ impl Workspace {
             }
         })
         .detach();
+        let build = cx.new(|_| BuildPanel::new());
+        cx.subscribe_in(
+            &build,
+            window,
+            |this, _, ev: &BuildEvent, window, cx| match ev {
+                BuildEvent::Jump(t) => this.jump_to(t.clone(), window, cx),
+            },
+        )
+        .detach();
         let find = cx.new(FindBar::new);
         cx.subscribe_in(&find, window, |this, _, ev: &FindEvent, window, cx| {
             this.on_find_event(ev, window, cx)
@@ -275,6 +299,9 @@ impl Workspace {
             files_request: 0,
             fif: Generation::default(),
             closed: Vec::new(),
+            build,
+            show_build: false,
+            build_choice: None,
         };
         if let Some(s) = session {
             ws.restore(s, window, cx);
@@ -1419,6 +1446,10 @@ impl Workspace {
             PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
             PickerKind::Line(_) | PickerKind::Symbols(_) => {}
             PickerKind::FindInFiles(hits, _) => self.open_hit(&hits[i], window, cx),
+            PickerKind::Build(path, systems) => {
+                self.build_choice = Some(systems[i].name.clone());
+                self.run_build(&path, &systems[i], cx);
+            }
         }
     }
 
@@ -1476,6 +1507,7 @@ impl Workspace {
             PickerKind::Line(_) => "Go to line",
             PickerKind::Symbols(_) => "Go to symbol",
             PickerKind::FindInFiles(..) => "Find in files",
+            PickerKind::Build(..) => "Build with",
         };
         let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
         let empty = match &p.kind {
@@ -1606,6 +1638,39 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
             .on_action(cx.listener(Self::set_syntax))
+            .on_action(cx.listener(Self::build))
+            .on_action(cx.listener(Self::build_with))
+            .on_action(cx.listener(|this, _: &crate::build::CancelBuild, _, cx| {
+                if !this.build.update(cx, |b, cx| b.cancel(cx)) {
+                    this.set_status("No build is running".into(), cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::build::ShowBuildResults, _, cx| {
+                    this.show_build = true;
+                    cx.notify();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::build::HideBuildPanel, _, cx| {
+                    this.show_build = false;
+                    cx.notify();
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::build::NextResult, w, cx| {
+                this.step_result(true, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::build::PrevResult, w, cx| {
+                this.step_result(false, w, cx)
+            }))
+            // Escape in the editor closes the build panel first, as in Sublime.
+            .capture_action(cx.listener(|this, _: &crate::editor::SingleCursor, _, cx| {
+                if this.show_build {
+                    this.show_build = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &SideBarCollapseAll, _, cx| {
                 this.sidebar.update(cx, |s, cx| s.collapse_all(cx))
             }))
@@ -1701,6 +1766,7 @@ impl Render for Workspace {
                             .flex()
                             .children(self.render_panes(window, cx)),
                     )
+                    .when(self.show_build, |d| d.child(self.build.clone()))
                     .when(self.show_find, |d| d.child(self.find.clone())),
             )
             .children(self.render_palette(cx))
@@ -1861,6 +1927,116 @@ impl Workspace {
                     anchor: b.goto_target(hit.line, Some(hit.col)),
                     head: b.goto_target(hit.line, Some(hit.col + hit.len)),
                 })
+            })
+        });
+    }
+}
+
+// ---- build systems ----
+impl Workspace {
+    /// Ctrl+B: save the active file if needed, then run its build (the one last picked in
+    /// Build With... if it applies, else the first).
+    fn build(&mut self, _: &crate::build::Build, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_build_systems(window, cx, |this, path, systems, _, cx| {
+            let i = this
+                .build_choice
+                .as_ref()
+                .and_then(|c| systems.iter().position(|s| &s.name == c))
+                .unwrap_or(0);
+            this.run_build(&path, &systems[i], cx);
+        });
+    }
+
+    /// Ctrl+Shift+B: pick one of the active file's build systems.
+    fn build_with(
+        &mut self,
+        _: &crate::build::BuildWith,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_build_systems(window, cx, |this, path, systems, window, cx| {
+            let palette = Palette {
+                picker: Picker::new(systems.iter().map(|s| s.name.clone()).collect()),
+                kind: PickerKind::Build(path, systems),
+                origin: None,
+                anything: false,
+            };
+            this.show_palette(palette, window, cx);
+        });
+    }
+
+    /// Save the active file if it has changes, then call `f` with its path and build systems.
+    /// Deferred, so the save isn't dispatched from inside another action's dispatch.
+    fn with_build_systems(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, PathBuf, Vec<BuildSystem>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.defer_in(window, move |this, window, cx| {
+            let ed = this.active_editor().clone();
+            if ed.read(cx).path().is_none() {
+                return this.set_status("Save the file before building".into(), cx);
+            }
+            if ed.read(cx).is_dirty() {
+                ed.focus_handle(cx)
+                    .dispatch_action(&crate::editor::Save, window, cx);
+                if ed.read(cx).is_dirty() {
+                    return this.set_status("Not built: the file could not be saved".into(), cx);
+                }
+            }
+            let Some(path) = ed.read(cx).path().map(Path::to_path_buf) else {
+                return;
+            };
+            let user = &crate::settings::get(cx).build_systems;
+            let cargo = crate::build::find_cargo_root(&path);
+            let systems = crate::build::systems_for(&path, cargo.as_deref(), user);
+            if systems.is_empty() {
+                let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+                let msg = match ext {
+                    Some(e) => format!("No build system for .{e} files"),
+                    None => "No build system for this file".into(),
+                };
+                return this.set_status(msg, cx);
+            }
+            f(this, path, systems, window, cx);
+        });
+    }
+
+    fn run_build(&mut self, path: &Path, system: &BuildSystem, cx: &mut Context<Self>) {
+        let vars = crate::build::Vars::new(path, &self.root);
+        self.build.update(cx, |b, cx| b.run(system, &vars, cx));
+        self.show_build = true;
+        self.set_status(format!("Building: {}", system.name), cx);
+        cx.notify();
+    }
+
+    /// F4 / Shift+F4: go to the next or previous error in the build output.
+    fn step_result(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.build.update(cx, |b, cx| b.step_error(forward, cx)) {
+            Some(t) => {
+                self.show_build = true;
+                self.jump_to(t, window, cx);
+            }
+            None => self.set_status("No build errors".into(), cx),
+        }
+    }
+
+    /// Open `t`'s file and put the caret on its line and column.
+    fn jump_to(&mut self, t: crate::build::Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path(t.path.clone(), window, cx);
+        let ed = self.active_editor().clone();
+        if ed
+            .read(cx)
+            .path()
+            .is_none_or(|p| canonical(p) != canonical(&t.path))
+        {
+            return;
+        }
+        window.focus(&ed.focus_handle(cx), cx);
+        ed.update(cx, |ed, cx| {
+            ed.jump(cx, |b| {
+                b.set_selection(Selection::caret(b.goto_target(t.line, t.col)))
             })
         });
     }

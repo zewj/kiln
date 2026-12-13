@@ -3,8 +3,8 @@
 #[cfg(test)]
 mod bench;
 mod brackets;
-mod build;
 mod buffer;
+mod build;
 mod comment;
 mod completion;
 mod display;

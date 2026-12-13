@@ -52,7 +52,10 @@ impl Vars {
         let s = |p: Option<&std::ffi::OsStr>| p.map(|p| p.to_string_lossy().into_owned());
         Self {
             file: file.display().to_string(),
-            file_path: file.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+            file_path: file
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             file_name: s(file.file_name()).unwrap_or_default(),
             file_base_name: s(file.file_stem()).unwrap_or_default(),
             folder: folder.display().to_string(),
@@ -497,6 +500,224 @@ pub fn finished(elapsed: Duration, code: Option<i32>) -> String {
     }
 }
 
+// ---- the output panel ----
+
+use crate::editor::{ACCENT, BG, GUTTER_FG, SELECTION, TEXT_FG, themed};
+use gpui::{
+    Context, EventEmitter, IntoElement, MouseButton, ParentElement, Render, ScrollStrategy, Styled,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px, rgb, uniform_list,
+};
+
+actions!(
+    build,
+    [
+        Build,
+        BuildWith,
+        CancelBuild,
+        ShowBuildResults,
+        NextResult,
+        PrevResult,
+        HideBuildPanel,
+    ]
+);
+
+/// Lines the panel keeps.
+const KEEP: usize = 10_000;
+/// Panel height in lines.
+const PANEL_LINES: f32 = 10.;
+
+pub enum BuildEvent {
+    /// An error line was clicked.
+    Jump(Target),
+}
+
+/// Build output: the lines of the current (or last) build, its process, and the picked error.
+pub struct BuildPanel {
+    out: Output,
+    job: Option<Job>,
+    /// Bumped per build, so a superseded build's output is dropped.
+    generation: u64,
+    /// Sequence number of the error F4 or a click went to last.
+    current: Option<u64>,
+    scroll: UniformListScrollHandle,
+}
+
+impl EventEmitter<BuildEvent> for BuildPanel {}
+
+impl BuildPanel {
+    pub fn new() -> Self {
+        Self {
+            out: Output::new(KEEP),
+            job: None,
+            generation: 0,
+            current: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// Start `system` for the file in `vars`, killing a build still running.
+    pub fn run(&mut self, system: &BuildSystem, vars: &Vars, cx: &mut Context<Self>) {
+        self.job = None; // dropping it kills the process tree
+        self.generation += 1;
+        self.out.clear();
+        self.current = None;
+        let steps = system
+            .steps
+            .iter()
+            .map(|s| s.iter().map(|a| expand(a, vars)).collect())
+            .collect();
+        let cwd = PathBuf::from(expand(&system.working_dir, vars));
+        let (job, rx) = start(steps, cwd);
+        self.job = Some(job);
+        let generation = self.generation;
+        // Collect output every 16 ms: at most one redraw per frame however fast lines come.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let more = this
+                    .update(cx, |p, cx| p.drain(generation, &rx, cx))
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take what the build sent so far. False once it is done or superseded.
+    fn drain(&mut self, generation: u64, rx: &Receiver<Msg>, cx: &mut Context<Self>) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if generation != self.generation {
+            return false;
+        }
+        let (mut changed, mut more) = (false, true);
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Line(l)) => self.out.push(l),
+                Ok(Msg::Done(code, t)) => {
+                    self.out.push(OutLine {
+                        text: finished(t, code),
+                        target: None,
+                    });
+                    self.job = None;
+                    more = false;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    more = false;
+                    break;
+                }
+            }
+            changed = true;
+            if !more {
+                break;
+            }
+        }
+        if changed {
+            self.scroll_to(self.out.len().saturating_sub(1));
+            cx.notify();
+        }
+        more
+    }
+
+    /// Kill the running build, if any. True if there was one.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.job.take().is_none() {
+            return false;
+        }
+        self.generation += 1;
+        self.out.push(OutLine {
+            text: "[Cancelled]".into(),
+            target: None,
+        });
+        self.scroll_to(self.out.len().saturating_sub(1));
+        cx.notify();
+        true
+    }
+
+    /// Pick the next (or previous) error line and return where it points.
+    pub fn step_error(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<Target> {
+        let seq = self.out.next_error(self.current, forward)?;
+        self.pick(seq, cx)
+    }
+
+    fn pick(&mut self, seq: u64, cx: &mut Context<Self>) -> Option<Target> {
+        let i = self.out.index_of(seq)?;
+        self.current = Some(seq);
+        self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        cx.notify();
+        self.out.get(i)?.target.clone()
+    }
+
+    fn scroll_to(&self, i: usize) {
+        self.scroll.scroll_to_item(i, ScrollStrategy::Bottom);
+    }
+}
+
+impl Render for BuildPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = crate::settings::get(cx);
+        let (font, lh) = (s.font_family.clone(), s.line_height);
+        let current = self.current.and_then(|seq| self.out.index_of(seq));
+        div()
+            .id("build-panel")
+            .flex_none()
+            .h(px(lh * PANEL_LINES + 8.))
+            .w_full()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(GUTTER_FG))
+            .bg(themed(|s| s.background, BG))
+            .text_color(themed(|s| s.foreground, TEXT_FG))
+            .font_family(font)
+            .child(
+                uniform_list(
+                    "build-output",
+                    self.out.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|i| {
+                                let line = this.out.get(i)?;
+                                let seq = this.out.seq(i);
+                                let err = line.target.is_some();
+                                Some(
+                                    div()
+                                        .id(("build-line", seq as usize))
+                                        .h(px(lh))
+                                        .px_2()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .when(current == Some(i), |d| {
+                                            d.bg(themed(|s| s.selection, SELECTION))
+                                        })
+                                        .when(err, |d| {
+                                            d.text_color(rgb(ACCENT))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if let Some(t) = this.pick(seq, cx) {
+                                                            cx.emit(BuildEvent::Jump(t));
+                                                        }
+                                                    }),
+                                                )
+                                        })
+                                        .child(line.text.clone()),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.scroll),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +783,10 @@ mod tests {
         assert_eq!(names(&py), ["py -3 $file"]);
         assert_eq!(py[0].steps, [["py", "-3", "$file"]]);
         assert_eq!(py[0].working_dir, "$file_path");
-        assert_eq!(names(&systems_for(Path::new("a.pyw"), None, &user)).len(), 1);
+        assert_eq!(
+            names(&systems_for(Path::new("a.pyw"), None, &user)).len(),
+            1
+        );
         assert_eq!(systems_for(Path::new("a.js"), None, &user)[0].name, "Node");
     }
 
@@ -725,10 +949,7 @@ mod tests {
     #[test]
     fn start_stops_at_a_failing_step_and_reports_a_missing_program() {
         let cwd = std::env::temp_dir();
-        let (_job, rx) = start(
-            vec![shell("exit 2"), shell("echo never")],
-            cwd.clone(),
-        );
+        let (_job, rx) = start(vec![shell("exit 2"), shell("echo never")], cwd.clone());
         assert_eq!(collect(rx), (vec![], Some(2)));
         let (_job, rx) = start(vec![vec!["kiln-no-such-program".into()]], cwd);
         let (lines, code) = collect(rx);
