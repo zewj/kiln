@@ -220,6 +220,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-t", Transpose, c),
         K::new("ctrl-shift-space", ExpandSelectionToScope, c),
         K::new("ctrl-k ctrl-v", PasteFromHistory, c),
+        K::new("ctrl-shift-v", crate::reindent::PasteAndIndent, c),
         K::new("ctrl-f2", ToggleBookmark, c),
         K::new("f2", NextBookmark, c),
         K::new("shift-f2", PrevBookmark, c),
@@ -2328,6 +2329,11 @@ impl Render for Editor {
             .on_action(
                 cx.listener(|this, _: &crate::reindent::ReindentLines, _, cx| {
                     crate::reindent::run(this, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::reindent::PasteAndIndent, _, cx| {
+                    crate::reindent::paste(this, cx)
                 }),
             )
             .on_action(cx.listener(|this, _: &crate::tags::CloseTag, _, cx| {

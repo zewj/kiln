@@ -792,6 +792,33 @@ impl Buffer {
         }
     }
 
+    /// Replace one range per selection (ascending, disjoint) as one undo step, leaving a caret
+    /// after each insertion. Undo brings back the selections from before.
+    pub fn replace_each(&mut self, edits: Vec<(Range<usize>, String)>) {
+        let Some(first) = edits.first() else { return };
+        debug_assert_eq!(edits.len(), self.all().len());
+        let (before, n) = (self.state(), self.undo.len());
+        let at = |r: &Range<usize>| Selection {
+            anchor: r.start,
+            head: r.end,
+        };
+        let pi = self.primary_index(&self.all());
+        (self.sel, self.extra) = (
+            at(&first.0),
+            edits[1..].iter().map(|(r, _)| at(r)).collect(),
+        );
+        // `edit` takes the primary from `sel`'s place in the sorted list.
+        if pi > 0 {
+            self.extra.insert(0, self.sel);
+            self.sel = self.extra.remove(pi);
+        }
+        self.goals.clear();
+        self.edit(edits);
+        if self.undo.len() > n {
+            self.undo.last_mut().unwrap().before = before;
+        }
+    }
+
     pub fn insert(&mut self, text: &str) {
         let parts = self
             .all()

@@ -210,6 +210,7 @@ pub fn menus(d: &Data) -> Vec<Menu> {
         run("Copy", Copy),
         run("Cut", Cut),
         run("Paste", Paste),
+        run("Paste and Indent", crate::reindent::PasteAndIndent),
         run("Paste from History", PasteFromHistory),
         sep(),
         sub(
