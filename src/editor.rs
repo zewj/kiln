@@ -579,6 +579,10 @@ pub struct Editor {
     tab: usize,
     /// The mouse is over the gutter: show the fold arrows.
     gutter_hover: bool,
+    /// The last frame's top line and how many of its rows were scrolled past.
+    top: (usize, f32),
+    /// A top line from a session, to scroll to once a frame knows the layout.
+    pending_top: Option<(usize, f32)>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -655,6 +659,8 @@ impl Editor {
             folds: FoldSet::default(),
             tab: 4,
             gutter_hover: false,
+            top: (0, 0.),
+            pending_top: None,
         };
         ed.index_words(false, cx);
         ed
@@ -1079,6 +1085,43 @@ impl Editor {
         self.hscroll.set_y(view.scroll_x);
         self.autoscroll = None;
         self.marked = None;
+        cx.notify();
+    }
+
+    /// Header lines of the folds, for the session.
+    pub(crate) fn fold_headers(&self) -> Vec<usize> {
+        self.folds.folds().iter().map(|f| f.start).collect()
+    }
+
+    /// Toggle Word Wrap's choice, None if it follows the setting.
+    pub(crate) fn wrap_choice(&self) -> Option<bool> {
+        self.wrap_on
+    }
+
+    /// The top line and the rows of it scrolled past, for the session; a restored tab not
+    /// drawn yet gives back what it was restored with.
+    pub(crate) fn top_line(&self) -> (usize, f32) {
+        self.pending_top.unwrap_or(self.top)
+    }
+
+    /// Put back a session's folds (by header, dropping any whose region is gone), wrap
+    /// choice and top line (scrolled to on the first frame).
+    pub(crate) fn restore_layout(
+        &mut self,
+        headers: &[usize],
+        wrap: Option<bool>,
+        top: Option<(usize, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wrap_on = wrap;
+        self.pending_top = top;
+        let (b, tab) = (&self.buffer, crate::settings::get(cx).tab_size);
+        self.tab = tab;
+        self.folds.set_lines(b.len_lines());
+        let regions = headers
+            .iter()
+            .filter_map(|&h| (h < b.len_lines()).then(|| region(b, tab, h)).flatten());
+        self.folds.add_all(regions);
         cx.notify();
     }
 
@@ -2146,6 +2189,12 @@ impl Element for TextArea {
                     ed.hscroll.set_y(0.);
                 }
             }
+            if let Some((line, into)) = ed.pending_top.take() {
+                let line = line.min(ed.buffer.len_lines() - 1);
+                let rows = (ed.wrap.as_mut()).map_or(1, |w| w.wrap(&ed.buffer, line).rows());
+                let y = ed.y_for_row((line, 0), into.min(rows as f32) * lh_f, lh_f);
+                ed.scroll.set_y(y);
+            }
             let total_rows = ed.total_rows();
             let max = lh_f * total_rows.saturating_sub(1) as f32;
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
@@ -2184,6 +2233,10 @@ impl Element for TextArea {
                     .map(|l| (l, 0, None))
                     .collect(),
             };
+            if let Some(&(line, r, _)) = rows.first() {
+                let into = (ed.scroll.y / lh_f - first_row as f32).clamp(0., 1.);
+                ed.top = (line, r as f32 + into);
+            }
             // The lines in view, ascending; folds can leave gaps between them.
             let mut shown: Vec<usize> = rows.iter().map(|r| r.0).collect();
             shown.dedup();

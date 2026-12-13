@@ -434,6 +434,9 @@ impl Workspace {
                     crlf: b.crlf,
                     mtime: b.disk_mtime,
                     syntax: ed.forced_syntax().map(String::from),
+                    folds: ed.fold_headers(),
+                    wrap: ed.wrap_choice(),
+                    top: Some(ed.top_line()),
                 });
             }
             out
@@ -2442,6 +2445,7 @@ fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
     Some(cx.new(|cx| {
         let mut ed = Editor::with_buffer(buffer, cx);
         ed.restore_view(&view, cx);
+        ed.restore_layout(&t.folds, t.wrap, t.top, cx);
         // A syntax no longer installed falls back to the one the path picks.
         if let Some(name) = &t.syntax {
             ed.set_syntax(name, cx);
