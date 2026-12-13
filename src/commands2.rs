@@ -13,6 +13,15 @@ actions!(
         ConvertToCamelCase,
         ConvertToPascalCase,
         ConvertToKebabCase,
+        ConvertToUpperSnakeCase,
+        Rot13,
+        Arithmetic,
+        SetMark,
+        SelectToMark,
+        DeleteToMark,
+        SwapWithMark,
+        ClearMark,
+        ShowScopeName,
         SortLinesCaseInsensitive,
         PermuteLinesReverse,
         PermuteLinesUnique,
@@ -157,6 +166,164 @@ pub fn pascal_case(s: &str) -> String {
     recase(s, "", |_, w| capitalised(w))
 }
 
+pub fn upper_snake_case(s: &str) -> String {
+    recase(s, "_", |_, w| w.to_uppercase())
+}
+
+/// Rot13: ASCII letters 13 places on, everything else as is.
+pub fn rot13(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a'..='z' => ((c as u8 - b'a' + 13) % 26 + b'a') as char,
+            'A'..='Z' => ((c as u8 - b'A' + 13) % 26 + b'A') as char,
+            _ => c,
+        })
+        .collect()
+}
+
+// ---- Arithmetic ----
+
+#[derive(Clone, Copy)]
+enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    fn float(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(f) => f,
+        }
+    }
+}
+
+/// A recursive-descent parser over `+ - * / %`, parentheses, ints and floats.
+struct Calc<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl Calc<'_> {
+    /// Deepest nesting of parentheses and signs, so no input can overflow the stack.
+    const MAX_DEPTH: usize = 200;
+
+    fn peek(&mut self) -> Option<u8> {
+        while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+        self.s.get(self.i).copied()
+    }
+
+    fn expr(&mut self) -> Option<Num> {
+        let mut v = self.term()?;
+        while let Some(op @ (b'+' | b'-')) = self.peek() {
+            self.i += 1;
+            v = apply(op, v, self.term()?)?;
+        }
+        Some(v)
+    }
+
+    fn term(&mut self) -> Option<Num> {
+        let mut v = self.unary()?;
+        while let Some(op @ (b'*' | b'/' | b'%')) = self.peek() {
+            self.i += 1;
+            v = apply(op, v, self.unary()?)?;
+        }
+        Some(v)
+    }
+
+    fn unary(&mut self) -> Option<Num> {
+        self.depth += 1;
+        if self.depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let v = match self.peek()? {
+            b'+' => {
+                self.i += 1;
+                self.unary()
+            }
+            b'-' => {
+                self.i += 1;
+                match self.unary()? {
+                    Num::Int(i) => i.checked_neg().map(Num::Int),
+                    Num::Float(f) => Some(Num::Float(-f)),
+                }
+            }
+            b'(' => {
+                self.i += 1;
+                let v = self.expr()?;
+                if self.peek()? != b')' {
+                    return None;
+                }
+                self.i += 1;
+                Some(v)
+            }
+            _ => {
+                let start = self.i;
+                while self
+                    .s
+                    .get(self.i)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+                {
+                    self.i += 1;
+                }
+                let t = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+                if t.contains('.') {
+                    t.parse().ok().map(Num::Float)
+                } else {
+                    t.parse().ok().map(Num::Int)
+                }
+            }
+        };
+        self.depth -= 1;
+        v
+    }
+}
+
+fn apply(op: u8, a: Num, b: Num) -> Option<Num> {
+    if let (Num::Int(x), Num::Int(y)) = (a, b) {
+        return match op {
+            b'+' => x.checked_add(y).map(Num::Int),
+            b'-' => x.checked_sub(y).map(Num::Int),
+            b'*' => x.checked_mul(y).map(Num::Int),
+            b'%' => x.checked_rem(y).map(Num::Int),
+            _ if y != 0 && x.checked_rem(y) == Some(0) => x.checked_div(y).map(Num::Int),
+            _ => (y != 0).then(|| Num::Float(x as f64 / y as f64)),
+        };
+    }
+    let (x, y) = (a.float(), b.float());
+    let v = match op {
+        b'+' => x + y,
+        b'-' => x - y,
+        b'*' => x * y,
+        _ if y == 0. => return None,
+        b'/' => x / y,
+        _ => x % y,
+    };
+    v.is_finite().then_some(Num::Float(v))
+}
+
+/// Arithmetic: the value of `s` as an expression, or None if it isn't one.
+pub fn arithmetic(s: &str) -> Option<String> {
+    let mut p = Calc {
+        s: s.as_bytes(),
+        i: 0,
+        depth: 0,
+    };
+    let v = p.expr()?;
+    if p.peek().is_some() {
+        return None;
+    }
+    Some(match v {
+        Num::Int(i) => i.to_string(),
+        // A whole float prints as an int: 1.5*2 is 3.
+        Num::Float(f) if f.fract() == 0. && f.abs() < 1e15 => (f as i64).to_string(),
+        Num::Float(f) => f.to_string(),
+    })
+}
+
 // ---- Permute Lines / Selections ----
 
 /// Drop repeats, keeping each first occurrence where it is.
@@ -275,6 +442,20 @@ pub fn bookmark_dot(left: Pixels, y: Pixels, lh: Pixels) -> PaintQuad {
         c,
         px(0.),
         c,
+        BorderStyle::Solid,
+    )
+}
+
+/// The mark's gutter marker: a ring where a bookmark has a dot.
+pub fn mark_ring(left: Pixels, y: Pixels, lh: Pixels) -> PaintQuad {
+    let d = lh * 0.4;
+    let at = point(left + px(4.), y + (lh - d) / 2.);
+    gpui::quad(
+        Bounds::new(at, size(d, d)),
+        d / 2.,
+        gpui::transparent_black(),
+        px(1.),
+        rgb(crate::editor::ACCENT),
         BorderStyle::Solid,
     )
 }
@@ -823,6 +1004,147 @@ mod tests {
     #[test]
     fn preview_is_one_trimmed_line() {
         assert_eq!(super::preview("  fn a() {\n  b\n}\n"), "fn a() { ⏎ b ⏎ }");
+    }
+
+    #[test]
+    fn select_to_mark_covers_each_caret_and_its_mark() {
+        let mut b = buf("abcdefghij", &[s(2, 2), s(6, 6)]);
+        b.select_to_mark();
+        assert_eq!(b.selections(), vec![s(2, 2), s(6, 6)], "no mark: no change");
+        b.set_mark();
+        assert_eq!(b.mark(), vec![s(2, 2), s(6, 6)]);
+        assert!(b.marked_line(0) && !b.marked_line(1));
+        b.select_ranges(&[4..4, 9..9]);
+        b.select_to_mark();
+        // As Sublime's Region.cover: an empty or reversed selection ends at the start.
+        assert_eq!(b.selections(), vec![s(4, 2), s(9, 6)]);
+        // More selections than marks: the extra ones stay.
+        b.select_ranges(&[0..0, 5..5, 8..8]);
+        b.clear_mark();
+        b.set_selection(s(7, 7));
+        b.set_mark();
+        b.select_ranges(&[1..1, 9..9]);
+        b.select_to_mark();
+        assert_eq!(b.selections(), vec![s(7, 1), s(9, 9)]);
+    }
+
+    #[test]
+    fn delete_to_mark_removes_text_between_caret_and_mark_in_one_undo() {
+        let mut b = buf("hello world", &[s(2, 2)]);
+        b.set_mark();
+        b.set_selection(s(8, 8));
+        b.delete_to_mark();
+        assert_eq!(b.text(), "herld");
+        assert_eq!(b.selections(), vec![s(2, 2)]);
+        b.undo();
+        assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn swap_with_mark_exchanges_selections_and_mark() {
+        let mut b = buf("abcdefgh", &[s(1, 3)]);
+        b.swap_with_mark();
+        // No mark yet: as Sublime, it is set and the selections stay.
+        assert_eq!(b.selections(), vec![s(1, 3)]);
+        assert_eq!(b.mark(), vec![s(1, 3)]);
+        b.set_selection(s(6, 6));
+        b.swap_with_mark();
+        assert_eq!(b.selections(), vec![s(1, 3)]);
+        assert_eq!(b.mark(), vec![s(6, 6)]);
+        b.clear_mark();
+        assert!(b.mark().is_empty());
+    }
+
+    #[test]
+    fn mark_moves_with_edits_undo_and_redo_without_bookmarks() {
+        let mut b = buf("abc\ndef", &[s(5, 5)]);
+        b.set_mark();
+        b.set_selection(s(0, 0));
+        b.type_text("xy");
+        assert_eq!(b.mark(), vec![s(7, 7)]);
+        b.undo();
+        assert_eq!(b.mark(), vec![s(5, 5)]);
+        b.redo();
+        assert_eq!(b.mark(), vec![s(7, 7)]);
+        // Deleting text over the mark clamps it to the deletion point.
+        b.set_selection(s(5, 9));
+        b.insert("");
+        assert_eq!(b.mark(), vec![s(5, 5)]);
+        // An edit after the mark leaves it.
+        b.set_selection(s(2, 3));
+        b.set_mark();
+        b.set_selection(s(5, 5));
+        b.type_text("z");
+        assert_eq!(b.mark(), vec![s(2, 3)]);
+    }
+
+    #[test]
+    fn typing_around_a_mark_jump_is_two_undo_steps() {
+        let mut b = buf("abcdef", &[s(1, 1)]);
+        b.set_mark();
+        b.set_selection(s(4, 4));
+        b.type_text("x");
+        b.swap_with_mark();
+        b.type_text("y");
+        assert_eq!(b.text(), "aybcdxef");
+        b.undo();
+        assert_eq!(b.text(), "abcdxef");
+    }
+
+    #[test]
+    fn rot13_maps_non_empty_selections_only() {
+        assert_eq!(super::rot13("Hello, World! 123"), "Uryyb, Jbeyq! 123");
+        let mut b = buf("abc nop", &[s(0, 3), s(5, 5)]);
+        b.rot13();
+        assert_eq!(b.text(), "nop nop");
+        assert_eq!(b.selections(), vec![s(0, 3), s(5, 5)]);
+    }
+
+    #[test]
+    fn arithmetic_evaluates_ints_floats_and_precedence() {
+        use super::arithmetic as a;
+        assert_eq!(a("1+2*3").as_deref(), Some("7"));
+        assert_eq!(a(" (1 + 2) * 3 ").as_deref(), Some("9"));
+        assert_eq!(a("7/2").as_deref(), Some("3.5"));
+        assert_eq!(a("8/2").as_deref(), Some("4"));
+        assert_eq!(a("7 % 3").as_deref(), Some("1"));
+        assert_eq!(a("-2 - -3").as_deref(), Some("1"));
+        assert_eq!(a("1.5*2").as_deref(), Some("3"));
+        assert_eq!(a("0.25+1").as_deref(), Some("1.25"));
+        assert_eq!(a("2*(3+(4-1))/3").as_deref(), Some("4"));
+        for bad in [
+            "",
+            "1+",
+            "(1",
+            "1)",
+            "abc",
+            "1/0",
+            "5%0",
+            "1 2",
+            "9223372036854775807+1",
+            "1..2",
+        ] {
+            assert_eq!(a(bad), None, "{bad:?}");
+        }
+        assert_eq!(a(&"(".repeat(10_000)), None);
+    }
+
+    #[test]
+    fn arithmetic_command_replaces_selections_or_leaves_all_on_error() {
+        let mut b = buf("1+1 x 2*3", &[s(0, 3), s(6, 9)]);
+        assert!(b.arithmetic());
+        assert_eq!(b.text(), "2 x 6");
+        let mut b = buf("1+1 x 2*3", &[s(0, 3), s(4, 5)]);
+        assert!(!b.arithmetic());
+        assert_eq!(b.text(), "1+1 x 2*3");
+    }
+
+    #[test]
+    fn upper_snake_case_splits_words() {
+        assert_eq!(
+            super::upper_snake_case("parseHTTP server-2"),
+            "PARSE_HTTP_SERVER_2"
+        );
     }
 }
 

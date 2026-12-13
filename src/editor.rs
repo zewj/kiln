@@ -228,6 +228,12 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("shift-f2", PrevBookmark, c),
         K::new("ctrl-shift-f2", ClearBookmarks, c),
         K::new("alt-f2", SelectAllBookmarks, c),
+        K::new("ctrl-k ctrl-space", crate::commands2::SetMark, c),
+        K::new("ctrl-k ctrl-a", crate::commands2::SelectToMark, c),
+        K::new("ctrl-k ctrl-w", crate::commands2::DeleteToMark, c),
+        K::new("ctrl-k ctrl-x", crate::commands2::SwapWithMark, c),
+        K::new("ctrl-k ctrl-g", crate::commands2::ClearMark, c),
+        K::new("ctrl-alt-shift-p", crate::commands2::ShowScopeName, c),
         K::new("ctrl-q", ToggleMacroRecording, c),
         K::new("ctrl-shift-q", PlayMacro, c),
         K::new("alt-q", WrapParagraphAtRuler, c),
@@ -2703,6 +2709,11 @@ impl Render for Editor {
                 ConvertToCamelCase => |b| b.convert_case(camel_case),
                 ConvertToPascalCase => |b| b.convert_case(pascal_case),
                 ConvertToKebabCase => |b| b.convert_case(kebab_case),
+                ConvertToUpperSnakeCase => |b| b.convert_case(upper_snake_case),
+                Rot13 => |b| b.rot13(),
+                SetMark => |b| b.set_mark(), SelectToMark => |b| b.select_to_mark(),
+                DeleteToMark => |b| b.delete_to_mark(), SwapWithMark => |b| b.swap_with_mark(),
+                ClearMark => |b| b.clear_mark(),
                 SortLinesCaseInsensitive => |b| b.permute_lines(|v| sort_ci(v)),
                 PermuteLinesReverse => |b| b.permute_lines(|v| v.reverse()),
                 PermuteLinesUnique => |b| b.permute_lines(unique),
@@ -2720,6 +2731,24 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &PrevBookmark, _, cx| {
                 this.jump(cx, |b| b.goto_bookmark(false))
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::commands2::Arithmetic, _, cx| {
+                    let mut ok = true;
+                    this.act(cx, |b| ok = b.arithmetic());
+                    if !ok {
+                        this.status = Some("Arithmetic: not a valid expression".into());
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands2::ShowScopeName, _, cx| {
+                    let at = this.buffer.sel.head;
+                    let scope = this.highlighter.scope_at(&this.buffer, at);
+                    let msg = scope.unwrap_or_else(|| "Scope: still parsing, try again".into());
+                    this.status = Some(msg.into());
+                    cx.notify();
+                }),
+            )
             .on_action(cx.listener(|this, _: &WrapParagraphAtRuler, _, cx| {
                 let width = crate::commands2::wrap_paragraph_width(this.view_prefs(cx));
                 this.act(cx, |b| b.wrap_paragraph(width))
@@ -3476,6 +3505,9 @@ impl Element for TextArea {
                 if b.is_bookmarked(line) {
                     out.bg
                         .push(crate::commands2::bookmark_dot(bounds.left(), y, lh));
+                } else if b.marked_line(line) {
+                    out.bg
+                        .push(crate::commands2::mark_ring(bounds.left(), y, lh));
                 } else if let Some(s) = (ed.lsp.diags.iter())
                     .filter(|d| d.start.0 as usize == line)
                     .map(|d| d.severity)
