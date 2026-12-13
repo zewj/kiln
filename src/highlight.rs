@@ -42,7 +42,7 @@ pub const MAX_LINE_BYTES: usize = 4096;
 pub const MAX_FILE_CHARS: usize = 5_000_000;
 /// Parse time `line_within` may spend per frame: half a 60 Hz frame. Release parses ~21k dense
 /// Rust lines/s (`parse_speed`), so ~170 lines a frame.
-pub const FRAME_TIME: Duration = Duration::from_millis(8);
+pub const FRAME_TIME: Duration = Duration::from_millis(12);
 /// A fresh per-frame budget; `let mut budget = FRAME_BUDGET;` gives each frame its own.
 pub const FRAME_BUDGET: Budget = Budget::new(FRAME_TIME);
 
