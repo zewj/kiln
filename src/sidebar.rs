@@ -1,6 +1,7 @@
 //! File tree side panel.
 
 use crate::editor::ui;
+use crate::git::{self, Mark};
 use crate::project::{Excludes, Roots};
 use crate::tree::FileTree;
 use gpui::{
@@ -9,6 +10,8 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 actions!(sidebar, [SelectNext, SelectPrev, Confirm, Expand, Collapse]);
 
@@ -43,7 +46,15 @@ pub struct Sidebar {
     title: SharedString,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Each root folder that is in a git repository, with its status.
+    git: Vec<(PathBuf, Arc<git::Status>)>,
+    git_sync: git::Sync,
+    /// `show_git_status` as last drawn, to notice it change.
+    git_on: bool,
 }
+
+/// Coalesces a burst of saves and tree changes into one git run.
+const GIT_DELAY: Duration = Duration::from_millis(500);
 
 pub const WIDTH: f32 = 240.;
 const ROW_H: f32 = 22.;
@@ -63,12 +74,81 @@ impl Sidebar {
     pub fn new(root: impl Into<PathBuf>, cx: &mut Context<Self>) -> Self {
         let root = root.into();
         let ex = Excludes::from_settings(crate::settings::get(cx));
-        Self {
+        let mut s = Self {
             title: title(&root),
             tree: FileTree::with_roots(Roots::single(root, ex)),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            git: vec![],
+            git_sync: git::Sync::default(),
+            git_on: crate::settings::get(cx).show_git_status,
+        };
+        s.git_refresh(cx);
+        s
+    }
+
+    /// Re-reads git status off the UI thread, debounced; one git run at a time.
+    pub fn git_refresh(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::get(cx).show_git_status || !self.git_sync.request() {
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GIT_DELAY).await;
+            let Ok(Some((roots, generation))) = this.update(cx, |s, cx| {
+                if !crate::settings::get(cx).show_git_status {
+                    s.git_sync.cancel();
+                    return None;
+                }
+                let roots: Vec<PathBuf> = s.tree.roots().map(Path::to_path_buf).collect();
+                Some((roots, s.git_sync.start()))
+            }) else {
+                return;
+            };
+            let found = cx
+                .background_spawn(async move {
+                    roots
+                        .into_iter()
+                        .filter_map(|r| Some((git::query(&r).map(Arc::new)?, r)))
+                        .map(|(st, r)| (r, st))
+                        .collect()
+                })
+                .await;
+            this.update(cx, |s, cx| {
+                let (fresh, again) = s.git_sync.finish(generation);
+                if fresh {
+                    s.set_git(found, cx);
+                }
+                if again {
+                    s.git_refresh(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Replaces the git status, and the status bar labels with it.
+    fn set_git(&mut self, git: Vec<(PathBuf, Arc<git::Status>)>, cx: &mut Context<Self>) {
+        for (root, _) in &self.git {
+            git::publish(root, None, cx);
+        }
+        for (root, st) in &git {
+            git::publish(root, Some(st.label().into()), cx);
+        }
+        self.git = git;
+        cx.notify();
+        // The status bar is in the editors, which a hidden sidebar's notify doesn't redraw.
+        cx.refresh_windows();
+    }
+
+    /// The git mark for a row's path: no allocation, a few hash lookups.
+    fn git_mark(&self, path: &Path) -> Option<Mark> {
+        if !self.git_on {
+            return None;
+        }
+        self.git
+            .iter()
+            .find_map(|(root, st)| st.mark(path.strip_prefix(root).ok()?))
     }
 
     /// Shows `roots` under the heading `name` (None: the first root's folder name). `keep`:
@@ -93,6 +173,10 @@ impl Sidebar {
             self.tree = FileTree::with_roots(roots);
             self.scroll = UniformListScrollHandle::new();
         }
+        // Maybe other folders: a run already under way is for the old ones. The old marks
+        // stay until the new run, so a settings reload doesn't flicker.
+        self.git_sync.reset();
+        self.git_refresh(cx);
         cx.notify();
     }
 
@@ -118,12 +202,14 @@ impl Sidebar {
     /// Re-reads the tree from disk.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.tree.refresh();
+        self.git_refresh(cx);
         cx.notify();
     }
 
     /// `from` was renamed to `to`: re-reads, keeping its open folders and the selection.
     pub fn renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
         self.tree.renamed(from, to);
+        self.git_refresh(cx);
         self.scroll_to_selected(cx);
     }
 
@@ -135,6 +221,7 @@ impl Sidebar {
             self.tree
                 .select(i.min(self.tree.rows().len().saturating_sub(1)));
         }
+        self.git_refresh(cx);
         self.scroll_to_selected(cx);
     }
 
@@ -181,6 +268,18 @@ impl Render for Sidebar {
         let dim = ui(|u| u.dim);
         let selection = ui(|u| u.selection);
         let hover = ui(|u| u.hover);
+        let git_on = crate::settings::get(cx).show_git_status;
+        if git_on != self.git_on {
+            self.git_on = git_on;
+            if git_on {
+                self.git_refresh(cx);
+            } else {
+                self.git_sync.reset();
+                for (root, _) in self.git.drain(..) {
+                    git::publish(&root, None, cx);
+                }
+            }
+        }
 
         div()
             .key_context("Sidebar")
@@ -240,6 +339,12 @@ impl Render for Sidebar {
                         range
                             .map(|i| {
                                 let row = &this.tree.rows()[i];
+                                let mark = this.git_mark(&row.path);
+                                let dot = match mark {
+                                    Some(Mark::Changed) => Some(dim.opacity(0.7)),
+                                    Some(m) => git::color(m).map(|c| gpui::rgb(c).into()),
+                                    None => None,
+                                };
                                 let chevron = match (row.is_dir, row.expanded) {
                                     (false, _) => " ",
                                     (true, false) => "\u{25B8}",
@@ -287,7 +392,18 @@ impl Render for Sidebar {
                                         })
                                     })
                                     .child(div().w(px(10.)).text_color(dim).child(chevron))
-                                    .child(row.name.clone())
+                                    .when(mark == Some(Mark::Ignored), |d| d.text_color(dim))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(row.name.clone()),
+                                    )
+                                    .when_some(dot, |d, c: gpui::Hsla| {
+                                        let r = if row.is_dir { 5. } else { 7. };
+                                        d.child(div().flex_none().size(px(r)).rounded_full().bg(c))
+                                    })
                             })
                             .collect::<Vec<_>>()
                     }),

@@ -2246,8 +2246,11 @@ impl Render for Editor {
         };
         let (spaces, tab_size) = self.buffer.indent_style(font);
         let server = crate::lsp::status(cx.entity_id(), cx).map_or(String::new(), |s| s + "   ");
+        let branch = (self.buffer.path.as_deref())
+            .and_then(|p| crate::git::label(p, cx))
+            .map_or(String::new(), |b| format!("{b}   "));
         let status_right = format!(
-            "{server}{}   {}   {}: {}   {}",
+            "{branch}{server}{}   {}   {}: {}   {}",
             self.buffer.line_ending_name(),
             self.buffer.encoding.name(),
             if spaces { "Spaces" } else { "Tab Size" },

@@ -18,6 +18,7 @@ mod findbar;
 mod findinfiles;
 mod fold;
 mod fuzzy;
+mod git;
 mod highlight;
 mod index;
 mod jumps;

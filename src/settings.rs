@@ -66,6 +66,8 @@ pub struct Settings {
     pub vintage_use_clipboard: bool,
     /// The menu bar under the title bar; "View: Toggle Menu" flips it per window.
     pub menu_visible: bool,
+    /// Git branch in the status bar and file marks in the sidebar; off spawns no git.
+    pub show_git_status: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -156,6 +158,7 @@ impl Default for Settings {
             vintage_start_in_command_mode: false,
             vintage_use_clipboard: false,
             menu_visible: true,
+            show_git_status: true,
         }
     }
 }
@@ -318,6 +321,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Whether the menu bar is shown when a window opens; "View: Toggle Menu" flips it, and Alt
     // or F10 shows it while it is hidden.
     "menu_visible": true,
+    // The git branch in the status bar, and modified, new, staged and ignored files marked in
+    // the sidebar. false: git is never run.
+    "show_git_status": true,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
