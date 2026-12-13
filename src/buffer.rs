@@ -111,6 +111,10 @@ pub struct Buffer {
     saved_lost: bool,
     /// Lowest line changed since the last `take_edited_line`.
     edited_from: Option<usize>,
+    /// Bumped on every text change.
+    version: u64,
+    /// Selections before each selection-only change, with the `version` they belong to.
+    sel_history: Vec<(Sels, u64)>,
 }
 
 fn is_word(c: char) -> bool {
@@ -544,22 +548,105 @@ impl Buffer {
         self.edit(parts);
     }
 
-    /// Insert a newline at each cursor, carrying over that line's leading whitespace.
+    /// Leading whitespace of `line`.
+    fn indent_of(&self, line: usize) -> String {
+        self.line_text(line)
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect()
+    }
+
+    /// Text Enter puts in place of `r`, and the caret's offset in it: the line's indent,
+    /// one unit more after an opening bracket, and a closer right after it on its own line.
+    fn line_break(&self, r: Range<usize>) -> (String, usize) {
+        let indent = self.indent_of(self.line_of(r.start));
+        let unit = if indent.starts_with('\t') {
+            "\t"
+        } else {
+            "    "
+        };
+        let prev = r.start.checked_sub(1).and_then(|i| self.rope.get_char(i));
+        let next = self.rope.get_char(r.end);
+        let text = match (prev, next) {
+            (Some('('), Some(')')) | (Some('['), Some(']')) | (Some('{'), Some('}')) => {
+                let caret = 1 + indent.chars().count() + unit.len();
+                return (format!("\n{indent}{unit}\n{indent}"), caret);
+            }
+            (Some('(' | '[' | '{'), _) => format!("\n{indent}{unit}"),
+            _ => format!("\n{indent}"),
+        };
+        let n = text.chars().count();
+        (text, n)
+    }
+
+    /// Enter at each cursor, auto-indenting (see `line_break`).
     pub fn newline(&mut self) {
-        let parts = self
-            .all()
-            .into_iter()
-            .map(|s| {
-                let line = self.line_of(s.range().start);
-                let indent: String = self
-                    .line_text(line)
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .collect();
-                (s.range(), format!("\n{indent}"))
+        let all = self.all();
+        let breaks: Vec<_> = all.iter().map(|s| self.line_break(s.range())).collect();
+        let parts: Vec<_> = all
+            .iter()
+            .zip(&breaks)
+            .map(|(s, (t, _))| (s.range(), t.clone()))
+            .collect();
+        let sels = all
+            .iter()
+            .zip(&breaks)
+            .map(|(s, (_, off))| Selection::caret(shift(&parts, s.range().start, false) + off))
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+Enter / Ctrl+Shift+Enter: open a line below / above each cursor's line,
+    /// with that line's indent (below also indents after an opening bracket).
+    fn insert_line(&mut self, below: bool) {
+        let all = self.all();
+        let mut lines: Vec<usize> = all.iter().map(|s| self.line_of(s.head)).collect();
+        lines.dedup();
+        let parts: Vec<(Range<usize>, String, usize)> = lines
+            .iter()
+            .map(|&l| {
+                if below {
+                    let end = self.line_end(l);
+                    let (t, off) = self.line_break(end..end);
+                    (end..end, t, off)
+                } else {
+                    let indent = self.indent_of(l);
+                    let n = indent.chars().count();
+                    let start = self.line_start(l);
+                    (start..start, indent + "\n", n)
+                }
             })
             .collect();
-        self.edit(parts);
+        let sels = all
+            .iter()
+            .map(|s| {
+                let k = lines.binary_search(&self.line_of(s.head)).unwrap();
+                let (r, _, off) = &parts[k];
+                Selection::caret(
+                    r.start
+                        + off
+                        + parts[..k]
+                            .iter()
+                            .map(|p| p.1.chars().count())
+                            .sum::<usize>(),
+                )
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(
+            parts.into_iter().map(|(r, t, _)| (r, t)).collect(),
+            sels,
+            pi,
+        );
+    }
+
+    pub fn insert_line_after(&mut self) {
+        self.insert_line(true);
+    }
+
+    pub fn insert_line_before(&mut self) {
+        self.insert_line(false);
     }
 
     /// Cut: with only carets, cut their whole lines. Returns the copied text.
@@ -663,7 +750,36 @@ impl Buffer {
         self.after_history();
     }
 
+    /// Run `f`; if it changed only the selections, remember the old ones for `soft_undo`.
+    pub fn tracked(&mut self, f: impl FnOnce(&mut Self)) {
+        let (before, version) = (self.state(), self.version);
+        f(self);
+        if self.version == version && self.state() != before {
+            if self.sel_history.len() == 100 {
+                self.sel_history.remove(0);
+            }
+            self.sel_history.push((before, version));
+        }
+    }
+
+    /// Ctrl+U: put back the selections from before the last tracked change;
+    /// once an edit is newer than those, undo the edit instead.
+    pub fn soft_undo(&mut self) {
+        match self.sel_history.pop() {
+            Some((sels, v)) if v == self.version => {
+                (self.sel, self.extra) = sels;
+                self.goals.clear();
+                self.can_merge = false;
+            }
+            _ => {
+                self.sel_history.clear();
+                self.undo();
+            }
+        }
+    }
+
     fn mark_edited(&mut self, char_idx: usize) {
+        self.version += 1;
         let line = self.line_of(char_idx);
         self.edited_from = Some(self.edited_from.map_or(line, |l| l.min(line)));
     }
@@ -1376,6 +1492,263 @@ impl Buffer {
         let pi = self.primary_index(&all);
         self.commit(parts, sels, pi);
     }
+
+    /// Delete `f(selection)` at every selection, clipped so that neighbouring
+    /// cursors' ranges never overlap. `f` must return a range holding the selection.
+    fn delete_each(&mut self, f: impl Fn(&Self, Selection) -> Range<usize>) {
+        let all = self.all();
+        let parts = (0..all.len())
+            .map(|i| {
+                let lo = if i > 0 { all[i - 1].range().end } else { 0 };
+                let hi = all.get(i + 1).map_or(self.len_chars(), |n| n.range().start);
+                let r = f(self, all[i]);
+                (r.start.max(lo)..r.end.min(hi), String::new())
+            })
+            .collect();
+        self.edit(parts);
+    }
+
+    /// Ctrl+Backspace: delete the selection, or back to the previous word start.
+    pub fn delete_word_left(&mut self) {
+        self.delete_each(|b, s| {
+            if s.is_empty() {
+                b.word_left_of(s.head)..s.head
+            } else {
+                s.range()
+            }
+        });
+    }
+
+    /// Ctrl+Delete: delete the selection, or on to the next word end.
+    pub fn delete_word_right(&mut self) {
+        self.delete_each(|b, s| {
+            if s.is_empty() {
+                s.head..b.word_right_of(s.head)
+            } else {
+                s.range()
+            }
+        });
+    }
+
+    /// Ctrl+K Ctrl+K: delete to the line end; a caret already there eats the newline.
+    pub fn delete_to_line_end(&mut self) {
+        self.delete_each(|b, s| {
+            let r = s.range();
+            let end = b.line_end(b.line_of(r.end));
+            if s.is_empty() && r.end == end {
+                r.start..(end + 1).min(b.len_chars())
+            } else {
+                r.start..end.max(r.end)
+            }
+        });
+    }
+
+    /// Ctrl+K Ctrl+Backspace: delete from the line start to the selection's end.
+    pub fn delete_to_line_start(&mut self) {
+        self.delete_each(|b, s| {
+            let r = s.range();
+            b.line_start(b.line_of(r.start))..r.end
+        });
+    }
+
+    /// Map the text of every selection (or the word at a caret) through `f`,
+    /// keeping each selection over its new text. Unchanged text is left alone.
+    fn map_text(&mut self, f: impl Fn(&str) -> String) {
+        let all = self.all();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for s in &all {
+            let r = if s.is_empty() {
+                self.word_range(s.head)
+            } else {
+                s.range()
+            };
+            match ranges.last_mut() {
+                Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+                _ if r.is_empty() => {}
+                _ => ranges.push(r),
+            }
+        }
+        let parts: Vec<_> = ranges
+            .into_iter()
+            .map(|r| {
+                let t = f(&self.slice(r.clone()));
+                (r, t)
+            })
+            .filter(|(r, t)| self.slice(r.clone()) != *t)
+            .collect();
+        // A position inside a changed part keeps its offset, clamped; its end stays the end.
+        let map = |p: usize| {
+            for (r, t) in &parts {
+                if r.contains(&p) || p == r.end {
+                    let (start, n) = (shift(&parts, r.start, false), t.chars().count());
+                    return start + if p == r.end { n } else { (p - r.start).min(n) };
+                }
+            }
+            shift(&parts, p, false)
+        };
+        let sels = all
+            .iter()
+            .map(|s| Selection {
+                anchor: map(s.anchor),
+                head: map(s.head),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+K Ctrl+U.
+    pub fn upper_case(&mut self) {
+        self.map_text(str::to_uppercase);
+    }
+
+    /// Ctrl+K Ctrl+L.
+    pub fn lower_case(&mut self) {
+        self.map_text(str::to_lowercase);
+    }
+
+    /// F9: sort the lines each selection covers (case-sensitive), or the whole
+    /// buffer when nothing is selected.
+    pub fn sort_lines(&mut self) {
+        let all = self.all();
+        let blocks = if all.iter().all(|s| s.is_empty()) {
+            let n = self.len_lines();
+            // A trailing newline leaves an empty last line that would sort to the top.
+            let last = if n > 1 && self.line_text(n - 1).is_empty() {
+                n - 2
+            } else {
+                n - 1
+            };
+            vec![(0, last)]
+        } else {
+            self.line_blocks(&all).0
+        };
+        let parts: Vec<_> = blocks
+            .into_iter()
+            .filter_map(|(f, l)| {
+                let r = self.line_start(f)..self.line_end(l);
+                let old = self.slice(r.clone());
+                let mut lines: Vec<&str> = old.split('\n').collect();
+                lines.sort();
+                let new = lines.join("\n");
+                (new != old).then_some((r, new))
+            })
+            .collect();
+        // Every block keeps its length, so the selections stay where they are.
+        let pi = self.primary_index(&all);
+        self.commit(parts, all, pi);
+    }
+
+    /// Ctrl+M: jump to the bracket matching the one at the caret, else to the
+    /// closer of the enclosing pair.
+    pub fn goto_bracket(&mut self) {
+        use crate::brackets::{enclosing, matching};
+        self.map(|b, s| {
+            let to = matching(&b.rope, s.head)
+                .map(|(_, m)| m)
+                .or_else(|| enclosing(&b.rope, s.head..s.head).map(|(_, c)| c));
+            to.map_or(s, Selection::caret)
+        });
+    }
+
+    /// Ctrl+Shift+M: select inside the enclosing brackets; if that is already
+    /// selected, take the brackets too.
+    pub fn select_brackets(&mut self) {
+        self.map(|b, s| {
+            let r = s.range();
+            match crate::brackets::enclosing(&b.rope, r.clone()) {
+                Some((o, c)) if r == (o + 1..c) => Selection {
+                    anchor: o,
+                    head: c + 1,
+                },
+                Some((o, c)) => Selection {
+                    anchor: o + 1,
+                    head: c,
+                },
+                None => s,
+            }
+        });
+    }
+
+    /// Ctrl+Shift+J: select the lines around each selection's first line that are
+    /// indented at least as deep, blank lines inside the block included.
+    pub fn expand_to_indent(&mut self) {
+        let depth = |b: &Self, l: usize| -> Option<usize> {
+            let t = b.line_text(l);
+            (!t.trim().is_empty()).then(|| {
+                t.chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum()
+            })
+        };
+        self.map(|b, s| {
+            let line = b.line_of(s.range().start);
+            let level = depth(b, line).unwrap_or(0);
+            let inside = |l: usize| depth(b, l).is_none_or(|d| d >= level);
+            let (mut f, mut l) = (line, line);
+            while f > 0 && inside(f - 1) {
+                f -= 1;
+            }
+            while l + 1 < b.len_lines() && inside(l + 1) {
+                l += 1;
+            }
+            while f < line && depth(b, f).is_none() {
+                f += 1;
+            }
+            while l > line && depth(b, l).is_none() {
+                l -= 1;
+            }
+            Selection {
+                anchor: b.line_start(f),
+                head: b.line_end(l),
+            }
+        });
+    }
+
+    /// Alt+F3: select every match of the primary selection, or of the word at the caret.
+    pub fn select_all_occurrences(&mut self) {
+        let r = if self.sel.is_empty() {
+            self.word_range(self.sel.head)
+        } else {
+            self.sel.range()
+        };
+        if r.is_empty() {
+            return;
+        }
+        let needle = self.slice(r.clone());
+        let n = needle.chars().count();
+        let hay = self.rope.to_string();
+        let v: Vec<Selection> = hay
+            .match_indices(&needle)
+            .map(|(i, _)| {
+                let at = self.rope.byte_to_char(i);
+                Selection {
+                    anchor: at,
+                    head: at + n,
+                }
+            })
+            .collect();
+        let pi = v.iter().position(|s| s.anchor == r.start).unwrap_or(0);
+        self.goals.clear();
+        self.set_all(v, pi);
+        self.can_merge = false;
+    }
+
+    /// Ctrl+K Ctrl+D: like Ctrl+D, but the primary selection is dropped once the
+    /// next match is added, so the primary moves on.
+    pub fn skip_occurrence(&mut self) {
+        let old = self.sel;
+        let n = self.extra.len();
+        self.add_next_occurrence();
+        if old.is_empty() || self.extra.len() == n {
+            return;
+        }
+        let mut v = self.all();
+        v.retain(|s| *s != old);
+        let pi = self.primary_index(&v);
+        self.set_all(v, pi);
+    }
 }
 
 #[cfg(test)]
@@ -1538,9 +1911,9 @@ mod tests {
 
     #[test]
     fn newline_keeps_indent() {
-        let mut b = buf("    fn x() {", 12);
+        let mut b = buf("    fn x();", 11);
         b.newline();
-        assert_eq!(b.text(), "    fn x() {\n    ");
+        assert_eq!(b.text(), "    fn x();\n    ");
     }
 
     #[test]
@@ -2474,5 +2847,213 @@ mod tests {
         assert_eq!(b.goto_target(1, None), 7);
         assert_eq!(b.goto_target(2, None), 11);
         assert_eq!(b.goto_target(3, None), 12);
+    }
+
+    #[test]
+    fn delete_word_left_and_right() {
+        let b = one_step(buf("foo bar.baz", 7), Buffer::delete_word_left);
+        assert_eq!((b.text(), b.sel), ("foo .baz".into(), c(4)));
+        let b = one_step(buf("foo bar.baz", 4), Buffer::delete_word_right);
+        assert_eq!(b.text(), "foo .baz");
+        let b = one_step(multi("foo bar", &[s(1, 2)], 1), Buffer::delete_word_left);
+        assert_eq!(b.text(), "fo bar");
+        no_op(buf("ab", 0), Buffer::delete_word_left);
+        no_op(buf("ab", 2), Buffer::delete_word_right);
+    }
+
+    #[test]
+    fn delete_word_with_two_cursors_in_one_word() {
+        let b = one_step(multi("abc def", &[c(2), c(3)], 3), Buffer::delete_word_left);
+        assert_eq!((b.text(), b.selections()), (" def".into(), vec![c(0)]));
+        let b = one_step(
+            multi("abc def", &[c(0), c(1)], 0),
+            Buffer::delete_word_right,
+        );
+        assert_eq!(b.text(), " def");
+    }
+
+    #[test]
+    fn delete_to_line_end_and_start() {
+        let b = one_step(buf("abc\ndef", 1), Buffer::delete_to_line_end);
+        assert_eq!(b.text(), "a\ndef");
+        // At the line end it eats the newline.
+        let b = one_step(buf("abc\ndef", 3), Buffer::delete_to_line_end);
+        assert_eq!(b.text(), "abcdef");
+        let b = one_step(buf("abc\ndef", 6), Buffer::delete_to_line_start);
+        assert_eq!((b.text(), b.sel), ("abc\nf".into(), c(4)));
+        no_op(buf("abc\ndef", 4), Buffer::delete_to_line_start);
+        no_op(buf("abc", 3), Buffer::delete_to_line_end);
+        let b = one_step(
+            multi("ab\ncd", &[c(1), c(4)], 1),
+            Buffer::delete_to_line_end,
+        );
+        assert_eq!(b.text(), "a\nc");
+    }
+
+    #[test]
+    fn insert_line_after_and_before_keep_indent() {
+        let b = one_step(buf("  ab\ncd", 3), Buffer::insert_line_after);
+        assert_eq!((b.text(), b.sel), ("  ab\n  \ncd".into(), c(7)));
+        let b = one_step(buf("  ab\ncd", 3), Buffer::insert_line_before);
+        assert_eq!((b.text(), b.sel), ("  \n  ab\ncd".into(), c(2)));
+        // Two cursors on one line add one line.
+        let b = one_step(
+            multi("ab\ncd", &[c(0), c(1), c(4)], 0),
+            Buffer::insert_line_after,
+        );
+        assert_eq!(
+            (b.text(), b.selections()),
+            ("ab\n\ncd\n".into(), vec![c(3), c(7)])
+        );
+    }
+
+    #[test]
+    fn newline_indents_after_open_bracket() {
+        let b = one_step(buf("    fn x() {", 12), Buffer::newline);
+        assert_eq!(b.text(), "    fn x() {\n        ");
+        let b = one_step(buf("\tf(", 3), Buffer::newline);
+        assert_eq!(b.text(), "\tf(\n\t\t");
+        let b = one_step(buf("(]", 1), Buffer::newline);
+        assert_eq!(b.text(), "(\n    ]");
+    }
+
+    #[test]
+    fn newline_between_brackets_puts_closer_on_own_line() {
+        let b = one_step(buf("  x {}", 5), Buffer::newline);
+        assert_eq!((b.text(), b.sel), ("  x {\n      \n  }".into(), c(12)));
+        let b = one_step(multi("[]\n()", &[c(1), c(4)], 1), Buffer::newline);
+        assert_eq!(b.text(), "[\n    \n]\n(\n    \n)");
+        assert_eq!(heads(&b), vec![6, 15]);
+    }
+
+    #[test]
+    fn upper_and_lower_case_selection_or_word() {
+        let b = one_step(multi("foo bar", &[s(0, 2)], 0), Buffer::upper_case);
+        assert_eq!(
+            (b.text(), b.selections()),
+            ("FOo bar".into(), vec![s(0, 2)])
+        );
+        let b = one_step(multi("foo bar baz", &[c(5), c(10)], 5), Buffer::upper_case);
+        assert_eq!((b.text(), heads(&b)), ("foo BAR BAZ".into(), vec![5, 10]));
+        let b = one_step(buf("ABC", 1), Buffer::lower_case);
+        assert_eq!(b.text(), "abc");
+        no_op(buf("abc", 1), Buffer::lower_case);
+        no_op(buf("a  b", 2), Buffer::upper_case);
+        // A word that grows keeps an end caret at its end.
+        let b = one_step(buf("straße", 6), Buffer::upper_case);
+        assert_eq!((b.text(), b.sel), ("STRASSE".into(), c(7)));
+    }
+
+    #[test]
+    fn sort_lines_selection_or_whole_buffer() {
+        let b = one_step(buf("c\nb\na\n", 0), Buffer::sort_lines);
+        assert_eq!(b.text(), "a\nb\nc\n");
+        let b = one_step(multi("z\nc\nB\na\n", &[s(2, 7)], 2), Buffer::sort_lines);
+        assert_eq!(
+            (b.text(), b.selections()),
+            ("z\nB\na\nc\n".into(), vec![s(2, 7)])
+        );
+        no_op(buf("a\nb", 1), Buffer::sort_lines);
+    }
+
+    #[test]
+    fn goto_bracket_round_trips_and_finds_enclosing() {
+        let mut b = buf("f(a[b])", 1);
+        b.goto_bracket();
+        assert_eq!(b.sel, c(6));
+        b.goto_bracket();
+        assert_eq!(b.sel, c(1));
+        let mut b = buf("f(ab)", 3);
+        b.goto_bracket();
+        assert_eq!(b.sel, c(4));
+        let mut b = multi("(a)(b)", &[c(0), c(3)], 0);
+        b.goto_bracket();
+        assert_eq!(heads(&b), vec![2, 5]);
+        let mut b = buf("ab", 1);
+        b.goto_bracket();
+        assert_eq!(b.sel, c(1));
+    }
+
+    #[test]
+    fn select_brackets_contents_then_with_brackets_then_outer() {
+        let mut b = buf("f(a[bc])", 5);
+        b.select_brackets();
+        assert_eq!(b.sel, s(4, 6));
+        b.select_brackets();
+        assert_eq!(b.sel, s(3, 7));
+        b.select_brackets();
+        assert_eq!(b.sel, s(2, 7));
+        let mut b = buf("ab", 1);
+        b.select_brackets();
+        assert_eq!(b.sel, c(1));
+    }
+
+    #[test]
+    fn expand_to_indent_selects_block() {
+        let text = "fn a() {\n    x;\n\n        y;\n    z;\n}\n";
+        let mut b = buf(text, 12);
+        b.expand_to_indent();
+        assert_eq!(b.selected_text(), "    x;\n\n        y;\n    z;");
+        // Blank lines at the edges are left out.
+        let mut b = buf("a\n\n  b\n\nc", 5);
+        b.expand_to_indent();
+        assert_eq!(b.selected_text(), "  b");
+    }
+
+    #[test]
+    fn select_all_occurrences_of_word_or_selection() {
+        let mut b = buf("ab x ab ab", 1);
+        b.select_all_occurrences();
+        assert_eq!(b.selections(), vec![s(0, 2), s(5, 7), s(8, 10)]);
+        assert_eq!(b.sel, s(0, 2));
+        let mut b = multi("ab x ab ab", &[s(5, 7)], 5);
+        b.select_all_occurrences();
+        assert_eq!((b.selections().len(), b.sel), (3, s(5, 7)));
+        let mut b = buf("a  b", 2);
+        b.select_all_occurrences();
+        assert_eq!(b.selections(), vec![c(2)]);
+    }
+
+    #[test]
+    fn soft_undo_steps_back_through_selection_changes() {
+        let mut b = buf("ab cd\nef", 0);
+        b.tracked(|b| b.word_right(false));
+        b.tracked(|b| b.vertical(1, true));
+        b.tracked(|b| b.vertical(0, true)); // no change, no entry
+        b.soft_undo();
+        assert_eq!(b.sel, c(2));
+        b.soft_undo();
+        assert_eq!(b.sel, c(0));
+        assert_eq!(b.text(), "ab cd\nef");
+    }
+
+    #[test]
+    fn soft_undo_after_an_edit_undoes_the_edit() {
+        let mut b = buf("ab", 0);
+        b.tracked(|b| b.doc_end(false));
+        b.tracked(|b| b.insert("x"));
+        b.soft_undo();
+        assert_eq!((b.text(), b.sel), ("ab".into(), c(2)));
+        // Selection history from before the edit is gone, so this undoes nothing more.
+        b.soft_undo();
+        assert_eq!((b.text(), b.sel), ("ab".into(), c(2)));
+    }
+
+    #[test]
+    fn skip_occurrence_moves_primary_to_next() {
+        let mut b = multi("ab x ab ab", &[s(0, 2)], 0);
+        b.skip_occurrence();
+        assert_eq!((b.selections(), b.sel), (vec![s(5, 7)], s(5, 7)));
+        b.add_next_occurrence();
+        b.skip_occurrence();
+        assert_eq!((b.selections(), b.sel), (vec![s(0, 2), s(5, 7)], s(0, 2)));
+        // No other match: nothing changes.
+        let mut b = multi("ab x", &[s(0, 2)], 0);
+        b.skip_occurrence();
+        assert_eq!(b.selections(), vec![s(0, 2)]);
+        // A caret first selects its word, like Ctrl+D.
+        let mut b = buf("ab x", 1);
+        b.skip_occurrence();
+        assert_eq!(b.sel, s(0, 2));
     }
 }
