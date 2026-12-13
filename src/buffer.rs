@@ -9,6 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A buffer's selections, primary first.
+#[derive(Clone, Debug)]
+pub struct SavedSelections(Vec<Selection>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Selection {
     pub anchor: usize,
@@ -697,6 +701,20 @@ impl Buffer {
             .collect();
         self.goals.clear();
         self.set_all(v, 0);
+        self.can_merge = false;
+    }
+
+    /// Every selection, for putting back later with `restore_selections` (e.g. after a preview).
+    pub fn save_selections(&self) -> SavedSelections {
+        let mut v = vec![self.sel];
+        v.extend_from_slice(&self.extra);
+        SavedSelections(v)
+    }
+
+    /// Put back what `save_selections` returned, clamped to the current text.
+    pub fn restore_selections(&mut self, saved: &SavedSelections) {
+        self.goals.clear();
+        self.set_all(saved.0.clone(), 0);
         self.can_merge = false;
     }
 
@@ -2281,5 +2299,27 @@ mod tests {
         let b = one_step(multi("a\nb\nc", &[c(0), c(1)], 0), Buffer::join_lines);
         assert_eq!(b.text(), "a b\nc");
         assert_eq!(b.selections(), vec![c(0), c(1)]);
+    }
+
+    #[test]
+    fn restore_selections_brings_back_every_cursor_and_the_primary() {
+        let mut b = multi("ab\ncd\nef", &[s(0, 1), c(4), c(7)], 4);
+        let saved = b.save_selections();
+        b.set_selection(c(2));
+        b.restore_selections(&saved);
+        assert_eq!(b.selections(), vec![s(0, 1), c(4), c(7)]);
+        assert_eq!(b.sel, c(4));
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn restore_selections_clamps_to_shorter_text() {
+        let mut b = Buffer::from_str("abcdef");
+        b.set_selection(c(6));
+        let saved = b.save_selections();
+        b.select_all();
+        b.replace(0..6, "ab");
+        b.restore_selections(&saved);
+        assert_eq!(b.selections(), vec![c(2)]);
     }
 }

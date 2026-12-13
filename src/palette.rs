@@ -68,6 +68,25 @@ impl Picker {
     }
 }
 
+/// Goto Line query ("line" or "line:col", 1-based) as a 0-based (line, col), the line clamped to
+/// `total_lines`. Characters other than digits are ignored; `None` without a line number.
+pub fn parse_goto(query: &str, total_lines: usize) -> Option<(usize, usize)> {
+    let (line, col) = query.split_once(':').unwrap_or((query, ""));
+    let line = number(line)?.clamp(1, total_lines.max(1)) - 1;
+    Some((line, number(col).unwrap_or(1).saturating_sub(1)))
+}
+
+/// The digits of `s` as a number, saturating; `None` without digits.
+fn number(s: &str) -> Option<usize> {
+    s.chars().filter_map(|c| c.to_digit(10)).fold(None, |n, d| {
+        Some(
+            n.unwrap_or(0usize)
+                .saturating_mul(10)
+                .saturating_add(d as usize),
+        )
+    })
+}
+
 /// "editor::SaveAs" -> "Save As", for listing actions in the command palette.
 pub fn humanize(name: &str) -> String {
     let mut out = String::new();
@@ -177,5 +196,42 @@ mod tests {
         p.select_next();
         p.select_prev();
         assert_eq!(p.selected(), 0);
+    }
+
+    #[test]
+    fn goto_line_only() {
+        assert_eq!(parse_goto("12", 100), Some((11, 0)));
+        assert_eq!(parse_goto("1", 100), Some((0, 0)));
+    }
+
+    #[test]
+    fn goto_line_and_column() {
+        assert_eq!(parse_goto("12:5", 100), Some((11, 4)));
+        assert_eq!(parse_goto("12:", 100), Some((11, 0)));
+        assert_eq!(parse_goto("3:0", 100), Some((2, 0)));
+    }
+
+    #[test]
+    fn goto_clamps_line() {
+        assert_eq!(parse_goto("0", 100), Some((0, 0)));
+        assert_eq!(parse_goto("500", 100), Some((99, 0)));
+        assert_eq!(
+            parse_goto("999999999999999999999999999999", 7),
+            Some((6, 0))
+        );
+        assert_eq!(parse_goto("5", 0), Some((0, 0)));
+    }
+
+    #[test]
+    fn goto_ignores_non_digits() {
+        assert_eq!(parse_goto("1a2", 100), Some((11, 0)));
+        assert_eq!(parse_goto(" 4 : 2x", 100), Some((3, 1)));
+    }
+
+    #[test]
+    fn goto_without_line_is_none() {
+        assert_eq!(parse_goto("", 100), None);
+        assert_eq!(parse_goto("abc", 100), None);
+        assert_eq!(parse_goto(":5", 100), None);
     }
 }

@@ -1,13 +1,16 @@
 //! The window's root view: owns the open editors, the window title and the pickers.
 
 use crate::buffer::{Buffer, Selection};
-use crate::editor::{ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, themed};
+use crate::editor::{
+    ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
+};
 use crate::files::list_files;
 use crate::findbar::{FindBar, FindEvent};
-use crate::palette::{Picker, humanize};
+use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
 use crate::search::{self, Query};
 use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::symbols::{self, Symbol};
 use crate::tabbar::{TabInfo, tab_bar};
 use crate::tabs::Tabs;
 use gpui::{
@@ -27,6 +30,8 @@ actions!(
     [
         Open,
         GotoAnything,
+        GotoLine,
+        GotoSymbol,
         CommandPalette,
         PickerUp,
         PickerDown,
@@ -72,6 +77,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-o", Open, c),
         K::new("ctrl-p", GotoAnything, c),
         K::new("ctrl-shift-p", CommandPalette, c),
+        K::new("ctrl-g", GotoLine, c),
+        K::new("ctrl-r", GotoSymbol, c),
         K::new("ctrl-k ctrl-b", ToggleSidebar, c),
         K::new("ctrl-n", NewFile, c),
         K::new("ctrl-w", CloseTab, c),
@@ -106,11 +113,30 @@ enum PickerKind {
     Files(PathBuf),
     /// Each action with the text of its key binding.
     Commands(Vec<(Box<dyn Action>, String)>),
+    /// Goto Line in a buffer of this many lines; the query is "line[:col]" and the list is empty.
+    Line(usize),
+    /// Goto Symbol: the symbols of the previewed editor.
+    Symbols(Vec<Symbol>),
 }
 
 struct Palette {
     picker: Picker,
     kind: PickerKind,
+    /// The editor a Line/Symbols picker previews in, and its view from before the picker opened.
+    origin: Option<(Entity<Editor>, ViewState)>,
+    /// Opened as Goto Anything, where a leading '@' or ':' switches to symbols or line.
+    anything: bool,
+}
+
+impl Palette {
+    /// What the query shows in front of the picker's own query.
+    fn prefix(&self) -> &'static str {
+        match (self.anything, &self.kind) {
+            (true, PickerKind::Symbols(_)) => "@",
+            (true, PickerKind::Line(_)) => ":",
+            _ => "",
+        }
+    }
 }
 
 pub struct Workspace {
@@ -645,6 +671,7 @@ impl Workspace {
     }
 
     fn show_palette(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_origin(cx);
         self.palette = Some(palette);
         window.focus(&self.palette_focus, cx);
         cx.notify();
@@ -657,18 +684,17 @@ impl Workspace {
     }
 
     fn goto_anything(&mut self, _: &GotoAnything, window: &mut Window, cx: &mut Context<Self>) {
+        let p = self.files_palette(cx);
+        self.show_palette(p, window, cx);
+    }
+
+    /// Goto Anything's file list, filled in once the folder has been listed.
+    fn files_palette(&mut self, cx: &mut Context<Self>) -> Palette {
         let root = self.root.clone();
         self.files_request += 1;
         let request = self.files_request;
-        self.show_palette(
-            Palette {
-                picker: Picker::new(vec![]),
-                kind: PickerKind::Files(root.clone()),
-            },
-            window,
-            cx,
-        );
-        let files = cx.background_spawn(async move { list_files(&root, 50_000) });
+        let dir = root.clone();
+        let files = cx.background_spawn(async move { list_files(&dir, 50_000) });
         cx.spawn(async move |this, cx| {
             let files = files.await;
             this.update(cx, |this, cx| {
@@ -685,6 +711,97 @@ impl Workspace {
             .ok();
         })
         .detach();
+        Palette {
+            picker: Picker::new(vec![]),
+            kind: PickerKind::Files(root),
+            origin: None,
+            anything: true,
+        }
+    }
+
+    fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
+        // Back to the unpreviewed view first, so it is what Escape returns to.
+        self.restore_origin(cx);
+        let p = self.line_palette(false, cx);
+        self.show_palette(p, window, cx);
+    }
+
+    fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_origin(cx);
+        let p = self.symbol_palette(false, cx);
+        self.show_palette(p, window, cx);
+    }
+
+    fn origin(&self, cx: &Context<Self>) -> (Entity<Editor>, ViewState) {
+        let ed = self.active_editor().clone();
+        let view = ed.read(cx).view_state();
+        (ed, view)
+    }
+
+    fn line_palette(&self, anything: bool, cx: &Context<Self>) -> Palette {
+        Palette {
+            picker: Picker::new(vec![]),
+            kind: PickerKind::Line(self.active_editor().read(cx).buffer().len_lines()),
+            origin: Some(self.origin(cx)),
+            anything,
+        }
+    }
+
+    fn symbol_palette(&self, anything: bool, cx: &Context<Self>) -> Palette {
+        let ed = self.active_editor().read(cx);
+        let ext = ed.path().and_then(Path::extension).unwrap_or_default();
+        let lines = ed
+            .buffer()
+            .rope()
+            .lines()
+            .map(|l| l.to_string())
+            .enumerate();
+        let syms = symbols::symbols(lines, &ext.to_string_lossy());
+        Palette {
+            picker: Picker::new(syms.iter().map(|s| s.name.clone()).collect()),
+            kind: PickerKind::Symbols(syms),
+            origin: Some(self.origin(cx)),
+            anything,
+        }
+    }
+
+    /// Put the previewed editor back as it was before the picker opened.
+    fn restore_origin(&self, cx: &mut Context<Self>) {
+        if let Some((ed, view)) = self.palette.as_ref().and_then(|p| p.origin.as_ref()) {
+            ed.update(cx, |ed, cx| ed.restore_view(view, cx));
+        }
+    }
+
+    /// Move the Line/Symbols picker's editor to the current pick, or back if there is none.
+    fn preview(&self, cx: &mut Context<Self>) {
+        let Some(p) = &self.palette else { return };
+        let Some((ed, _)) = &p.origin else { return };
+        // (line, column); no column means the line's first non-blank.
+        let target = match &p.kind {
+            PickerKind::Line(total) => {
+                parse_goto(p.picker.query(), *total).map(|(l, c)| (l, Some(c)))
+            }
+            PickerKind::Symbols(syms) => p.picker.confirm().map(|i| (syms[i].line, None)),
+            _ => return,
+        };
+        let Some((line, col)) = target else {
+            return self.restore_origin(cx);
+        };
+        ed.update(cx, |ed, cx| {
+            ed.jump(cx, |b| {
+                let line = line.min(b.len_lines() - 1);
+                let start = b.line_start(line);
+                let col = match col {
+                    Some(c) => c.min(b.line_end(line) - start),
+                    None => b
+                        .line_text(line)
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .count(),
+                };
+                b.set_selection(Selection::caret(start + col))
+            })
+        });
     }
 
     fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -705,20 +822,45 @@ impl Workspace {
         let palette = Palette {
             picker: Picker::new(cmds.iter().map(|(a, _)| humanize(a.name())).collect()),
             kind: PickerKind::Commands(cmds),
+            origin: None,
+            anything: false,
         };
         self.show_palette(palette, window, cx);
     }
 
     fn edit_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
-        if let Some(p) = &mut self.palette {
-            let mut q = p.picker.query().to_string();
-            f(&mut q);
-            p.picker.set_query(&q);
-            cx.notify();
+        let Some(p) = &mut self.palette else { return };
+        let mut q = format!("{}{}", p.prefix(), p.picker.query());
+        f(&mut q);
+        let prefix = p.prefix();
+        if p.anything {
+            let want = q.chars().next().filter(|c| matches!(c, '@' | ':'));
+            if want != prefix.chars().next() {
+                return self.switch_anything(want, &q, cx);
+            }
         }
+        p.picker.set_query(&q[prefix.len()..]);
+        self.preview(cx);
+        cx.notify();
+    }
+
+    /// Goto Anything's query gained or lost its '@'/':' prefix: list symbols, line or files.
+    fn switch_anything(&mut self, prefix: Option<char>, q: &str, cx: &mut Context<Self>) {
+        self.restore_origin(cx);
+        let mut p = match prefix {
+            Some('@') => self.symbol_palette(true, cx),
+            Some(_) => self.line_palette(true, cx),
+            None => self.files_palette(cx),
+        };
+        p.picker.set_query(&q[prefix.map_or(0, char::len_utf8)..]);
+        self.palette = Some(p);
+        self.preview(cx);
+        cx.notify();
     }
 
     fn picker_confirm(&mut self, _: &PickerConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        // Line/Symbols: land on the pick even if nothing previewed it yet; then keep it.
+        self.preview(cx);
         let Some(p) = self.palette.take() else { return };
         self.close_palette(window, cx);
         let Some(i) = p.picker.confirm() else { return };
@@ -726,6 +868,7 @@ impl Workspace {
             PickerKind::Files(root) => self.open_path(root.join(p.picker.item(i)), window, cx),
             // Deferred, and sent to the editor that close_palette just focused.
             PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
+            PickerKind::Line(_) | PickerKind::Symbols(_) => {}
         }
     }
 
@@ -756,7 +899,8 @@ impl Workspace {
                     .collect();
                 let key = match &p.kind {
                     PickerKind::Commands(c) => c[*i].1.clone(),
-                    PickerKind::Files(_) => String::new(),
+                    PickerKind::Symbols(s) => (s[*i].line + 1).to_string(),
+                    PickerKind::Files(_) | PickerKind::Line(_) => String::new(),
                 };
                 div()
                     .flex()
@@ -766,10 +910,17 @@ impl Workspace {
                     .child(StyledText::new(text).with_highlights(marks))
                     .child(div().text_color(rgb(GUTTER_FG)).child(key))
             });
-        let query = p.picker.query();
+        let query = format!("{}{}", p.prefix(), p.picker.query());
         let prompt = match p.kind {
             PickerKind::Files(_) => "Go to file",
             PickerKind::Commands(_) => "Run a command",
+            PickerKind::Line(_) => "Go to line",
+            PickerKind::Symbols(_) => "Go to symbol",
+        };
+        let empty = match &p.kind {
+            PickerKind::Line(n) => format!("Line 1-{n}"),
+            PickerKind::Symbols(s) if s.is_empty() => "No symbols".into(),
+            _ => "No matches".into(),
         };
         // Typed text reaches the query through this input handler while the picker has focus.
         let (focus, entity) = (self.palette_focus.clone(), cx.entity());
@@ -795,18 +946,21 @@ impl Workspace {
                         .track_focus(&self.palette_focus)
                         .on_action(cx.listener(Self::picker_confirm))
                         .on_action(cx.listener(|this, _: &PickerClose, window, cx| {
+                            this.restore_origin(cx);
                             this.close_palette(window, cx)
                         }))
                         .on_action(cx.listener(|this, _: &PickerUp, _, cx| {
                             if let Some(p) = &mut this.palette {
                                 p.picker.select_prev();
                             }
+                            this.preview(cx);
                             cx.notify();
                         }))
                         .on_action(cx.listener(|this, _: &PickerDown, _, cx| {
                             if let Some(p) = &mut this.palette {
                                 p.picker.select_next();
                             }
+                            this.preview(cx);
                             cx.notify();
                         }))
                         .on_action(cx.listener(|this, _: &PickerBackspace, _, cx| {
@@ -838,7 +992,7 @@ impl Workspace {
                         )
                         .children(rows)
                         .when(p.picker.matches().is_empty(), |d| {
-                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child("No matches"))
+                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child(empty))
                         }),
                 ),
         )
@@ -868,6 +1022,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::goto_line))
+            .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.show_sidebar = !this.show_sidebar;
                 // Don't leave focus on a sidebar that is no longer drawn.
@@ -988,7 +1144,16 @@ impl EntityInputHandler for Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit_query(cx, |q| q.push_str(text));
+        // Goto Line takes only digits and the ':' before a column.
+        let line = matches!(
+            self.palette.as_ref().map(|p| &p.kind),
+            Some(PickerKind::Line(_))
+        );
+        let text: String = text
+            .chars()
+            .filter(|c| !line || c.is_ascii_digit() || *c == ':')
+            .collect();
+        self.edit_query(cx, |q| q.push_str(&text));
     }
 
     fn replace_and_mark_text_in_range(

@@ -1,6 +1,6 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
-use crate::buffer::{Buffer, Selection};
+use crate::buffer::{Buffer, SavedSelections, Selection};
 use crate::display::{DisplayLine, expand};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::minimap::{Minimap, colored_blocks};
@@ -231,6 +231,12 @@ pub struct Editor {
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
 
+/// Selections and scroll position, to put back after a preview (goto line/symbol).
+pub(crate) struct ViewState {
+    sels: SavedSelections,
+    scroll_y: f32,
+}
+
 impl Editor {
     pub fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut status = None;
@@ -298,6 +304,27 @@ impl Editor {
         self.marked = None;
         self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
+        cx.notify();
+    }
+
+    /// Like `act`, but an off-screen caret is scrolled to mid-view.
+    pub(crate) fn jump(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+        self.act(cx, f);
+        self.autoscroll = Some(Reveal::Center);
+    }
+
+    pub(crate) fn view_state(&self) -> ViewState {
+        ViewState {
+            sels: self.buffer.save_selections(),
+            scroll_y: self.scroll.y,
+        }
+    }
+
+    pub(crate) fn restore_view(&mut self, view: &ViewState, cx: &mut Context<Self>) {
+        self.buffer.restore_selections(&view.sels);
+        self.scroll.set_y(view.scroll_y);
+        self.autoscroll = None;
+        self.marked = None;
         cx.notify();
     }
 
