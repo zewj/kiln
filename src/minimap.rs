@@ -50,16 +50,24 @@ impl Minimap {
         h.clamp(0., self.mini_h.max(0.))
     }
 
+    /// Minimap y of the top line in view at max scroll.
+    fn span(&self) -> f32 {
+        if self.lh > 0. {
+            self.max_scroll() / self.lh * MINI_LH
+        } else {
+            self.total_lines.saturating_sub(1) as f32 * MINI_LH
+        }
+    }
+
     /// How far the thumb top travels from scroll 0 to max scroll.
     fn travel(&self) -> f32 {
-        let lines = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
-        lines.min(self.mini_h - self.thumb_h()).max(0.)
+        self.span().min(self.mini_h - self.thumb_h()).max(0.)
     }
 
     /// How far the minimap content is scrolled up. Chosen so the thumb top (frac * travel)
     /// always equals the minimap y of the top visible line minus this offset.
     pub fn offset(&self, scroll_y: f32) -> f32 {
-        let full = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
+        let full = self.span();
         let room = (self.mini_h - self.thumb_h()).max(0.);
         (self.frac(scroll_y) * (full - room)).max(0.)
     }
@@ -187,6 +195,28 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn without_past_end_the_thumb_follows_the_view_to_the_last_line() {
+        let m = Minimap {
+            past_end: false,
+            ..map(1000)
+        };
+        let max = m.max_scroll();
+        for scroll in [0., max / 3., max] {
+            let (top, h) = m.thumb(scroll);
+            let top_line_y = scroll / LH * MINI_LH;
+            assert!(close(top, top_line_y - m.offset(scroll)), "{scroll}");
+            assert!(
+                close(top + h, top_line_y + h - m.offset(scroll)),
+                "{scroll}"
+            );
+        }
+        // At the end the thumb's bottom is the last line's bottom, at the minimap's bottom.
+        let (top, h) = m.thumb(max);
+        assert!(close(top + h, 1000. * MINI_LH - m.offset(max)));
+        assert!(close(top + h, 400.));
     }
 
     #[test]
