@@ -205,6 +205,8 @@ pub struct Buffer {
     pub prefs: Prefs,
     /// Bookmarked line starts, ascending; `splice` carries them through edits.
     bookmarks: Vec<usize>,
+    /// Sublime's mark (Ctrl+K Ctrl+Space): the selections it was set at; `splice` moves them.
+    mark: Vec<Selection>,
     /// Fewest undo steps held since the last `undo_mark`.
     undo_low: usize,
     /// While `Some`, every splice as `(at, removed chars, inserted chars)`, in the order
@@ -737,19 +739,24 @@ impl Buffer {
         if let Some(log) = &mut self.edit_log {
             log.push((at, n, text.chars().count()));
         }
-        if self.bookmarks.is_empty() {
+        if self.bookmarks.is_empty() && self.mark.is_empty() {
             return;
         }
         let ins = text.chars().count();
-        for i in 0..self.bookmarks.len() {
-            let p = self.bookmarks[i];
-            let p = if p >= at + n {
+        let shift = |p: usize| {
+            if p >= at + n {
                 p + ins - n
             } else if p >= at {
                 p.min(at + ins)
             } else {
                 p
-            };
+            }
+        };
+        for m in &mut self.mark {
+            (m.anchor, m.head) = (shift(m.anchor), shift(m.head));
+        }
+        for i in 0..self.bookmarks.len() {
+            let p = shift(self.bookmarks[i]);
             self.bookmarks[i] = self.rope.line_to_char(self.rope.char_to_line(p));
         }
         self.bookmarks.dedup();
@@ -2723,6 +2730,107 @@ impl Buffer {
             .map(|&p| p..self.line_end(self.line_of(p)))
             .collect();
         self.select_ranges(&ranges);
+    }
+
+    // ---- the mark (Sublime's set_mark and friends); tests in commands2.rs ----
+
+    /// Ctrl+K Ctrl+Space: set the mark at every selection.
+    pub fn set_mark(&mut self) {
+        self.mark = self.all();
+    }
+
+    /// Ctrl+K Ctrl+G: drop the mark.
+    pub fn clear_mark(&mut self) {
+        self.mark.clear();
+    }
+
+    /// The mark's selections, in order.
+    pub fn mark(&self) -> Vec<Selection> {
+        self.mark.clone()
+    }
+
+    /// Whether a mark point lies on `line`.
+    pub fn marked_line(&self, line: usize) -> bool {
+        !self.mark.is_empty() && self.mark.iter().any(|m| self.line_of(m.head) == line)
+    }
+
+    /// Ctrl+K Ctrl+A: extend the i-th selection over the i-th mark, as Sublime's `cover`;
+    /// selections past the mark's count stay.
+    pub fn select_to_mark(&mut self) {
+        if self.mark.is_empty() {
+            return;
+        }
+        let all = self.all();
+        let pi = self.primary_index(&all);
+        let v = all
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match self.mark.get(i) {
+                Some(m) => {
+                    let (lo, hi) = (
+                        s.range().start.min(m.range().start),
+                        s.range().end.max(m.range().end),
+                    );
+                    let (anchor, head) = if s.anchor < s.head {
+                        (lo, hi)
+                    } else {
+                        (hi, lo)
+                    };
+                    Selection { anchor, head }
+                }
+                None => *s,
+            })
+            .collect();
+        self.goals.clear();
+        self.set_all(v, pi);
+    }
+
+    /// Ctrl+K Ctrl+W: delete from each selection to the mark.
+    pub fn delete_to_mark(&mut self) {
+        self.select_to_mark();
+        if self.all().iter().any(|s| !s.is_empty()) {
+            self.insert("");
+        }
+    }
+
+    /// Ctrl+K Ctrl+X: the selections become the mark, and the mark the selections.
+    pub fn swap_with_mark(&mut self) {
+        if self.mark.is_empty() {
+            return;
+        }
+        let cur = self.all();
+        let old = std::mem::replace(&mut self.mark, cur);
+        self.goals.clear();
+        self.set_all(old, 0);
+    }
+
+    /// Replace each non-empty selection's text with `f(text)`, as one undo step. If `f` fails
+    /// for any, nothing changes and false is returned.
+    pub fn map_selections(&mut self, f: impl Fn(&str) -> Option<String>) -> bool {
+        let all = self.all();
+        let mut parts = Vec::new();
+        for r in all.iter().map(Selection::range).filter(|r| !r.is_empty()) {
+            let old = self.slice(r.clone());
+            let Some(new) = f(&old) else {
+                return false;
+            };
+            if new != old {
+                parts.push((r, new));
+            }
+        }
+        self.commit_clamped(all, parts);
+        true
+    }
+
+    /// Rot13 on each non-empty selection.
+    pub fn rot13(&mut self) {
+        self.map_selections(|t| Some(crate::commands2::rot13(t)));
+    }
+
+    /// Arithmetic: each non-empty selection becomes the value of the expression it holds.
+    /// False, changing nothing, if one doesn't evaluate.
+    pub fn arithmetic(&mut self) -> bool {
+        self.map_selections(crate::commands2::arithmetic)
     }
 
     /// Start an undo group: later edits until `group_undo` become one step.

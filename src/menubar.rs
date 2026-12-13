@@ -286,6 +286,7 @@ pub fn menus(d: &Data) -> Vec<Menu> {
                 run("camelCase", ConvertToCamelCase),
                 run("PascalCase", ConvertToPascalCase),
                 run("kebab-case", ConvertToKebabCase),
+                run("UPPER_SNAKE_CASE", ConvertToUpperSnakeCase),
             ],
         ),
         sub(
@@ -465,6 +466,16 @@ pub fn menus(d: &Data) -> Vec<Menu> {
                 run("Prev Bookmark", PrevBookmark),
                 run("Clear Bookmarks", ClearBookmarks),
                 run("Select All Bookmarks", SelectAllBookmarks),
+            ],
+        ),
+        sub(
+            "Mark",
+            vec![
+                run("Set Mark", SetMark),
+                run("Select to Mark", SelectToMark),
+                run("Delete to Mark", DeleteToMark),
+                run("Swap with Mark", SwapWithMark),
+                run("Clear Mark", ClearMark),
             ],
         ),
         sub(

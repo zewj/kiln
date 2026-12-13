@@ -731,21 +731,45 @@ impl Highlighter {
     /// The latest known state at or before the start of `line`: the end of a UI-parsed line or a
     /// checkpoint. `None` while that is too far back and the background parser will get there.
     fn start_for(&self, line: usize) -> Option<(usize, State)> {
+        let (start, state) = self.nearest_start(line);
+        (line - start < CHECKPOINT_LINES || !self.worker_running()).then_some((start, state))
+    }
+
+    /// `start_for` however far back that state is.
+    fn nearest_start(&self, line: usize) -> (usize, State) {
         if self.plain {
             // Plain Text has no rules: every line starts in the first line's state.
-            return Some((line, lock(&self.shared).states[0].1.clone()));
+            return (line, lock(&self.shared).states[0].1.clone());
         }
         let ui = self.lines.range(..line).next_back();
-        let (start, state) = {
-            let c = lock(&self.shared);
-            // Fresh checkpoints only: a parse from a stale state would be cached as fresh.
-            let k = c.states.partition_point(|(l, _)| *l <= line.min(c.fresh)) - 1;
-            match ui {
-                Some((&l, (_, s))) if l + 1 >= c.states[k].0 => (l + 1, s.clone()),
-                _ => c.states[k].clone(),
-            }
-        };
-        (line - start < CHECKPOINT_LINES || !self.worker_running()).then_some((start, state))
+        let c = lock(&self.shared);
+        // Fresh checkpoints only: a parse from a stale state would be cached as fresh.
+        let k = c.states.partition_point(|(l, _)| *l <= line.min(c.fresh)) - 1;
+        match ui {
+            Some((&l, (_, s))) if l + 1 >= c.states[k].0 => (l + 1, s.clone()),
+            _ => c.states[k].clone(),
+        }
+    }
+
+    /// Show Scope Name: the scopes of the char at `pos`, outermost first, space-separated.
+    /// Parses from the nearest known state; nothing is cached.
+    pub fn scope_at(&self, buf: &Buffer, pos: usize) -> Option<String> {
+        let line = buf.line_of(pos);
+        let (mut i, mut state) = self.nearest_start(line);
+        while i < line {
+            parse_rope_line(buf.rope(), i, &mut state, &self.styler);
+            i += 1;
+        }
+        let (ps, hs) = &mut state;
+        let mut stack = hs.path.clone();
+        let text = buf.line_text(line);
+        let ops = ps.parse_line(&format!("{text}\n"), &SYNTAXES).ok()?;
+        let col = buf.rope().char_to_byte(pos) - buf.rope().char_to_byte(buf.line_start(line));
+        for (_, op) in ops.iter().take_while(|(at, _)| *at <= col) {
+            stack.apply(op).ok()?;
+        }
+        let names: Vec<String> = stack.as_slice().iter().map(|s| s.build_string()).collect();
+        Some(names.join(" "))
     }
 
     /// Spans for `line` if already known, maybe stale (from before an edit, shifted);
@@ -968,6 +992,20 @@ fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope, theme: &Th
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_at_lists_the_scope_stack_under_the_char() {
+        let b = Buffer::from_str("fn a() {}\nlet s = \"hi\";\n");
+        let h = Highlighter::for_path(Some(Path::new("a.rs")), "");
+        let at_fn = h.scope_at(&b, 0).unwrap();
+        assert!(at_fn.starts_with("source.rust"), "{at_fn}");
+        assert!(at_fn.contains("storage.type.function"), "{at_fn}");
+        // Inside the string on line 2.
+        let inside = h.scope_at(&b, 20).unwrap();
+        assert!(inside.contains("string.quoted.double"), "{inside}");
+        let plain = Highlighter::for_path(None, "").scope_at(&b, 3).unwrap();
+        assert_eq!(plain, "text.plain");
+    }
 
     /// Review 7: a user scheme whose background is mid-grey (luminance 0.18..0.25) is called
     /// dark, so window text is pushed to white, which can't reach 4.5:1 there (black can).
