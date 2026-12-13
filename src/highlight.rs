@@ -180,8 +180,8 @@ fn complete_colours(s: &mut ThemeSettings) {
 }
 
 /// The background parser publishes a state every this many lines. 64 rather than 128 halves
-/// how far a re-parse runs after a keystroke before it can converge, and the parse after a
-/// jump, for ~150 bytes plus a parse stack per extra checkpoint (`bench_highlight`).
+/// how far a re-parse runs after a keystroke before it can converge (`bench_keystroke_highlight`),
+/// for ~150 bytes plus a parse stack per extra checkpoint (`bench_highlight`).
 pub const CHECKPOINT_LINES: usize = 64;
 
 /// What the background parser has published. Data at or below `fresh` may be stale: computed
