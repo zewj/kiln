@@ -3170,7 +3170,7 @@ impl Workspace {
     /// LSP: Show Diagnostics Panel: the file's diagnostics in a picker; picking one jumps there.
     fn show_diagnostics(
         &mut self,
-        _: &crate::lsp::ShowDiagnostics,
+        _: &crate::lsp::ShowDiagnosticsPanel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

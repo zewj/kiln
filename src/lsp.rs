@@ -494,7 +494,7 @@ use std::time::SystemTime;
 
 actions!(
     lsp,
-    [Hover, NextDiagnostic, PrevDiagnostic, ShowDiagnostics]
+    [Hover, NextDiagnostic, PrevDiagnostic, ShowDiagnosticsPanel]
 );
 
 pub fn key_bindings() -> Vec<gpui::KeyBinding> {
@@ -647,7 +647,9 @@ impl Lsp {
                 let Some(s) = self.servers.get_mut(&d.key) else {
                     return;
                 };
-                if d.buffer_version != snap.version {
+                // A reload restarts the buffer's version: a new mtime also means new text.
+                let reloaded = d.mtime != snap.mtime && snap.mtime.is_some();
+                if d.buffer_version != snap.version || reloaded {
                     d.buffer_version = snap.version;
                     d.version += 1;
                     s.send(Out::Text {
@@ -657,7 +659,7 @@ impl Lsp {
                         rope: snap.rope,
                     });
                 }
-                if d.mtime != snap.mtime && snap.mtime.is_some() {
+                if reloaded {
                     d.mtime = snap.mtime;
                     let params = json!({"textDocument": {"uri": d.uri}});
                     s.send(Out::Json(notification("textDocument/didSave", params)));
@@ -682,10 +684,8 @@ impl Lsp {
         if !self.servers.contains_key(&key) {
             self.start(key.clone(), cx);
         }
+        // Tracked even if its server could not start, so the status bar says why.
         let s = self.servers.get_mut(&key).expect("just started");
-        if s.client.is_none() {
-            return;
-        }
         let uri = path_to_uri(&path);
         s.send(Out::Text {
             uri: uri.clone(),
@@ -901,7 +901,10 @@ impl Lsp {
     ) -> Option<oneshot::Receiver<Value>> {
         let d = self.docs.get_mut(&id)?;
         let s = self.servers.get_mut(&d.key)?;
-        s.client.as_ref()?;
+        // Not before initialize is answered: F12 then falls back instead of waiting.
+        if !s.ready || s.client.is_none() {
+            return None;
+        }
         // The server must have the text the position is in.
         if d.buffer_version != version {
             d.buffer_version = version;
@@ -962,7 +965,7 @@ pub fn hover(ed: &mut Editor, cx: &mut Context<Editor>) {
     let rope = b.rope().clone();
     let id = cx.entity_id();
     let Some(rx) = ask(id, &rope, version, head, "textDocument/hover", cx) else {
-        return ed.set_status("No language server for this file".into(), cx);
+        return ed.set_status("No language server ready for this file".into(), cx);
     };
     cx.spawn(async move |this, cx| {
         let text = rx.await.ok().and_then(|v| hover_text(&v));
