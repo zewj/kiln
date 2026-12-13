@@ -959,7 +959,7 @@ impl Vintage {
                 return Effect::None;
             }
             _ => {
-                let t = swap_case(&text);
+                let t = swap_case(&b.slice(r.clone()));
                 b.replace(r.clone(), &t);
                 caret(b, r.start);
                 return Effect::None;
@@ -1003,8 +1003,8 @@ impl Vintage {
 
     /// The buffer selection showing visual mode's (inclusive) span.
     fn visual_sel(&self, b: &Buffer) -> Selection {
-        let (a, c) = self.visual;
         let len = b.len_chars();
+        let (a, c) = (self.visual.0.min(len), self.visual.1.min(len));
         let sel = |anchor: usize, head: usize| Selection {
             anchor: anchor.min(len),
             head: head.min(len),
@@ -1031,6 +1031,8 @@ impl Vintage {
     }
 
     fn visual_key(&mut self, b: &mut Buffer, keys: &str) -> Result<Effect, Parse> {
+        let len = b.len_chars();
+        self.visual = (self.visual.0.min(len), self.visual.1.min(len));
         if b.sel != self.visual_sel(b) {
             // The selection changed under us (a click or drag): follow it.
             let s = b.sel;
@@ -1045,7 +1047,6 @@ impl Vintage {
         let (count, rest) = count_of(keys);
         let c = rest.chars().next().ok_or(Parse::More)?;
         let (a, cur) = self.visual;
-        let len = b.len_chars();
         match c {
             'v' | 'V' => {
                 let m = if c == 'v' {
@@ -1066,7 +1067,9 @@ impl Vintage {
                 self.mode = Mode::Normal;
                 b.set_selection(Selection::caret(cur.min(len)));
                 let op = if c == 'x' { 'd' } else { c };
-                let r = a.min(cur)..(a.max(cur) + 1).min(len);
+                // Whole lines widen in `apply`; one past an empty line would take the next.
+                let end = if linewise { a.max(cur) } else { a.max(cur) + 1 };
+                let r = a.min(cur).min(len)..end.min(len);
                 return Ok(self.apply(b, op, r, linewise));
             }
             _ => {
@@ -1344,6 +1347,17 @@ mod tests {
         assert_eq!(run("{ a[|1] }", "di{"), "{|}");
         assert_eq!(run("{ a[|1] }", "ca{\x1b"), "|");
         assert_eq!(run("{ a[|1] }", "yi{P"), "{ a[1]|  a[1] }");
+    }
+
+    #[test]
+    fn visual_line_edges() {
+        assert_eq!(run("a\n|\nb", "Vd"), "a\n|b");
+        assert_eq!(run("a\n|b", "V~"), "a\n|B");
+        // The text shrank under visual mode (Ctrl+X passes through): no panic.
+        let (mut v, mut b) = setup("a\nb\n|c");
+        feed(&mut v, &mut b, "V");
+        b.replace(0..b.len_chars(), "");
+        feed(&mut v, &mut b, "j");
     }
 
     #[test]

@@ -1549,6 +1549,8 @@ impl Editor {
             _ if self.vintage.mode == Mode::Insert => return,
             ("r", _) if ctrl_only => REDO,
             _ if (m.control || m.alt || m.platform) && !alt_gr => return,
+            // Their bindings would edit: in command mode they do nothing.
+            ("tab" | "delete", _) => return cx.stop_propagation(),
             ("enter", _) => ENTER,
             ("backspace", _) => BACKSPACE,
             ("space", _) => ' ',
