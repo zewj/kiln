@@ -1,6 +1,11 @@
 use std::path::Path;
 use walkdir::WalkDir;
 
+/// True for entries the editor hides: dot entries, and `target` / `node_modules` dirs.
+pub fn skip(name: &str, is_dir: bool) -> bool {
+    name.starts_with('.') || is_dir && (name == "target" || name == "node_modules")
+}
+
 /// Up to `limit` regular files under `root` as sorted '/'-separated relative paths,
 /// skipping dot entries and `target` / `node_modules` directories.
 pub fn list_files(root: &Path, limit: usize) -> Vec<String> {
@@ -9,9 +14,7 @@ pub fn list_files(root: &Path, limit: usize) -> Vec<String> {
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            e.depth() == 0
-                || !(name.starts_with('.')
-                    || e.file_type().is_dir() && (name == "target" || name == "node_modules"))
+            e.depth() == 0 || !skip(&name, e.file_type().is_dir())
         })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())

@@ -9,6 +9,7 @@ mod highlight;
 mod palette;
 mod scroll;
 mod tabs;
+mod tree;
 
 use editor::Editor;
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
