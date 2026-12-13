@@ -6,13 +6,14 @@ use crate::editor::{
     ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
 };
 use crate::encoding::Encoding;
-use crate::files::{self, list_files};
+use crate::files;
 use crate::findbar::{FindBar, FindEvent};
 use crate::findinfiles::{self, Generation, Hit};
 use crate::index::{self, Entry, Index};
 use crate::jumps::Jumps;
 use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
+use crate::project::{Excludes, Project, Roots};
 use crate::search::{self, Query, Step};
 use crate::session::{self, Session};
 use crate::sidebar::{Sidebar, SidebarEvent, Target};
@@ -85,8 +86,19 @@ actions!(
         OpenRecent,
         OpenRecentFolder,
         ClearRecentItems,
+        OpenProject,
+        SaveProjectAs,
+        EditProject,
+        CloseProject,
+        SwitchProject,
+        AddFolderToProject,
     ]
 );
+
+/// Switch Project's picks: open this project file.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct OpenRecentProject(pub PathBuf);
 
 /// Open Recent's picks: open this file, or make this folder the workspace folder.
 #[derive(Clone, PartialEq, gpui::Action)]
@@ -169,6 +181,12 @@ fn command_label(name: &str) -> String {
         "workspace::OpenRecent" => "File: Open Recent".into(),
         "workspace::OpenRecentFolder" => "File: Open Recent Folder".into(),
         "workspace::ClearRecentItems" => "File: Clear Recent Items".into(),
+        "workspace::OpenProject" => "Project: Open Project...".into(),
+        "workspace::SaveProjectAs" => "Project: Save Project As...".into(),
+        "workspace::EditProject" => "Project: Edit Project".into(),
+        "workspace::CloseProject" => "Project: Close Project".into(),
+        "workspace::SwitchProject" => "Project: Switch Project".into(),
+        "workspace::AddFolderToProject" => "Project: Add Folder to Project...".into(),
         "editor::SwapCase" => "Convert Case: Swap Case".into(),
         "editor::TitleCase" => "Convert Case: Title Case".into(),
         "editor::ConvertToSnakeCase" => "Convert Case: snake_case".into(),
@@ -296,8 +314,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
 }
 
 enum PickerKind {
-    /// Paths are relative to this folder.
-    Files(PathBuf),
+    /// Labels of files under these folders.
+    Files(Roots),
     /// Each action with the text of its key binding.
     Commands(Vec<(Box<dyn Action>, String)>),
     /// Goto Line in a buffer of this many lines; the query is "line[:col]" and the list is empty.
@@ -366,6 +384,8 @@ pub struct Workspace {
     fif: Generation,
     /// The folder Find in Files searches: `root`, or one picked by Find in Folder.
     fif_root: PathBuf,
+    /// What Find in Files searches: every folder, or the one Find in Folder picked.
+    fif_roots: Roots,
     /// Shift+F11: no sidebar, tabs, minimap or status bar; the text column centred.
     distraction_free: bool,
     /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
@@ -375,8 +395,14 @@ pub struct Workspace {
     show_build: bool,
     /// The build system last picked in Build With..., which Ctrl+B then runs where it applies.
     build_choice: Option<String>,
-    /// Symbols of the files under `root`; `None` while the first walk runs.
+    /// Symbols of the files under `index_roots`; `None` while the first walk runs.
     index: Option<Index>,
+    /// The folders the index was built from; its paths are their labels.
+    index_roots: Roots,
+    /// The open `.sublime-project`, or one not saved yet (empty path) after Add Folder.
+    project: Option<Project>,
+    /// The folders the sidebar shows, to notice when settings change their excludes.
+    shown_roots: Roots,
     /// Bumped per walk; a walk for an older root is dropped.
     index_gen: Generation,
     /// Files saved while the walk ran, re-read once it lands.
@@ -409,6 +435,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // A project named on the command line, or the one the session had open.
+        let (path, project) = match path {
+            Some(p) if crate::project::is_project_file(&p) => (None, Some(p)),
+            p => (p, session.as_ref().and_then(|s| s.project.clone())),
+        };
         let root = session
             .as_ref()
             .and_then(|s| s.root.clone())
@@ -484,18 +515,30 @@ impl Workspace {
             files_request: 0,
             fif: Generation::default(),
             fif_root: PathBuf::new(),
+            fif_roots: Roots::default(),
             distraction_free: false,
             closed: Vec::new(),
             build,
             show_build: false,
             build_choice: None,
             index: None,
+            index_roots: Roots::default(),
+            project: None,
+            shown_roots: Roots::default(),
             index_gen: Generation::default(),
             index_stale: Vec::new(),
             index_started: false,
             jumps: Jumps::default(),
             placement: placement(window),
         };
+        ws.shown_roots = ws.roots(cx);
+        // Settings may change the exclude patterns: list the folders again then.
+        cx.observe_global::<crate::settings::Config>(|this, cx| {
+            if this.roots(cx) != this.shown_roots {
+                this.folders_changed(true, cx);
+            }
+        })
+        .detach();
         if let Some(s) = session {
             ws.restore(s, window, cx);
         }
@@ -507,6 +550,9 @@ impl Workspace {
             let editor = cx.new(|cx| Editor::new(path, cx));
             ws.add(editor.clone(), window, cx);
             crate::plugin_glue::opened(&editor, cx);
+        }
+        if let Some(p) = project.filter(|p| p.is_file()) {
+            ws.open_project(p, cx);
         }
         ws
     }
@@ -597,6 +643,7 @@ impl Workspace {
             panes: panes.collect(),
             focused: self.panes.focused(),
             bounds: Some(self.placement),
+            project: self.project_path().map(Path::to_path_buf),
         };
         session::Snapshot {
             key: session::Key { session, marks },
@@ -646,6 +693,7 @@ impl Workspace {
             if now != seen {
                 seen = now;
                 this.index_saved(&ed, cx);
+                this.project_saved(&ed, cx);
             }
             crate::lsp::sync(&ed, &this.root, cx);
             cx.notify()
@@ -1430,23 +1478,47 @@ impl Workspace {
     /// Make `dir` the workspace folder: the sidebar, Goto Anything and Find in Files move there;
     /// open tabs stay.
     fn set_root(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
-            self.restore_origin(cx);
-            self.close_palette(window, cx);
+        self.leave_palette(window, cx);
+        // Open Folder leaves the project.
+        if self.project.take().is_some() {
+            self.apply_project_settings(cx);
         }
-        // A listing or search still running for the old folder must not fill a picker.
+        self.root = dir.clone();
+        crate::recent::update(cx, |r| r.add_folder(&dir));
+        self.folders_changed(false, cx);
+        let msg = format!("Folder: {}", self.root.display());
+        self.set_status(msg, cx);
+    }
+
+    /// The window's folders: the project's, or `root` alone; with the settings' excludes.
+    fn roots(&self, cx: &gpui::App) -> Roots {
+        let global = Excludes::from_settings(crate::settings::get(cx));
+        match &self.project {
+            Some(p) if !p.folders.is_empty() => p.roots(&global),
+            _ => Roots::single(self.root.clone(), global),
+        }
+    }
+
+    /// The folders (or their excludes) changed: the sidebar shows them, and listings, searches
+    /// and the index of the old ones are dropped. `keep`: keep the sidebar's open folders.
+    fn folders_changed(&mut self, keep: bool, cx: &mut Context<Self>) {
+        // A listing or search still running for the old folders must not fill a picker.
         self.files_request += 1;
         self.fif.next();
-        self.root = dir.clone();
-        // Drop the old folder's index (and any walk of it); the next use builds a new one.
+        // Drop the old index (and any walk of it); the next use builds a new one.
         self.index_gen.next();
         self.index = None;
         self.index_started = false;
-        crate::recent::update(cx, |r| r.add_folder(&dir));
-        self.sidebar.update(cx, |s, cx| s.set_root(dir, cx));
+        let roots = self.roots(cx);
+        self.shown_roots = roots.clone();
+        let name = self
+            .project
+            .as_ref()
+            .map(Project::name)
+            .filter(|n| !n.is_empty());
+        self.sidebar
+            .update(cx, |s, cx| s.set_roots(roots, name, keep, cx));
         self.reveal_active(false, cx);
-        let msg = format!("Folder: {}", self.root.display());
-        self.set_status(msg, cx);
         cx.notify();
     }
 
@@ -1468,7 +1540,7 @@ impl Workspace {
         let Some(path) = self.active_editor().read(cx).path().map(canonical) else {
             return self.set_status("This file has no path yet".into(), cx);
         };
-        if !path.starts_with(canonical(&self.root)) {
+        if self.roots(cx).label_of(&path).is_none() {
             let msg = format!("Not in {}", self.root.display());
             return self.set_status(msg, cx);
         }
@@ -1644,11 +1716,11 @@ impl Workspace {
 
     /// Goto Anything's file list, filled in once the folder has been listed.
     fn files_palette(&mut self, cx: &mut Context<Self>) -> Palette {
-        let root = self.root.clone();
+        let roots = self.roots(cx);
         self.files_request += 1;
         let request = self.files_request;
-        let dir = root.clone();
-        let files = cx.background_spawn(async move { list_files(&dir, 50_000) });
+        let dir = roots.clone();
+        let files = cx.background_spawn(async move { dir.list(50_000, true) });
         cx.spawn(async move |this, cx| {
             let files = files.await;
             this.update(cx, |this, cx| {
@@ -1667,7 +1739,7 @@ impl Workspace {
         .detach();
         Palette {
             picker: Picker::new(vec![]),
-            kind: PickerKind::Files(root),
+            kind: PickerKind::Files(roots),
             origin: None,
             anything: true,
         }
@@ -2005,7 +2077,7 @@ impl Workspace {
         }
         let Some(i) = p.picker.confirm() else { return };
         match p.kind {
-            PickerKind::Files(root) => self.open_path(root.join(p.picker.item(i)), window, cx),
+            PickerKind::Files(roots) => self.open_path(roots.resolve(p.picker.item(i)), window, cx),
             // Deferred, and sent to the editor that close_palette just focused.
             PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
             PickerKind::Line(_) | PickerKind::Symbols(_) => {}
@@ -2076,6 +2148,7 @@ impl Workspace {
             .collect::<Vec<_>>();
         let query = format!("{}{}", p.prefix(), p.picker.query());
         let in_folder = match self.fif_root.strip_prefix(&self.root) {
+            _ if self.fif_roots.0.len() > 1 => "Find in files".to_string(),
             Ok(rel) if rel.as_os_str().is_empty() => "Find in files".to_string(),
             Ok(rel) => format!("Find in {}", rel.display()),
             Err(_) => format!("Find in {}", self.fif_root.display()),
@@ -2195,8 +2268,12 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ed = self.active_editor().read(cx);
+        let project = match self.project.as_ref().map(Project::name) {
+            Some(n) if !n.is_empty() => format!(" ({n})"),
+            _ => String::new(),
+        };
         let title = format!(
-            "{}{} \u{2014} kiln",
+            "{}{}{project} \u{2014} kiln",
             if ed.is_dirty() { "\u{25CF} " } else { "" },
             ed.file_name()
         );
@@ -2257,6 +2334,16 @@ impl Render for Workspace {
                 } else {
                     this.set_status(format!("{} no longer exists", a.0.display()), cx)
                 }
+            }))
+            .on_action(cx.listener(Self::open_project_dialog))
+            .on_action(cx.listener(Self::save_project_as))
+            .on_action(cx.listener(Self::edit_project))
+            .on_action(cx.listener(Self::close_project))
+            .on_action(cx.listener(Self::switch_project))
+            .on_action(cx.listener(Self::add_folder_to_project))
+            .on_action(cx.listener(|this, a: &OpenRecentProject, w, cx| {
+                this.leave_palette(w, cx);
+                this.open_project(a.0.clone(), cx)
             }))
             .on_action(cx.listener(|this, _: &ClearRecentItems, _, cx| {
                 crate::recent::clear(cx);
@@ -2498,16 +2585,262 @@ impl EntityInputHandler for Workspace {
     }
 }
 
+// ---- projects ----
+impl Workspace {
+    /// Close an open picker, putting back what it previewed.
+    fn leave_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.restore_origin(cx);
+            self.close_palette(window, cx);
+        }
+    }
+
+    /// The open project's file, if it has been saved.
+    fn project_path(&self) -> Option<&Path> {
+        self.project
+            .as_ref()
+            .map(|p| p.path.as_path())
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// Put the project's settings over the user's (or take them off without a project).
+    /// Returns what went wrong, as a status suffix.
+    fn apply_project_settings(&mut self, cx: &mut Context<Self>) -> String {
+        let o = self
+            .project
+            .as_ref()
+            .map(Project::overrides)
+            .unwrap_or_default();
+        crate::settings::set_overrides(o, cx).map_or_else(String::new, |e| format!("; {e}"))
+    }
+
+    /// Open the project file `path`: its folders replace the window's; open tabs stay.
+    fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        match crate::project::load(&path) {
+            Ok(p) => {
+                crate::recent::update(cx, |r| r.add_project(&path));
+                self.project = Some(p);
+                self.project_loaded(false, cx);
+            }
+            Err(e) => self.set_status(format!("Can't open the project: {e}"), cx),
+        }
+    }
+
+    /// `self.project` was (re)loaded: apply its folders and settings. `keep`: keep the
+    /// sidebar's open folders.
+    fn project_loaded(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(p) = &self.project else { return };
+        let first = p
+            .roots(&Excludes::default())
+            .0
+            .first()
+            .map(|r| r.path.clone());
+        self.root = first.unwrap_or_else(|| p.dir().to_path_buf());
+        let mut msg = format!("Project: {} ({} folders)", p.name(), p.folders.len());
+        for w in &p.warnings {
+            msg += &format!("; {w}");
+        }
+        msg += &self.apply_project_settings(cx);
+        self.folders_changed(keep, cx);
+        self.set_status(msg, cx);
+    }
+
+    /// Read the project file again after it changed.
+    fn reload_project(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.project_path().map(Path::to_path_buf) else {
+            return;
+        };
+        match crate::project::load(&path) {
+            Ok(p) => {
+                self.project = Some(p);
+                self.project_loaded(true, cx);
+            }
+            Err(e) => self.set_status(format!("Project not reloaded: {e}"), cx),
+        }
+    }
+
+    /// Saving the project file (Edit Project) applies it.
+    fn project_saved(&mut self, ed: &Entity<Editor>, cx: &mut Context<Self>) {
+        let (Some(project), Some(saved)) = (self.project_path(), ed.read(cx).path()) else {
+            return;
+        };
+        if canonical(project) == canonical(saved) {
+            self.reload_project(cx);
+        }
+    }
+
+    fn open_project_dialog(
+        &mut self,
+        _: &OpenProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // shortcut: gpui's file dialog has no type filter; the pick is checked afterwards.
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Project".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if !crate::project::is_project_file(&path) {
+                    let msg = format!("{} is not a .sublime-project file", path.display());
+                    return this.set_status(msg, cx);
+                }
+                this.leave_palette(window, cx);
+                this.open_project(path, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Write the window's folders (and an open project's settings) to a new project file and
+    /// open it.
+    fn save_project_as(&mut self, _: &SaveProjectAs, window: &mut Window, cx: &mut Context<Self>) {
+        let folders: Vec<PathBuf> = self.roots(cx).0.into_iter().map(|r| r.path).collect();
+        let dir = self
+            .project_path()
+            .and_then(Path::parent)
+            .map_or_else(|| self.root.clone(), Path::to_path_buf);
+        let name = match self.project.as_ref().map(Project::name) {
+            Some(n) if !n.is_empty() => n,
+            _ => crate::project::folder_name(&self.root),
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(&format!("{name}.sublime-project")));
+        let from = self.project.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if !crate::project::is_project_file(&path) {
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(".sublime-project");
+                path.set_file_name(name);
+            }
+            let text = crate::project::new_text(&path, &folders, from.as_ref());
+            let written = std::fs::write(&path, text);
+            this.update(cx, |this, cx| match written {
+                Ok(()) => this.open_project(path, cx),
+                Err(e) => this.set_status(format!("Can't write {}: {e}", path.display()), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn edit_project(&mut self, _: &EditProject, window: &mut Window, cx: &mut Context<Self>) {
+        match self.project_path().map(Path::to_path_buf) {
+            Some(p) => self.open_path(p, window, cx),
+            None => {
+                let msg = "No saved project: Project: Save Project As... writes one".into();
+                self.set_status(msg, cx)
+            }
+        }
+    }
+
+    /// Leave the project: its settings come off; the first folder stays open.
+    fn close_project(&mut self, _: &CloseProject, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.project.take() else {
+            return self.set_status("No project is open".into(), cx);
+        };
+        let err = self.apply_project_settings(cx);
+        self.folders_changed(false, cx);
+        self.set_status(format!("Closed project {}{err}", p.name()), cx);
+    }
+
+    /// A picker of the recent projects; a missing one is reported when picked.
+    fn switch_project(&mut self, _: &SwitchProject, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = crate::recent::get(cx).projects;
+        if paths.is_empty() {
+            return self.set_status("No recent projects".into(), cx);
+        }
+        let labels = paths.iter().map(|p| p.display().to_string()).collect();
+        let cmds = paths
+            .into_iter()
+            .map(|p| {
+                (
+                    Box::new(OpenRecentProject(p)) as Box<dyn Action>,
+                    String::new(),
+                )
+            })
+            .collect();
+        let palette = Palette {
+            picker: Picker::new(labels),
+            kind: PickerKind::Commands(cmds),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    /// Add a folder to the project file, or to the window's folders if no project is saved.
+    fn add_folder_to_project(
+        &mut self,
+        _: &AddFolderToProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add Folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| this.add_folder(dir, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn add_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if let Some(path) = self.project_path().map(Path::to_path_buf) {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let written = crate::project::with_folder(&text, &path, &dir)
+                .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+            return match written {
+                Ok(()) => self.reload_project(cx),
+                Err(e) => self.set_status(format!("Folder not added: {e}"), cx),
+            };
+        }
+        match &mut self.project {
+            Some(p) => p.folders.push(crate::project::Folder {
+                path: dir.display().to_string(),
+                ..Default::default()
+            }),
+            None => self.project = Some(Project::unsaved(&[self.root.clone(), dir.clone()])),
+        }
+        self.folders_changed(true, cx);
+        self.set_status(format!("Added {}", dir.display()), cx);
+    }
+}
+
 // ---- find in files ----
 impl Workspace {
     /// Open the Find in Files picker, searching for a single-line selection right away.
     fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_in(self.root.clone(), window, cx);
+        let roots = self.roots(cx);
+        self.find_in(self.root.clone(), roots, window, cx);
     }
 
-    /// Find in Files limited to the folder `dir`.
-    fn find_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Find in Files in `roots`; `dir` names it in the prompt.
+    fn find_in(&mut self, dir: PathBuf, roots: Roots, window: &mut Window, cx: &mut Context<Self>) {
         self.fif_root = dir;
+        self.fif_roots = roots;
         let text = self.active_editor().read(cx).buffer().selected_text();
         let palette = Palette {
             picker: Picker::fixed(vec![]),
@@ -2540,7 +2873,7 @@ impl Workspace {
             p.kind = PickerKind::FindInFiles(vec![], false);
             return;
         };
-        let (root, generation) = (self.fif_root.clone(), self.fif.clone());
+        let (root, generation) = (self.fif_roots.clone(), self.fif.clone());
         let found =
             cx.background_spawn(async move { findinfiles::search(&root, &re, &generation, n) });
         cx.spawn(async move |this, cx| {
@@ -2567,7 +2900,7 @@ impl Workspace {
 
     /// Open the hit's file and select the match, unless the file could not be opened.
     fn open_hit(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.fif_root.join(&hit.path);
+        let path = self.fif_roots.resolve(&hit.path);
         self.open_path(path.clone(), window, cx);
         let ed = self.active_editor().clone();
         let want = canonical(&path);
@@ -2767,7 +3100,21 @@ impl Workspace {
                 self.set_status(format!("Copied {text}"), cx);
             }
             MenuItem::Reveal => reveal_in_explorer(&t.path),
-            MenuItem::FindInFolder => self.find_in(t.path, window, cx),
+            MenuItem::FindInFolder => {
+                // The folder's own patterns when it is a project root, else the settings'.
+                let all = self.roots(cx);
+                let ex = all
+                    .0
+                    .iter()
+                    .filter(|r| t.path.starts_with(&r.path))
+                    .max_by_key(|r| r.path.as_os_str().len())
+                    .map_or_else(
+                        || Excludes::from_settings(crate::settings::get(cx)),
+                        |r| r.excludes.clone(),
+                    );
+                let roots = Roots::single(t.path.clone(), ex);
+                self.find_in(t.path, roots, window, cx)
+            }
         }
     }
 
@@ -3130,8 +3477,9 @@ impl Workspace {
         let n = self.index_gen.next();
         self.index = None;
         self.index_stale.clear();
-        let (root, generation) = (self.root.clone(), self.index_gen.clone());
-        let built = cx.background_spawn(async move { Index::build(&root, &generation, n) });
+        self.index_roots = self.roots(cx);
+        let (roots, generation) = (self.index_roots.clone(), self.index_gen.clone());
+        let built = cx.background_spawn(async move { Index::build(&roots, &generation, n) });
         cx.spawn(async move |this, cx| {
             let Some(mut ix) = built.await else { return };
             this.update(cx, |this, cx| {
@@ -3140,7 +3488,8 @@ impl Workspace {
                 }
                 // The walk may have read these before they were saved.
                 for rel in this.index_stale.drain(..) {
-                    let text = std::fs::read_to_string(this.root.join(&rel)).unwrap_or_default();
+                    let path = this.index_roots.resolve(&rel);
+                    let text = std::fs::read_to_string(path).unwrap_or_default();
                     ix.replace_file(&rel, &text);
                 }
                 // Goto Symbol in Project opened during the walk: fill it now.
@@ -3167,14 +3516,9 @@ impl Workspace {
         }
         let ed = ed.read(cx);
         let Some(path) = ed.path() else { return };
-        let Ok(rel) = canonical(path)
-            .strip_prefix(canonical(&self.root))
-            .map(Path::to_path_buf)
-        else {
+        let Some(rel) = self.index_roots.label_of(path) else {
             return;
         };
-        let rel: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
-        let rel = rel.join("/");
         // The walk's limits: only files with symbols, none over its size cap.
         let ext = Path::new(&rel).extension().unwrap_or_default();
         let rope = ed.buffer().rope().clone();
@@ -3187,8 +3531,8 @@ impl Workspace {
             self.index_stale.push(rel);
             return;
         }
-        // Scan off the UI thread; drop the result if Open Folder changed the root meanwhile.
-        let root = self.root.clone();
+        // Scan off the UI thread; drop the result if the folders changed meanwhile.
+        let roots = self.index_roots.clone();
         let entries = cx.background_spawn({
             let rel = rel.clone();
             async move { crate::index::file_entries(&rel, &rope.to_string()) }
@@ -3196,7 +3540,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let entries = entries.await;
             this.update(cx, |this, _| {
-                if this.root == root
+                if this.index_roots == roots
                     && let Some(ix) = &mut this.index
                 {
                     ix.replace_entries(&rel, entries);
@@ -3349,7 +3693,7 @@ impl Workspace {
 
     /// Open an index entry's file with the caret on its line, mid-view.
     fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.root.join(&e.path);
+        let path = self.index_roots.resolve(&e.path);
         self.open_at(&path, e.line, None, window, cx);
     }
 

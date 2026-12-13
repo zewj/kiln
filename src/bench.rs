@@ -183,7 +183,7 @@ fn startup(t0: Instant, path: &Path) {
         settings::ensure_file(&dir, f).unwrap();
     }
     last = t0.elapsed();
-    let (s, _) = settings::load(&dir);
+    let (s, _) = settings::load(&dir, &Default::default());
     let keymap = std::fs::read_to_string(dir.join(settings::KEYMAP_FILE)).unwrap();
     black_box(settings::parse_keymap(&keymap));
     step("settings + keymap parse (default files)", &mut last);
@@ -560,7 +560,8 @@ fn bench_fuzzy() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let mut n = 0;
     report(&format!("list_files {}", root.display()), 5, || {
-        let (v, d) = timed(|| files::list_files(&root, 50_000));
+        let ex = crate::project::Excludes::from_settings(&Default::default());
+        let (v, d) = timed(|| files::list_files(&root, 50_000, &ex, false));
         n = v.len();
         d
     });
@@ -1054,7 +1055,8 @@ fn bench_big_search() {
             3,
             || {
                 let n = g.next();
-                let (r, d) = timed(|| crate::findinfiles::search(&root, &re, &g, n));
+                let roots = crate::project::Roots::single(root.clone(), Default::default());
+                let (r, d) = timed(|| crate::findinfiles::search(&roots, &re, &g, n));
                 hits = r.map_or(0, |r| r.0.len());
                 d
             },

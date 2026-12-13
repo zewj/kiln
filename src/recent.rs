@@ -1,4 +1,5 @@
-//! Open Recent: the last files and folders opened, kept in `Recent.json` in the config folder.
+//! Open Recent: the last files, folders and projects opened, kept in `Recent.json` in the
+//! config folder.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +17,8 @@ const MAX_FOLDERS: usize = 10;
 pub struct Recent {
     pub files: Vec<PathBuf>,
     pub folders: Vec<PathBuf>,
+    /// `.sublime-project` files, for Switch Project.
+    pub projects: Vec<PathBuf>,
 }
 
 fn push(list: &mut Vec<PathBuf>, p: &Path, max: usize) {
@@ -32,6 +35,10 @@ impl Recent {
 
     pub fn add_folder(&mut self, p: &Path) {
         push(&mut self.folders, p, MAX_FOLDERS);
+    }
+
+    pub fn add_project(&mut self, p: &Path) {
+        push(&mut self.projects, p, MAX_FOLDERS);
     }
 }
 
@@ -137,8 +144,14 @@ mod tests {
         r.add_file(&file);
         r.add_folder(&d.join("no-such-dir"));
         r.add_folder(&d);
+        r.add_project(&d.join("gone.sublime-project"));
+        r.add_project(&file);
         save(&d, &r).unwrap();
-        assert_eq!(load(&d), r);
+        let back = load(&d);
+        assert_eq!(back, r);
+        // A file from before projects were listed still loads.
+        std::fs::write(d.join(RECENT_FILE), r#"{"files": [], "folders": []}"#).unwrap();
+        assert!(load(&d).projects.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

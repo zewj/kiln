@@ -1,13 +1,14 @@
 #![allow(dead_code)] // shortcut: wired into the workspace in the next step
 
-use crate::files::skip;
+use crate::project::{Excludes, Root, Roots};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Sidebar file tree: lazily lists `root`, expanding only directories the user opened.
+/// Sidebar file tree: lazily lists its roots, expanding only directories the user opened. One
+/// root lists its entries at the top; several are each a top-level row with their name.
 pub struct FileTree {
-    root: PathBuf,
+    roots: Vec<Root>,
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
     selected: Option<usize>,
@@ -21,22 +22,48 @@ pub struct Row {
     pub depth: usize,
     pub is_dir: bool,
     pub expanded: bool,
+    /// One of several roots: no Rename or Delete.
+    pub is_root: bool,
 }
 
 impl FileTree {
+    /// One root with the default settings' excludes.
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let ex = Excludes::from_settings(&crate::settings::Settings::default());
+        Self::with_roots(Roots::single(root.into(), ex))
+    }
+
+    /// Lists `roots`, several of them open.
+    pub fn with_roots(roots: Roots) -> Self {
         let mut t = Self {
-            root: root.into(),
+            roots: vec![],
             expanded: HashSet::new(),
             rows: Vec::new(),
             selected: None,
         };
-        t.rebuild();
+        t.set_roots(roots);
         t
     }
 
+    /// Lists `roots` instead (new names or excludes), keeping open folders and the selection.
+    /// With several roots, a root not shown before starts open.
+    pub fn set_roots(&mut self, roots: Roots) {
+        if roots.0.len() > 1 {
+            // A lone root had no row of its own: it shows open once it gets one.
+            let lone = self.roots.len() <= 1;
+            for r in &roots.0 {
+                if lone || !self.roots.iter().any(|o| o.path == r.path) {
+                    self.expanded.insert(r.path.clone());
+                }
+            }
+        }
+        self.roots = roots.0;
+        self.rebuild();
+    }
+
+    /// The first root.
     pub fn root(&self) -> &Path {
-        &self.root
+        self.roots.first().map_or(Path::new(""), |r| &r.path)
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -142,11 +169,24 @@ impl FileTree {
         if self.selected.is_some() {
             return; // same form as the row's path: no canonicalize, no read_dir
         }
-        let Some(parts) = rel_parts(&self.root, path) else {
+        let Some((root, parts)) = self
+            .roots
+            .iter()
+            .find_map(|r| Some((r.path.clone(), rel_parts(&r.path, path)?)))
+        else {
             return;
         };
         let mut fresh = false; // rows re-read from disk during this call
-        let mut dir = self.root.clone();
+        if self.roots.len() > 1 && !self.expanded.contains(&root) {
+            if !expand || parts.is_empty() {
+                self.selected = parts.is_empty().then(|| self.index_of(&root)).flatten();
+                return;
+            }
+            self.expanded.insert(root.clone());
+            self.rebuild();
+            fresh = true;
+        }
+        let mut dir = root;
         let mut k = 0;
         while k < parts.len() {
             let found = self
@@ -186,14 +226,31 @@ impl FileTree {
             .and_then(|i| self.rows.get(i))
             .map(|r| r.path.clone());
         self.rows.clear();
-        let root = self.root.clone();
-        let mut seen = vec![fs::canonicalize(&root).unwrap_or_else(|_| root.clone())];
-        self.push_children(&root, 0, &mut seen);
+        let many = self.roots.len() > 1;
+        for r in self.roots.clone() {
+            let mut seen = vec![fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone())];
+            if !many {
+                self.push_children(&r.path, 0, &mut seen, &r.excludes);
+                continue;
+            }
+            let expanded = self.expanded.contains(&r.path);
+            self.rows.push(Row {
+                path: r.path.clone(),
+                name: r.name.clone(),
+                depth: 0,
+                is_dir: true,
+                expanded,
+                is_root: true,
+            });
+            if expanded {
+                self.push_children(&r.path, 1, &mut seen, &r.excludes);
+            }
+        }
         self.selected = sel.and_then(|p| self.rows.iter().position(|r| r.path == p));
     }
 
     /// `seen`: canonical paths of `dir` and its ancestors, so a link back up is not expanded.
-    fn push_children(&mut self, dir: &Path, depth: usize, seen: &mut Vec<PathBuf>) {
+    fn push_children(&mut self, dir: &Path, depth: usize, seen: &mut Vec<PathBuf>, ex: &Excludes) {
         let mut kids: Vec<(bool, String, PathBuf)> = fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -207,7 +264,7 @@ impl FileTree {
                 } else {
                     ft.is_dir()
                 };
-                (!skip(&name, is_dir)).then(|| (is_dir, name, e.path()))
+                (!ex.skip(&name, is_dir, false)).then(|| (is_dir, name, e.path()))
             })
             .collect();
         kids.sort_by_cached_key(|(is_dir, name, _)| (!is_dir, name.to_lowercase(), name.clone()));
@@ -225,10 +282,11 @@ impl FileTree {
                 depth,
                 is_dir,
                 expanded,
+                is_root: false,
             });
             if let Some(c) = fresh {
                 seen.push(c);
-                self.push_children(&path, depth + 1, seen);
+                self.push_children(&path, depth + 1, seen, ex);
                 seen.pop();
             }
         }
@@ -379,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_dot_entries_and_build_dirs_but_not_files_named_target() {
+    fn skips_excluded_dirs_but_not_files_named_target() {
         let d = tmp(
             "skip",
             &[
@@ -392,9 +450,60 @@ mod tests {
             ],
         );
         let mut t = FileTree::new(&d.0);
-        assert_eq!(names(&t), ["src", "main.rs"]);
+        assert_eq!(names(&t), ["src", ".hidden", "main.rs"]);
         t.toggle(0);
-        assert_eq!(names(&t), ["src", "  target", "main.rs"]);
+        assert_eq!(names(&t), ["src", "  target", ".hidden", "main.rs"]);
+    }
+
+    fn root(path: PathBuf, name: &str, files: &[&str]) -> Root {
+        let excludes = Excludes {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            ..Excludes::default()
+        };
+        Root {
+            path,
+            name: name.into(),
+            excludes,
+        }
+    }
+
+    #[test]
+    fn several_roots_are_named_top_rows_with_their_own_excludes() {
+        let d = tmp("multi", &["one/a.rs", "one/x.tmp", "two/b.rs", "two/x.tmp"]);
+        let roots = Roots(vec![
+            root(d.0.join("one"), "First", &["*.tmp"]),
+            root(d.0.join("two"), "Second", &[]),
+        ]);
+        let mut t = FileTree::with_roots(roots);
+        assert_eq!(
+            names(&t),
+            ["First", "  a.rs", "Second", "  b.rs", "  x.tmp"]
+        );
+        assert!(t.rows()[0].is_root && !t.rows()[1].is_root);
+        t.toggle(0);
+        assert_eq!(names(&t), ["First", "Second", "  b.rs", "  x.tmp"]);
+        // Revealing a file under a closed root opens it.
+        t.reveal(&d.0.join("one/a.rs"), true);
+        assert_eq!(t.selected(), Some(1));
+        t.reveal(&d.0.join("two/x.tmp"), false);
+        assert_eq!(t.selected(), Some(4));
+        // New excludes keep what is open.
+        let roots = Roots(vec![
+            root(d.0.join("one"), "First", &[]),
+            root(d.0.join("two"), "Second", &["*.tmp"]),
+        ]);
+        t.set_roots(roots);
+        assert_eq!(
+            names(&t),
+            ["First", "  a.rs", "  x.tmp", "Second", "  b.rs"]
+        );
+        // Adding a second folder to a lone one shows both open.
+        let mut t = FileTree::with_roots(Roots(vec![root(d.0.join("one"), "First", &[])]));
+        t.set_roots(Roots(vec![
+            root(d.0.join("one"), "First", &[]),
+            root(d.0.join("two"), "Second", &[]),
+        ]));
+        assert!(t.rows()[0].expanded, "{:?}", names(&t));
     }
 
     #[test]
@@ -586,16 +695,11 @@ mod tests {
     fn reveal_under_skipped_dir_selects_visible_ancestor() {
         let d = tmp(
             "hidden",
-            &[
-                "src/.cache/x.rs",
-                "target/debug/y.rs",
-                ".git/config",
-                "z.txt",
-            ],
+            &["src/.hg/x.rs", "target/debug/y.rs", ".git/config", "z.txt"],
         );
         let mut t = FileTree::new(&d.0);
         t.select(index(&t, "z.txt"));
-        t.reveal(&d.0.join("src/.cache/x.rs"), true);
+        t.reveal(&d.0.join("src/.hg/x.rs"), true);
         assert_eq!(t.rows()[t.selected().unwrap()].name, "src");
         assert!(t.rows()[0].expanded);
         t.reveal(&d.0.join("target/debug/y.rs"), true);
@@ -605,7 +709,7 @@ mod tests {
         assert!(!t.expanded.iter().any(|p| p.ends_with("target")
             || p.ends_with("debug")
             || p.ends_with(".git")
-            || p.ends_with(".cache")));
+            || p.ends_with(".hg")));
     }
 
     #[test]

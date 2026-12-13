@@ -38,6 +38,8 @@ pub struct Session {
     pub focused: usize,
     /// Where the window was; None in files from before it was stored.
     pub bounds: Option<Placement>,
+    /// The open `.sublime-project`; None without one, and in files from before it was stored.
+    pub project: Option<PathBuf>,
 }
 
 /// A window's place on screen, in logical pixels: its normal size when maximized.
@@ -373,6 +375,7 @@ mod tests {
             ],
             focused: 1,
             bounds: None,
+            project: None,
         };
         save(&d, &s.clone().into()).unwrap();
         assert_eq!(load(&d), Some(s.into()));
@@ -737,6 +740,17 @@ mod tests {
         assert_eq!(w.windows.len(), 1);
         assert_eq!(w.windows[0].root, Some(PathBuf::from("C:/proj")));
         assert_eq!(w.windows[0].panes[0].tabs[0].text.as_deref(), Some("hi"));
+        assert_eq!(w.windows[0].project, None);
+    }
+
+    #[test]
+    fn the_open_project_round_trips() {
+        let d = tmp_dir("project");
+        let mut s = one_tab("x");
+        s.project = Some(PathBuf::from("C:/p/demo.sublime-project"));
+        let w = Windows { windows: vec![s] };
+        save(&d, &w).unwrap();
+        assert_eq!(load(&d), Some(w));
     }
 
     #[test]

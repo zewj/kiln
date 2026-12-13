@@ -1,8 +1,8 @@
 //! Project symbol index: every project file's Goto Symbol entries, for Goto Symbol in Project
 //! and Goto Definition.
 
-use crate::files::list_files;
 use crate::findinfiles::{Generation, is_binary};
+use crate::project::Roots;
 use crate::symbols;
 use std::{fs, path::Path};
 
@@ -43,10 +43,11 @@ pub fn file_entries(rel: &str, text: &str) -> Vec<Entry> {
 }
 
 impl Index {
-    /// Index the project files under `root`; `None` once generation `n` is superseded.
-    pub fn build(root: &Path, generation: &Generation, n: u64) -> Option<Index> {
+    /// Index the project files under `roots` (paths as `Roots` labels); `None` once
+    /// generation `n` is superseded.
+    pub fn build(roots: &Roots, generation: &Generation, n: u64) -> Option<Index> {
         let mut entries = vec![];
-        for rel in list_files(root, MAX_FILES) {
+        for rel in roots.list(MAX_FILES, false) {
             if !generation.is_current(n) {
                 return None;
             }
@@ -54,7 +55,7 @@ impl Index {
             if !symbols::supported(&ext.to_string_lossy()) {
                 continue;
             }
-            let path = root.join(&rel);
+            let path = roots.resolve(&rel);
             if fs::metadata(&path).map_or(true, |m| m.len() > MAX_FILE) {
                 continue;
             }
@@ -189,8 +190,10 @@ mod tests {
         }
         let g = Generation::default();
         let n = g.next();
-        let ix = Index::build(&root, &g, n).unwrap();
-        let superseded = Index::build(&root, &g, n - 1).is_none();
+        let ex = crate::project::Excludes::from_settings(&Default::default());
+        let roots = Roots::single(root.clone(), ex);
+        let ix = Index::build(&roots, &g, n).unwrap();
+        let superseded = Index::build(&roots, &g, n - 1).is_none();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             ix.entries,

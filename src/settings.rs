@@ -46,6 +46,12 @@ pub struct Settings {
     /// Language servers by syntax name; a user entry is merged over the default one.
     #[serde(deserialize_with = "lsp_servers")]
     pub lsp: BTreeMap<String, LspServer>,
+    /// Folder names (globs) left out of the sidebar, Goto Anything, Find in Files and the index.
+    pub folder_exclude_patterns: Vec<String>,
+    /// File names (globs) left out of the same.
+    pub file_exclude_patterns: Vec<String>,
+    /// File names (globs) only Goto Anything and Find in Files leave out.
+    pub binary_file_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -90,6 +96,10 @@ fn lsp_servers<'de, D: serde::Deserializer<'de>>(
     Ok(all)
 }
 
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -113,6 +123,19 @@ impl Default for Settings {
             mini_diff: MiniDiff::Saved,
             build_systems: vec![],
             lsp: default_lsp(),
+            folder_exclude_patterns: strings(&[
+                ".git",
+                ".svn",
+                ".hg",
+                "CVS",
+                "node_modules",
+                "target",
+            ]),
+            file_exclude_patterns: strings(&["*.pyc", "*.exe", "*.dll", "*.obj", "*.o", "*.pdb"]),
+            binary_file_patterns: strings(&[
+                "*.jpg", "*.jpeg", "*.png", "*.gif", "*.ttf", "*.tga", "*.dds", "*.ico", "*.eot",
+                "*.pdf", "*.swf", "*.jar", "*.zip",
+            ]),
         }
     }
 }
@@ -236,6 +259,8 @@ pub struct Config {
     file: Settings,
     /// Font size steps from ctrl-= / ctrl--.
     zoom: i32,
+    /// The open project's settings, over settings.json.
+    overrides: Overrides,
 }
 
 impl Global for Config {}
@@ -288,6 +313,11 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // is merged over the built-in one: "Rust" (rust-analyzer) is on; "Python" (pyright),
     // "TypeScript"/"JavaScript" (typescript-language-server), "C"/"C++" (clangd) are off.
     // "lsp": { "Python": { "enabled": true }, "Go": { "command": ["gopls"] } },
+    // Names hidden from the sidebar, Goto Anything, Find in Files and Goto Symbol in Project;
+    // `*` and `?` are wildcards. Binary files are only left out of Goto Anything and Find in Files.
+    "folder_exclude_patterns": [".git", ".svn", ".hg", "CVS", "node_modules", "target"],
+    "file_exclude_patterns": ["*.pyc", "*.exe", "*.dll", "*.obj", "*.o", "*.pdb"],
+    // "binary_file_patterns": ["*.jpg", "*.png", "*.zip"],
 }
 "#;
 
@@ -336,24 +366,64 @@ pub fn ensure_file(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Read `<dir>/settings.json`. Missing file: defaults. Unreadable or bad JSON: defaults and why.
-pub fn load(dir: &Path) -> (Settings, Option<String>) {
+/// Read `<dir>/settings.json`, `overrides` on top. Missing file: defaults. Unreadable or bad
+/// JSON: defaults and why.
+pub fn load(dir: &Path, overrides: &Overrides) -> (Settings, Option<String>) {
     let text = match std::fs::read_to_string(dir.join(SETTINGS_FILE)) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return (Settings::default(), Some(format!("{SETTINGS_FILE}: {e}"))),
     };
-    match parse_settings(&text) {
-        Ok(s) => (s, None),
+    match parse_with(&text, overrides) {
+        Ok(s) => s,
         Err(e) => (Settings::default(), Some(e)),
     }
 }
 
+#[cfg(test)]
 fn parse_settings(text: &str) -> Result<Settings, String> {
-    serde_json::from_str::<Settings>(&strip_jsonc(text))
-        .map(Settings::sanitized)
-        .map_err(|e| format!("{SETTINGS_FILE}: {e}"))
+    parse_with(text, &Default::default()).map(|(s, _)| s)
 }
+
+/// Settings from settings.json `text` with a project's `overrides` on top; their
+/// `build_systems` are added to the user's.
+fn parse_with(text: &str, overrides: &Overrides) -> Result<(Settings, Option<String>), String> {
+    use serde_json::Value;
+    let v = if text.trim().is_empty() {
+        Value::Object(Default::default())
+    } else {
+        serde_json::from_str::<Value>(&strip_jsonc(text))
+            .map_err(|e| format!("{SETTINGS_FILE}: {e}"))?
+    };
+    let parse = |v: &Value| serde_json::from_value::<Settings>(v.clone());
+    let mut good = parse(&v).map_err(|e| format!("{SETTINGS_FILE}: {e}"))?;
+    let (mut v, mut dropped) = (v, vec![]);
+    // One key at a time, so a project value kiln can't use loses only that key.
+    for (k, o) in overrides {
+        let mut next = v.clone();
+        if let Value::Object(user) = &mut next {
+            match (user.get_mut(k), o) {
+                (Some(Value::Array(mine)), Value::Array(more)) if k == "build_systems" => {
+                    mine.extend(more.iter().cloned())
+                }
+                _ => {
+                    user.insert(k.clone(), o.clone());
+                }
+            }
+        }
+        match parse(&next) {
+            Ok(s) => (good, v) = (s, next),
+            Err(e) => dropped.push(format!("project setting {k:?} ignored: {e}")),
+        }
+    }
+    Ok((
+        good.sanitized(),
+        (!dropped.is_empty()).then(|| dropped.join("; ")),
+    ))
+}
+
+/// A project's `settings`, keyed by setting name.
+pub type Overrides = serde_json::Map<String, serde_json::Value>;
 
 /// Remove `//` and `/* */` comments outside strings, and commas right before `]` or `}`.
 /// Newlines are kept so parse errors point at the right line.
@@ -580,6 +650,10 @@ fn build_bindings(user: Vec<UserBinding>, cx: &App) -> (Vec<KeyBinding>, Vec<Str
 /// (Re)load both files from `dir`, store the settings and rebind every key. The default files
 /// are written first if missing. Returns the problems found, joined, if any.
 pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
+    let overrides = cx
+        .try_global::<Config>()
+        .map(|c| c.overrides.clone())
+        .unwrap_or_default();
     let mut errors = vec![];
     let mut settings = Settings::default();
     let mut user = vec![];
@@ -589,7 +663,7 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
                 errors.push(format!("{name}: {e}"));
             }
         }
-        let (s, err) = load(dir);
+        let (s, err) = load(dir, &overrides);
         settings = s;
         errors.extend(err);
         match std::fs::read_to_string(dir.join(KEYMAP_FILE)) {
@@ -629,9 +703,22 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
         settings: zoomed(&settings, zoom),
         file: settings,
         zoom,
+        overrides,
     });
     cx.refresh_windows();
     (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+/// Put a project's settings over settings.json (empty: none) and reload. Returns the problems
+/// found, if any. App-wide: the last project opened in any window wins.
+pub fn set_overrides(overrides: Overrides, cx: &mut App) -> Option<String> {
+    let c = cx.try_global::<Config>()?;
+    if c.overrides == overrides {
+        return None;
+    }
+    let dir = c.dir.clone();
+    cx.global_mut::<Config>().overrides = overrides;
+    reload(dir, cx)
 }
 
 /// Whether `path` is settings.json or keymap.json in the loaded config folder.
@@ -668,6 +755,34 @@ mod tests {
     fn strip_jsonc_leaves_strings_alone() {
         let src = r#"{"url": "http://x//y", "c": "/* no */", "q": "say \"//hi\" \\", "z": "a\\"}"#;
         assert_eq!(strip_jsonc(src), src);
+    }
+
+    #[test]
+    fn project_overrides_win_and_build_systems_add_up() {
+        let user = r#"{ "tab_size": 8, "font_size": 20,
+            "build_systems": [{ "selector": "c", "cmd": ["cc"] }] }"#;
+        let o = serde_json::json!({
+            "tab_size": 2,
+            "build_systems": [{ "selector": "py", "cmd": ["py"] }],
+        });
+        let (s, _) = parse_with(user, o.as_object().unwrap()).unwrap();
+        assert_eq!((s.tab_size, s.font_size), (2, 20.));
+        let sel: Vec<_> = s
+            .build_systems
+            .iter()
+            .map(|b| b.selector.as_str())
+            .collect();
+        assert_eq!(sel, ["c", "py"]);
+        let (none, _) = parse_with("", o.as_object().unwrap()).unwrap();
+        assert_eq!(none.tab_size, 2);
+    }
+
+    #[test]
+    fn a_project_setting_kiln_cannot_use_is_dropped_alone() {
+        let o = serde_json::json!({ "word_wrap": "auto", "tab_size": 2 });
+        let (s, err) = parse_with(r#"{"font_size": 20}"#, o.as_object().unwrap()).unwrap();
+        assert_eq!((s.font_size, s.tab_size), (20., 2));
+        assert!(err.unwrap().contains("word_wrap"));
     }
 
     #[test]
@@ -759,13 +874,13 @@ mod tests {
     #[test]
     fn load_missing_bad_and_good() {
         let d = tmp_dir("load");
-        assert_eq!(load(&d), (Settings::default(), None));
+        assert_eq!(load(&d, &Default::default()), (Settings::default(), None));
         std::fs::write(d.join(SETTINGS_FILE), "{ \"font_size\": }").unwrap();
-        let (s, err) = load(&d);
+        let (s, err) = load(&d, &Default::default());
         assert_eq!(s, Settings::default());
         assert!(err.unwrap().contains("settings.json"));
         std::fs::write(d.join(SETTINGS_FILE), "{ \"sidebar\": false, }").unwrap();
-        let (s, err) = load(&d);
+        let (s, err) = load(&d, &Default::default());
         assert!(!s.sidebar && err.is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
