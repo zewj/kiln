@@ -78,16 +78,18 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
         if f.len() < 4 {
             continue;
         }
-        let (x, y, path) = (f.as_bytes()[0], f.as_bytes()[1], &f[3..]);
-        // Renames and copies are followed by the original path.
-        if matches!(x, b'R' | b'C') {
+        let (x, y) = (f.as_bytes()[0], f.as_bytes()[1]);
+        // Renames and copies, in the index or the work tree (` R` after `git add -N` and a
+        // move), are followed by the original path.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             fields.next();
         }
+        let Some(path) = f.get(3..) else { continue };
         let mark = match (x, y) {
             (b'?', b'?') => Mark::Untracked,
             (b'!', b'!') => Mark::Ignored,
             (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Mark::Conflict,
-            (_, b'M' | b'D' | b'T') => Mark::Modified,
+            (_, b'M' | b'D' | b'T' | b'R' | b'C') => Mark::Modified,
             (b'A', _) => Mark::Added,
             _ => Mark::Staged,
         };
@@ -459,5 +461,29 @@ mod tests {
         assert_eq!(first_line(b"sub/dir/\n"), "sub/dir/");
         assert_eq!(first_line(b"a1b2c3d\r\n"), "a1b2c3d");
         assert_eq!(first_line(b"\n"), "");
+    }
+
+    /// Review 8: a rename in the work tree (`git add -N` then a move, git >= 2.18) is ` R`
+    /// and, like an index rename, is followed by its original path under `-z`. Only `R`/`C` in
+    /// X skip it, so the old path is parsed as an entry: a bogus mark and count, and a slice
+    /// inside a multi-byte char (`&f[3..]`) panics the refresh.
+    #[test]
+    fn review8_worktree_rename_skips_original_path() {
+        let s = parse_status(b"## main\0 R new.txt\0keep.txt\0", "");
+        assert_eq!(s.mark(&p("p.txt")), None);
+        assert_eq!(s.modified + s.added, 1);
+    }
+
+    /// Review 8: the same misread original path, when its third byte is inside a multi-byte
+    /// char, panics at `&f[3..]`; on gpui's Windows thread pool that aborts the app.
+    #[test]
+    fn review8_worktree_rename_with_multibyte_original_does_not_panic() {
+        let r = std::panic::catch_unwind(|| {
+            parse_status(" R new.txt\0a\u{65e5}.txt\0".as_bytes(), "").modified
+        });
+        assert!(
+            r.is_ok(),
+            "parse_status panicked on a multi-byte original path"
+        );
     }
 }
