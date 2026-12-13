@@ -239,7 +239,12 @@ pub struct Highlighter {
     /// Set Syntax's choice and the path it was made for; `rebuild` keeps it while the buffer's
     /// path is the same.
     forced: Option<Option<PathBuf>>,
+    /// The syntax is Plain Text, whose lines parse the same whatever comes before them.
+    plain: bool,
 }
+
+/// Lines a Plain Text highlighter keeps parsed before it starts over.
+const PLAIN_CACHE: usize = 4096;
 
 /// Longer lines are drawn as plain text (minified files).
 pub const MAX_LINE_BYTES: usize = 4096;
@@ -369,6 +374,7 @@ impl Highlighter {
             ran_out: false,
             syntax,
             forced: None,
+            plain: std::ptr::eq(syntax, SYNTAXES.find_syntax_plain_text()),
         }
     }
 
@@ -482,6 +488,10 @@ impl Highlighter {
             return Some(&[]);
         }
         if !self.lines.contains_key(&line) {
+            // Plain lines need no earlier state: keep only about a screenful's worth.
+            if self.plain && self.lines.len() >= PLAIN_CACHE {
+                self.lines.clear();
+            }
             let Some((mut i, mut state)) = self.start_for(line) else {
                 self.ran_out = true;
                 return None;
@@ -491,7 +501,7 @@ impl Highlighter {
                     self.ran_out = true;
                     return None;
                 }
-                let spans = parse_line(&line_text(buf.rope(), i), &mut state, &self.styler);
+                let spans = parse_rope_line(buf.rope(), i, &mut state, &self.styler);
                 self.lines.insert(i, (spans, state.clone()));
                 i += 1;
             }
@@ -502,6 +512,10 @@ impl Highlighter {
     /// The latest known state at or before the start of `line`: the end of a UI-parsed line or a
     /// checkpoint. `None` while that is too far back and the background parser will get there.
     fn start_for(&self, line: usize) -> Option<(usize, State)> {
+        if self.plain {
+            // Plain Text has no rules: every line starts in the first line's state.
+            return Some((line, lock(&self.shared).states[0].1.clone()));
+        }
         let ui = self.lines.range(..line).next_back();
         let (start, state) = {
             let c = lock(&self.shared);
@@ -574,6 +588,21 @@ fn line_text(rope: &Rope, line: usize) -> String {
         rope.len_chars()
     };
     rope.slice(start..end).to_string()
+}
+
+/// `parse_line` on `line` of `rope`, without copying a line too long to parse.
+fn parse_rope_line(rope: &Rope, line: usize, state: &mut State, styler: &Styler) -> Vec<Span> {
+    let start = rope.line_to_char(line);
+    let end = if line + 1 < rope.len_lines() {
+        rope.line_to_char(line + 1) - 1
+    } else {
+        rope.len_chars()
+    };
+    let len = rope.char_to_byte(end) - rope.char_to_byte(start);
+    if len > MAX_LINE_BYTES {
+        return vec![(len, styler.get_default())];
+    }
+    parse_line(&line_text(rope, line), state, styler)
 }
 
 /// Spans for one line of `text` (no newline), advancing `state` past it.
@@ -664,7 +693,7 @@ fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope, theme: &Th
     let mut next: Option<(usize, State)> = None;
     let mut no_more = false;
     while i < lines {
-        let mut spans = parse_line(&line_text(rope, i), &mut state, &styler);
+        let mut spans = parse_rope_line(rope, i, &mut state, &styler);
         spans.shrink_to_fit();
         batch.push(spans);
         i += 1;
@@ -880,6 +909,41 @@ mod tests {
         assert_eq!(Highlighter::for_buffer(&b).line(&b, 0).len(), 1);
         // Set Syntax can't apply either, so it says so instead of claiming the syntax.
         assert!(Highlighter::forced(&b, "Rust").is_none());
+    }
+
+    #[test]
+    fn test_plain_lines_parse_alone_as_from_the_top() {
+        let long = "b".repeat(MAX_LINE_BYTES + 1);
+        let text = format!("one\n\n  tab\there \u{e9}\u{1f600}\n{long}\n/* x\nlast");
+        let b = Buffer::from_str(&text);
+        // From the top with the state carried along, as every syntax is parsed.
+        let mut h = Highlighter::for_path(None, "");
+        assert!(h.plain);
+        let styler = Styler::new(&THEME);
+        let mut state = lock(&h.shared).states[0].1.clone();
+        let want: Vec<Vec<Span>> = (0..b.len_lines())
+            .map(|l| parse_line(&b.line_text(l), &mut state, &styler))
+            .collect();
+        // Each line alone, bottom up, with a budget of one line per call.
+        for l in (0..b.len_lines()).rev() {
+            let got = h.line_within(&b, l, &mut Budget::new(Duration::ZERO));
+            assert_eq!(got, Some(&want[l][..]), "line {l}");
+            assert_eq!(h.cached(l).as_ref(), Some(&want[l]));
+        }
+        assert_eq!(want[3], vec![(long.len(), styler.get_default())]);
+    }
+
+    #[test]
+    fn test_plain_highlighter_keeps_a_bounded_cache() {
+        let b = Buffer::from_str(&"x\n".repeat(PLAIN_CACHE * 3));
+        let mut h = Highlighter::for_path(None, "");
+        for l in (0..b.len_lines()).step_by(2) {
+            assert!(
+                h.line_within(&b, l, &mut Budget::new(Duration::ZERO))
+                    .is_some()
+            );
+        }
+        assert!(h.lines.len() <= PLAIN_CACHE);
     }
 
     #[test]
