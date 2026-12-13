@@ -1,21 +1,21 @@
 // Tab expansion for drawing: maps original char columns to bytes of the drawn text.
 
-pub const TAB_WIDTH: usize = 4;
-
 pub struct DisplayLine {
     pub text: String,
     /// (original byte, display byte) for each original char, then the line end.
     map: Vec<(usize, usize)>,
 }
 
-pub fn expand(line: &str) -> DisplayLine {
+/// `line` with each tab drawn as spaces up to the next multiple of `tab_width` (at least 1).
+pub fn expand(line: &str, tab_width: usize) -> DisplayLine {
+    let tab_width = tab_width.max(1);
     let mut text = String::with_capacity(line.len());
     let mut map = Vec::with_capacity(line.len() + 1);
     let mut col = 0;
     for (b, ch) in line.char_indices() {
         map.push((b, text.len()));
         if ch == '\t' {
-            let n = TAB_WIDTH - col % TAB_WIDTH;
+            let n = tab_width - col % tab_width;
             text.extend(std::iter::repeat_n(' ', n));
             col += n;
         } else {
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn no_tabs_is_identity() {
-        let d = expand("h\u{e9}llo");
+        let d = expand("h\u{e9}llo", 4);
         assert_eq!(d.text, "h\u{e9}llo");
         assert_eq!(d.byte_for_char(2), 3);
         assert_eq!(d.char_for_byte(3), 2);
@@ -74,23 +74,30 @@ mod tests {
 
     #[test]
     fn leading_tab_is_four_spaces() {
-        assert_eq!(expand("\tx").text, "    x");
+        assert_eq!(expand("\tx", 4).text, "    x");
     }
 
     #[test]
     fn mid_line_tab_advances_to_next_stop() {
-        assert_eq!(expand("ab\tc").text, "ab  c");
-        assert_eq!(expand("abcd\te").text, "abcd    e");
+        assert_eq!(expand("ab\tc", 4).text, "ab  c");
+        assert_eq!(expand("abcd\te", 4).text, "abcd    e");
     }
 
     #[test]
     fn consecutive_tabs() {
-        assert_eq!(expand("a\t\tb").text, "a       b");
+        assert_eq!(expand("a\t\tb", 4).text, "a       b");
+    }
+
+    #[test]
+    fn tab_width_is_a_parameter() {
+        assert_eq!(expand("a\tb", 2).text, "a b");
+        assert_eq!(expand("\tx", 8).text, "        x");
+        assert_eq!(expand("abc\td", 1).text, "abc d");
     }
 
     #[test]
     fn round_trip_every_column() {
-        let d = expand("a\tb\u{6F22}\tc");
+        let d = expand("a\tb\u{6F22}\tc", 4);
         assert_eq!(d.text, "a   b\u{6F22}  c");
         let bytes: Vec<usize> = (0..=6).map(|c| d.byte_for_char(c)).collect();
         assert_eq!(bytes, [0, 1, 4, 5, 8, 10, 11]);
@@ -101,11 +108,11 @@ mod tests {
 
     #[test]
     fn byte_inside_tab_snaps_by_half() {
-        let d = expand("\tx"); // tab covers bytes 0..4
+        let d = expand("\tx", 4); // tab covers bytes 0..4
         assert_eq!(d.char_for_byte(1), 0);
         assert_eq!(d.char_for_byte(2), 1);
         assert_eq!(d.char_for_byte(3), 1);
-        let d = expand("a\tb\u{6F22}\tc"); // tabs cover 1..4 and 8..10
+        let d = expand("a\tb\u{6F22}\tc", 4); // tabs cover 1..4 and 8..10
         assert_eq!(d.char_for_byte(2), 1);
         assert_eq!(d.char_for_byte(3), 2);
         assert_eq!(d.char_for_byte(9), 5);
@@ -113,7 +120,7 @@ mod tests {
 
     #[test]
     fn spans_remap_and_keep_total() {
-        let d = expand("a\tb\u{6F22}\tc"); // 8 original bytes
+        let d = expand("a\tb\u{6F22}\tc", 4); // 8 original bytes
         let out = d.spans(&[(2, 1), (4, 2), (2, 3)]);
         assert_eq!(out, vec![(4, 1), (4, 2), (3, 3)]);
         assert_eq!(out.iter().map(|s| s.0).sum::<usize>(), d.text.len());
@@ -121,9 +128,9 @@ mod tests {
 
     #[test]
     fn col_past_end() {
-        let d = expand("a\tb");
+        let d = expand("a\tb", 4);
         assert_eq!(d.byte_for_char(99), d.text.len());
         assert_eq!(d.char_for_byte(99), 3);
-        assert_eq!(expand("").byte_for_char(0), 0);
+        assert_eq!(expand("", 4).byte_for_char(0), 0);
     }
 }
