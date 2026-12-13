@@ -31,6 +31,8 @@ pub struct Settings {
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
     pub hot_exit: bool,
+    /// User build systems; each replaces the built-ins for its extensions.
+    pub build_systems: Vec<crate::build::UserBuildSystem>,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
+            build_systems: vec![],
         }
     }
 }
@@ -187,6 +190,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Closing the window keeps unsaved changes without asking, and the next launch without a
     // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
     "hot_exit": true,
+    // Ctrl+B build commands, replacing the built-in ones for the extensions in "selector".
+    // Variables: $file, $file_path, $file_name, $file_base_name, $folder. For example:
+    // "build_systems": [{ "selector": "py", "cmd": ["py", "-3", "-u", "$file"], "working_dir": "$file_path" }],
     // Suggest words from the file while typing; Ctrl+Space asks for them any time.
     "auto_complete": true,
     // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
