@@ -25,6 +25,8 @@ actions!(
         ToggleWord,
         FieldBackspace,
         FieldPaste,
+        FieldSelectAll,
+        FieldDeleteWord,
     ]
 );
 
@@ -44,7 +46,15 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("alt-w", ToggleWord, c),
         K::new("backspace", FieldBackspace, c),
         K::new("ctrl-v", FieldPaste, c),
+        K::new("ctrl-a", FieldSelectAll, c),
+        K::new("ctrl-backspace", FieldDeleteWord, c),
     ]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Find,
+    Replace,
 }
 
 pub enum FindEvent {
@@ -68,6 +78,8 @@ pub struct FindBar {
     status: SharedString,
     find_focus: FocusHandle,
     replace_focus: FocusHandle,
+    /// Field whose whole text is selected (ctrl-a); the next edit replaces or clears it.
+    selected: Option<Field>,
 }
 
 impl EventEmitter<FindEvent> for FindBar {}
@@ -84,6 +96,7 @@ impl FindBar {
             status: SharedString::default(),
             find_focus: cx.focus_handle(),
             replace_focus: cx.focus_handle(),
+            selected: None,
         }
     }
 
@@ -116,7 +129,16 @@ impl FindBar {
     /// Prefill from the editor selection; emits `QueryChanged`.
     pub fn set_query_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.find = text.to_string();
+        self.selected = None;
         self.query_changed(cx);
+    }
+
+    fn focused_field(&self, window: &Window) -> Field {
+        if self.show_replace && self.replace_focus.is_focused(window) {
+            Field::Replace
+        } else {
+            Field::Find
+        }
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
@@ -125,12 +147,19 @@ impl FindBar {
     }
 
     fn edit_field(&mut self, window: &Window, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
-        if self.show_replace && self.replace_focus.is_focused(window) {
-            f(&mut self.replace);
-            cx.notify();
-        } else {
-            f(&mut self.find);
-            self.query_changed(cx);
+        let field = self.focused_field(window);
+        let replacing = self.selected.take() == Some(field);
+        let s = match field {
+            Field::Replace => &mut self.replace,
+            Field::Find => &mut self.find,
+        };
+        if replacing {
+            s.clear();
+        }
+        f(s);
+        match field {
+            Field::Replace => cx.notify(),
+            Field::Find => self.query_changed(cx),
         }
     }
 
@@ -139,16 +168,13 @@ impl FindBar {
         self.query_changed(cx);
     }
 
-    fn field(
-        &self,
-        id: &'static str,
-        focus: &FocusHandle,
-        text: &str,
-        placeholder: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn field(&self, field: Field, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (id, focus, text, placeholder) = match field {
+            Field::Find => ("fb-find", &self.find_focus, &self.find, "Find"),
+            Field::Replace => ("fb-replace", &self.replace_focus, &self.replace, "Replace"),
+        };
         let focused = focus.is_focused(window);
+        let selected = focused && self.selected == Some(field);
         // Typed text reaches the field through this input handler while it has focus.
         let (handle, entity) = (focus.clone(), cx.entity());
         let input = canvas(
@@ -161,6 +187,12 @@ impl FindBar {
         .size_full();
         let shown = if text.is_empty() && !focused {
             div().text_color(rgb(GUTTER_FG)).child(placeholder)
+        } else if selected {
+            div().flex().child(
+                div()
+                    .bg(themed(|s| s.selection, SELECTION))
+                    .child(text.to_string()),
+            )
         } else {
             // shortcut: caret is always at the end; add caret movement when the field needs editing.
             div().child(format!("{text}{}", if focused { "|" } else { "" }))
@@ -209,6 +241,22 @@ fn status_line(text: &str) -> &str {
         .trim()
 }
 
+/// Ctrl+Backspace: drop trailing spaces, then the word (or run of punctuation) before them.
+fn delete_word(s: &mut String) {
+    s.truncate(s.trim_end().len());
+    let word = s.chars().next_back().is_some_and(is_word);
+    let keep = s
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || is_word(c) != word)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    s.truncate(keep);
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Fields are single-line: keep the clipboard's first line.
 fn first_line(text: &str) -> &str {
     text.split('\n').next().unwrap_or("").trim_end_matches('\r')
@@ -240,7 +288,7 @@ impl Render for FindBar {
             .items_center()
             .gap_2()
             .child(toggles)
-            .child(self.field("fb-find", &self.find_focus, &self.find, "Find", window, cx))
+            .child(self.field(Field::Find, window, cx))
             .child(
                 div()
                     .w(px(220.))
@@ -265,14 +313,7 @@ impl Render for FindBar {
                 .items_center()
                 .gap_2()
                 .child(div().w(px(118.)).flex_none().child("Replace"))
-                .child(self.field(
-                    "fb-replace",
-                    &self.replace_focus,
-                    &self.replace,
-                    "Replace",
-                    window,
-                    cx,
-                ))
+                .child(self.field(Field::Replace, window, cx))
                 .child(button("fb-replace-btn", "Replace", false, cx, |t, cx| {
                     cx.emit(FindEvent::Replace(t.replace.clone()))
                 }))
@@ -303,6 +344,7 @@ impl Render for FindBar {
                     &this.find_focus
                 };
                 window.focus(to, cx);
+                this.selected = None;
                 cx.notify();
             }))
             .on_action(
@@ -323,6 +365,13 @@ impl Render for FindBar {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     this.edit_field(window, cx, |s| s.push_str(first_line(&text)));
                 }
+            }))
+            .on_action(cx.listener(|this, _: &FieldSelectAll, window, cx| {
+                this.selected = Some(this.focused_field(window));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FieldDeleteWord, window, cx| {
+                this.edit_field(window, cx, delete_word)
             }))
             .w_full()
             .flex_none()
@@ -420,6 +469,21 @@ mod tests {
         assert_eq!(status_line(err), "error: unclosed group");
         assert_eq!(status_line("3 of 12"), "3 of 12");
         assert_eq!(status_line(""), "");
+    }
+
+    #[test]
+    fn delete_word_drops_last_word_and_spaces_before_it() {
+        let del = |s: &str| {
+            let mut s = s.to_string();
+            delete_word(&mut s);
+            s
+        };
+        assert_eq!(del("foo bar"), "foo ");
+        assert_eq!(del("foo bar  "), "foo ");
+        assert_eq!(del("foo_bar1"), "");
+        assert_eq!(del("a.b(("), "a.b");
+        assert_eq!(del("caf\u{e9}"), "");
+        assert_eq!(del(""), "");
     }
 
     #[test]
