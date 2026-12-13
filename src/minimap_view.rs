@@ -8,7 +8,7 @@ use gpui::{
 };
 use std::{cell::Cell, rc::Rc};
 
-const WIDTH: f32 = 100.;
+pub const WIDTH: f32 = 100.;
 const RUN_H: f32 = 1.5;
 const RUN_ALPHA: f32 = 0.6;
 const THUMB_ALPHA: f32 = 0.08;

@@ -64,6 +64,9 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-k ctrl-up", SplitRight, c),
         K::new("alt-shift-2", SplitRight, c),
         K::new("alt-shift-1", SingleColumn, c),
+        // Windows reports shift+digit as the shifted symbol on US layouts.
+        K::new("alt-@", SplitRight, c),
+        K::new("alt-!", SingleColumn, c),
         K::new("ctrl-1", FocusPane1, c),
         K::new("ctrl-2", FocusPane2, c),
         K::new("ctrl-3", FocusPane3, c),

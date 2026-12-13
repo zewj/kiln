@@ -132,6 +132,8 @@ const MAX_DRAW_CHARS: usize = 1000;
 
 /// Columns of a line the minimap draws.
 const MINI_COLS: usize = 100;
+/// Narrower panes (narrow splits) get no minimap.
+const MINI_MIN_PANE_W: f32 = 500.;
 
 fn to_hsla(c: SynColor) -> Hsla {
     gpui::Rgba {
@@ -183,8 +185,9 @@ struct Layout {
     first_line: usize,
     lines: Vec<(ShapedLine, DisplayLine)>,
     viewport_lines: usize,
-    /// Text area height in px, for the minimap.
+    /// Text area size in px, for the minimap.
     height: f32,
+    width: f32,
 }
 
 pub struct Editor {
@@ -202,6 +205,8 @@ pub struct Editor {
     mini_drag: Rc<Cell<Option<f32>>>,
     /// Scroll position when the minimap drag started.
     mini_start: f32,
+    /// Whether the last render drew the minimap.
+    mini_shown: Cell<bool>,
 }
 
 impl Editor {
@@ -238,6 +243,7 @@ impl Editor {
             epoch: std::time::Instant::now(),
             mini_drag: Rc::default(),
             mini_start: 0.,
+            mini_shown: Cell::new(false),
         }
     }
 
@@ -270,7 +276,18 @@ impl Editor {
 
     /// The minimap beside the text, sized from the last frame's layout (none before the first).
     fn minimap(&self, cx: &mut Context<Self>) -> Option<MinimapView> {
+        // Judge the whole pane (text + minimap if it was drawn), so hiding it can't flip it back.
         let l = self.layout.as_ref()?;
+        let pane = l.width
+            + if self.mini_shown.get() {
+                crate::minimap_view::WIDTH
+            } else {
+                0.
+            };
+        self.mini_shown.set(pane >= MINI_MIN_PANE_W);
+        if !self.mini_shown.get() {
+            return None;
+        }
         let lh = l.line_height / px(1.);
         let total = self.buffer.len_lines();
         let m = Minimap {
@@ -1007,6 +1024,7 @@ impl Element for TextArea {
                 lines: shaped_lines,
                 viewport_lines,
                 height: bounds.size.height / px(1.),
+                width: bounds.size.width / px(1.),
             });
         });
         out
