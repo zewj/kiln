@@ -579,18 +579,8 @@ fn syntax_for(path: Option<&Path>, first_line: &str) -> &'static SyntaxReference
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text())
 }
 
-/// `Buffer::line_text` on a rope, so both threads parse exactly the same text.
-fn line_text(rope: &Rope, line: usize) -> String {
-    let start = rope.line_to_char(line);
-    let end = if line + 1 < rope.len_lines() {
-        rope.line_to_char(line + 1) - 1
-    } else {
-        rope.len_chars()
-    };
-    rope.slice(start..end).to_string()
-}
-
-/// `parse_line` on `line` of `rope`, without copying a line too long to parse.
+/// `parse_line` on `line` of `rope` (as `Buffer::line_text` gives it, so both threads parse
+/// the same text), without copying a line too long to parse.
 fn parse_rope_line(rope: &Rope, line: usize, state: &mut State, styler: &Styler) -> Vec<Span> {
     let start = rope.line_to_char(line);
     let end = if line + 1 < rope.len_lines() {
@@ -598,11 +588,11 @@ fn parse_rope_line(rope: &Rope, line: usize, state: &mut State, styler: &Styler)
     } else {
         rope.len_chars()
     };
-    let len = rope.char_to_byte(end) - rope.char_to_byte(start);
-    if len > MAX_LINE_BYTES {
-        return vec![(len, styler.get_default())];
+    let text = rope.slice(start..end);
+    if text.len_bytes() > MAX_LINE_BYTES {
+        return vec![(text.len_bytes(), styler.get_default())];
     }
-    parse_line(&line_text(rope, line), state, styler)
+    parse_line(&text.to_string(), state, styler)
 }
 
 /// Spans for one line of `text` (no newline), advancing `state` past it.
