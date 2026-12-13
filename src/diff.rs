@@ -476,6 +476,25 @@ mod tests {
     }
 
     #[test]
+    fn hashes_do_not_depend_on_chunking() {
+        let text: String = (0..50)
+            .map(|i| format!("{i} {}\n", "y".repeat(1500)))
+            .collect();
+        let mut built = Rope::new();
+        for (i, c) in text.chars().enumerate() {
+            built.insert_char(i, c);
+        }
+        assert!(built.chunks().count() > 50);
+        assert_eq!(line_hashes(&built), line_hashes(&Rope::from_str(&text)));
+    }
+
+    #[test]
+    fn diff_syntax_exists() {
+        let b = Buffer::from_str("--- a\n+++ b\n");
+        assert!(crate::highlight::Highlighter::forced(&b, "Diff").is_some());
+    }
+
+    #[test]
     fn huge_buffers_get_no_hunks() {
         let big = Rope::from_str(&"x".repeat(MAX_FILE_CHARS + 1));
         assert_eq!(buffer_hunks(&[1, 2], &big), vec![]);
@@ -499,6 +518,7 @@ mod tests {
         let hunks = diff(&oh, &line_hashes(&n));
         let ms = t.elapsed().as_millis();
         assert_eq!(hunks.len(), 4);
+        eprintln!("200k-line diff: {ms} ms");
         assert!(ms < 50, "{ms} ms");
     }
 }

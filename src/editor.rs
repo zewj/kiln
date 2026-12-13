@@ -750,8 +750,12 @@ impl Editor {
     fn diff_hunks(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.diff_version = self.buffer.version();
         let Some((_, base)) = self.diff_base.clone() else {
-            (self.hunks, self.diff_task) = (Arc::default(), None);
-            return cx.notify();
+            self.diff_task = None;
+            if !self.hunks.is_empty() {
+                self.hunks = Arc::default();
+                cx.notify();
+            }
+            return;
         };
         let rope = self.buffer.rope().clone();
         self.diff_task = Some(cx.spawn(async move |this, cx| {
