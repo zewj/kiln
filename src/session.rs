@@ -95,7 +95,7 @@ impl Session {
                 if t.sels.is_empty() {
                     t.sels.push((0, 0));
                 }
-                if !t.scroll_y.is_finite() {
+                if !(t.scroll_y >= 0. && t.scroll_y.is_finite()) {
                     t.scroll_y = 0.;
                 }
                 tabs.push(t);
@@ -383,9 +383,11 @@ mod tests {
         let mut t = unsaved(None, "x");
         t.sels.clear();
         t.scroll_y = f32::NAN;
+        let mut neg = unsaved(None, "y");
+        neg.scroll_y = -40.;
         let s = Session {
             panes: vec![Pane {
-                tabs: vec![t],
+                tabs: vec![t, neg],
                 active: 0,
             }],
             ..Default::default()
@@ -393,6 +395,7 @@ mod tests {
         .sanitized();
         assert_eq!(s.panes[0].tabs[0].sels, vec![(0, 0)]);
         assert_eq!(s.panes[0].tabs[0].scroll_y, 0.);
+        assert_eq!(s.panes[0].tabs[1].scroll_y, 0.);
     }
 
     #[test]

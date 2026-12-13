@@ -188,7 +188,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session = session.filter(|s| !s.panes.is_empty());
         let root = session
             .as_ref()
             .and_then(|s| s.root.clone())
@@ -259,9 +258,8 @@ impl Workspace {
     }
 
     /// Reopen a session's panes and tabs into a fresh workspace. Tabs that fail to open are
-    /// skipped; panes that can't be split off (window too narrow) pile into the last one.
+    /// skipped, and so are panes left with none.
     fn restore(&mut self, s: Session, window: &mut Window, cx: &mut Context<Self>) {
-        let width = self.usable_width(window);
         let mut focus = None;
         for (pi, pane) in s.panes.into_iter().enumerate() {
             let eds: Vec<(bool, Entity<Editor>)> = pane
@@ -274,7 +272,8 @@ impl Workspace {
                 continue;
             }
             if !self.tabs().items().is_empty() {
-                self.panes.split(Tabs::default(), width);
+                // No width limit: a narrow window must not merge the saved panes.
+                self.panes.split(Tabs::default(), f32::INFINITY);
             }
             // `open` activates each tab it adds, so pick the active one after the loop.
             let mut active_tab = None;
