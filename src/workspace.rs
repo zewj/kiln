@@ -2184,6 +2184,10 @@ impl Render for Workspace {
                 this.add(ed, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewSnippet, window, cx| {
+                // Where kiln reads snippets from; the user saves the new one there.
+                if let Some(d) = crate::settings::config_dir() {
+                    std::fs::create_dir_all(d.join("Snippets")).ok();
+                }
                 let ed = cx.new(|cx| {
                     let b = Buffer::from_str(crate::snippets::NEW_SNIPPET);
                     let mut ed = Editor::with_buffer(b, cx);

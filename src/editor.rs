@@ -746,8 +746,11 @@ impl Editor {
         };
         let (range, word) = c.accept(self.buffer.sel.head);
         match self.snippets().into_iter().find(|s| s.trigger == word) {
-            Some(s) => self.expand_snippet(&s.content, vec![range], cx),
-            None => self.act(cx, |b| b.replace_many(vec![(range, word)])),
+            // Only the bare fragment is a trigger: `suggest` never lists it as a word.
+            Some(s) if self.buffer.slice(range.clone()) == word => {
+                self.expand_snippet(&s.content, vec![range], false, cx)
+            }
+            _ => self.act(cx, |b| b.replace_many(vec![(range, word)])),
         }
         true
     }
@@ -764,15 +767,22 @@ impl Editor {
         crate::snippets::for_scope(&scope)
     }
 
-    /// Put `body` in place of each of `ranges` (one undo step) and start its fields.
-    fn expand_snippet(&mut self, body: &str, ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+    /// Put `body` in place of each of `ranges` (one undo step) and start its fields;
+    /// `selected`: the ranges are the selections `$SELECTION` stands for.
+    fn expand_snippet(
+        &mut self,
+        body: &str,
+        ranges: Vec<Range<usize>>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.end_snippet();
         let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         let name = (self.path().and_then(|p| p.file_name()))
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let mut s = None;
         self.act(cx, |b| {
-            s = crate::snippets::expand(b, body, &ranges, &name, &unit)
+            s = crate::snippets::expand(b, body, &ranges, &name, &unit, selected)
         });
         self.snippet = s;
     }
@@ -819,7 +829,7 @@ impl Editor {
         }
         let snips = self.snippets();
         if let Some((s, ranges)) = crate::snippets::trigger_at(&self.buffer, &snips) {
-            return self.expand_snippet(&s.content, ranges, cx);
+            return self.expand_snippet(&s.content, ranges, false, cx);
         }
         let unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         self.act(cx, |b| b.insert(&unit))
@@ -1860,7 +1870,7 @@ impl Render for Editor {
             .on_action(
                 cx.listener(|this, a: &crate::snippets::InsertSnippet, _, cx| {
                     let ranges = this.buffer.selections().iter().map(|s| s.range()).collect();
-                    this.expand_snippet(&a.0, ranges, cx)
+                    this.expand_snippet(&a.0, ranges, true, cx)
                 }),
             )
             .on_action(

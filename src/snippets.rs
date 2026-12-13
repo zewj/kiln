@@ -556,12 +556,14 @@ pub struct Session {
 
 /// Replace each of `ranges` with `body` (one undo step) and select field 1. None when there
 /// are no fields left to visit. Starts the buffer's edit log for `Session::sync`.
+/// `selected`: the ranges are selections for `$SELECTION` (a trigger is not).
 pub fn expand(
     b: &mut Buffer,
     body: &str,
     ranges: &[Range<usize>],
     file_name: &str,
     unit: &str,
+    selected: bool,
 ) -> Option<Session> {
     let body = body.replace("\r\n", "\n");
     let mut groups: BTreeMap<u32, Vec<Range<usize>>> = BTreeMap::new();
@@ -572,7 +574,11 @@ pub fn expand(
             .chars()
             .take_while(|c| matches!(c, ' ' | '\t'))
             .collect();
-        let selection = b.slice(r.clone());
+        let selection = if selected {
+            b.slice(r.clone())
+        } else {
+            String::new()
+        };
         let v = Vars {
             file_name,
             selection: &selection,
@@ -802,7 +808,7 @@ mod tests {
         b.set_selection(Selection::caret(2));
         b.add_cursor(7);
         let (s, ranges) = trigger_at(&b, &snips).unwrap();
-        let session = expand(&mut b, &s.content.clone(), &ranges, "a.rs", "    ");
+        let session = expand(&mut b, &s.content.clone(), &ranges, "a.rs", "    ", false);
         assert!(session.is_some());
         assert_eq!(b.text(), "fn x() {\n    \n}\n  fn x() {\n      \n  }");
         assert_eq!(sel_texts(&b), vec!["x", "x"]);
@@ -812,7 +818,7 @@ mod tests {
 
     fn start(body: &str) -> (Buffer, Session) {
         let mut b = Buffer::from_str("");
-        let s = expand(&mut b, body, std::slice::from_ref(&(0..0)), "", "\t").unwrap();
+        let s = expand(&mut b, body, std::slice::from_ref(&(0..0)), "", "\t", false).unwrap();
         (b, s)
     }
 
@@ -879,6 +885,17 @@ mod tests {
     }
 
     #[test]
+    fn a_trigger_is_not_the_selection() {
+        let mut b = Buffer::from_str("log");
+        let body = "console.log(${1:$SELECTION});$0";
+        expand(&mut b, body, std::slice::from_ref(&(0..3)), "", "\t", false);
+        assert_eq!(b.text(), "console.log();");
+        b.undo();
+        expand(&mut b, body, std::slice::from_ref(&(0..3)), "", "\t", true);
+        assert_eq!(b.text(), "console.log(log);");
+    }
+
+    #[test]
     fn no_fields_means_no_session() {
         let mut b = Buffer::from_str("");
         assert!(
@@ -887,7 +904,8 @@ mod tests {
                 "plain$0 text",
                 std::slice::from_ref(&(0..0)),
                 "",
-                "\t"
+                "\t",
+                false
             )
             .is_none()
         );
