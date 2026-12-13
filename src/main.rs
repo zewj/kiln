@@ -209,11 +209,23 @@ fn saved_bounds(p: session::Placement, cx: &App) -> Option<WindowBounds> {
         return None;
     }
     let b = Bounds::new(gpui::point(px(p.x), px(p.y)), size(px(p.w), px(p.h)));
-    Some(if p.maximized {
+    let remember = settings::get(cx).remember_full_screen;
+    Some(restored_bounds(&p, b, remember))
+}
+
+/// The kind of window to reopen `p` as, at `b`: full screen only with `remember_full_screen`.
+fn restored_bounds(
+    p: &session::Placement,
+    b: Bounds<gpui::Pixels>,
+    remember: bool,
+) -> WindowBounds {
+    if p.full_screen && remember {
+        WindowBounds::Fullscreen(b)
+    } else if p.maximized {
         WindowBounds::Maximized(b)
     } else {
         WindowBounds::Windowed(b)
-    })
+    }
 }
 
 /// What closing a window does before it goes.
@@ -428,6 +440,35 @@ fn autosave(saver: Arc<Saver>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_screen_comes_back_only_when_remembered() {
+        let b = Bounds::new(gpui::point(px(1.), px(2.)), size(px(800.), px(600.)));
+        let p = |maximized, full_screen| session::Placement {
+            x: 1.,
+            y: 2.,
+            w: 800.,
+            h: 600.,
+            maximized,
+            full_screen,
+        };
+        assert_eq!(
+            restored_bounds(&p(false, true), b, true),
+            WindowBounds::Fullscreen(b)
+        );
+        assert_eq!(
+            restored_bounds(&p(false, true), b, false),
+            WindowBounds::Windowed(b)
+        );
+        assert_eq!(
+            restored_bounds(&p(true, false), b, true),
+            WindowBounds::Maximized(b)
+        );
+        assert_eq!(
+            restored_bounds(&p(false, false), b, true),
+            WindowBounds::Windowed(b)
+        );
+    }
 
     #[test]
     fn only_the_last_window_closes_with_hot_exit() {

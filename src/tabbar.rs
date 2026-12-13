@@ -10,6 +10,8 @@ use std::rc::Rc;
 pub struct TabInfo {
     pub title: SharedString,
     pub dirty: bool,
+    /// Draw the title in the accent colour: dirty, with `highlight_modified_tabs` on.
+    pub tint: bool,
     pub tooltip: Option<SharedString>,
     /// One of the group's multi-selected tabs (the active one included).
     pub selected: bool,
@@ -140,7 +142,9 @@ pub fn tab_bar(
                 } else {
                     ui(|u| u.chrome)
                 })
-                .text_color(if is_active || is_selected {
+                .text_color(if tab.tint {
+                    ui(|u| u.accent)
+                } else if is_active || is_selected {
                     ui(|u| u.fg)
                 } else {
                     ui(|u| u.dim)
