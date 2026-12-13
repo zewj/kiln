@@ -207,7 +207,11 @@ pub struct Editor {
     mini_start: f32,
     /// Whether the last render drew the minimap.
     mini_shown: Cell<bool>,
+    /// Set by the workspace: whether another open editor already has this path.
+    pub(crate) path_taken: Option<PathTaken>,
 }
+
+pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
 
 impl Editor {
     pub fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
@@ -244,6 +248,7 @@ impl Editor {
             mini_drag: Rc::default(),
             mini_start: 0.,
             mini_shown: Cell::new(false),
+            path_taken: None,
         }
     }
 
@@ -477,6 +482,18 @@ impl Editor {
         let rx = cx.prompt_for_new_path(&dir, name.as_deref());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
+            // Two tabs on one file would silently overwrite each other's saves.
+            let taken = this
+                .update(cx, |this, _| this.path_taken.clone())
+                .ok()
+                .flatten();
+            if let Some(taken) = taken
+                && cx.update(|_, app| taken(&path, app)).unwrap_or(false)
+            {
+                let msg = format!("{} is open in another tab", path.display());
+                this.update(cx, |this, cx| this.set_status(msg, cx)).ok();
+                return;
+            }
             this.update(cx, |this, cx| {
                 let result = this.buffer.save_as(&path);
                 this.reset_highlighter(); // the new extension may mean a new language

@@ -220,6 +220,20 @@ impl Workspace {
     fn add(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         // Redraw (title, tabs) whenever an editor changes.
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        let (ws, me) = (cx.entity().downgrade(), editor.entity_id());
+        editor.update(cx, |ed, _| {
+            ed.path_taken = Some(std::rc::Rc::new(move |path, cx| {
+                let want = canonical(path);
+                ws.upgrade().is_some_and(|ws| {
+                    ws.read(cx)
+                        .find(|e| {
+                            e.entity_id() != me
+                                && e.read(cx).path().is_some_and(|p| canonical(p) == want)
+                        })
+                        .is_some()
+                })
+            }));
+        });
         // Clicking into an editor makes its pane the focused one.
         let id = editor.entity_id();
         cx.on_focus(&editor.focus_handle(cx), window, move |this, _, cx| {
@@ -258,9 +272,9 @@ impl Workspace {
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // shortcut: the same file cannot be open twice as independent buffers (last save would
         // win and lose the other's edits); share one buffer between views once splits exist.
-        let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let want = key(&path);
-        if let Some((p, i)) = self.find(|e| e.read(cx).path().is_some_and(|p| key(p) == want)) {
+        let want = canonical(&path);
+        if let Some((p, i)) = self.find(|e| e.read(cx).path().is_some_and(|p| canonical(p) == want))
+        {
             return self.activate_in(p, i, window, cx);
         }
         match Buffer::open(&path) {
@@ -996,4 +1010,9 @@ impl EntityInputHandler for Workspace {
     ) -> Option<usize> {
         None
     }
+}
+
+/// Same file, whatever spelling the path was opened with.
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
