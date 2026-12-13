@@ -3,7 +3,9 @@
 //! A background thread parses the whole file once and publishes the parser state every
 //! `CHECKPOINT_LINES` lines. Drawing a line parses on the UI thread from the nearest known
 //! state at or above it, so a jump deep into a big file costs at most that many lines once
-//! the thread has passed it.
+//! the thread has passed it. The thread also keeps the spans of every line (for the minimap).
+//! After an edit, old data below it stays as stale (drawn until replaced), and the re-parse
+//! stops as soon as its state matches the old one again in unchanged text.
 
 use crate::buffer::Buffer;
 use ropey::Rope;
@@ -38,12 +40,37 @@ pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
 /// The background parser publishes a state every this many lines.
 pub const CHECKPOINT_LINES: usize = 128;
 
-/// States the background parser has published: `states[k]` is the state at the start of line
-/// `k * CHECKPOINT_LINES`. `states[0]` is always there.
+/// What the background parser has published. Data at or below `fresh` may be stale: computed
+/// for an older text and shifted by the line-count change of each edit since. Stale spans are
+/// drawn until fresh ones are ready, and a re-parse stops early once its state matches a stale
+/// checkpoint in text that has not changed since `base`.
 struct Checkpoints {
     /// Bumped on every edit; a parser started for an older generation stops at its next push.
     generation: u64,
-    states: Vec<State>,
+    /// `(line, state at the start of line)`, sorted by line, about `CHECKPOINT_LINES` apart.
+    /// `(0, _)` is always there. Entries at lines `<= fresh` are fresh, the rest stale.
+    states: Vec<(usize, State)>,
+    /// Spans of every line the parser reached; empty if unknown. Lines `>= fresh` are stale.
+    spans: Vec<Vec<Span>>,
+    fresh: usize,
+    /// The text of the last complete parse; `None` before one. All stale data below
+    /// `converge_from` (and below the edits since `base`) was computed for it.
+    base: Option<Rope>,
+    /// A re-parse may not stop above this line: data above it may come from a text between
+    /// `base` and now (an edit landed while a re-parse was running).
+    converge_from: usize,
+    /// Lines parsed by background parsers so far.
+    #[cfg(test)]
+    parsed: usize,
+    /// Background parsers return after the first publish at or past this line.
+    #[cfg(test)]
+    stop_at: usize,
+}
+
+impl Checkpoints {
+    fn done(&self) -> bool {
+        self.fresh >= self.spans.len()
+    }
 }
 
 type Shared = Arc<Mutex<Checkpoints>>;
@@ -107,6 +134,7 @@ impl Highlighter {
             Self::for_path(None, "")
         } else {
             let mut h = Self::for_path(b.path.as_deref(), &b.line_text(0));
+            lock(&h.shared).spans = vec![Vec::new(); b.len_lines()];
             h.spawn_worker(b);
             h
         }
@@ -132,7 +160,15 @@ impl Highlighter {
             lines: BTreeMap::new(),
             shared: Arc::new(Mutex::new(Checkpoints {
                 generation: 0,
-                states: vec![start],
+                states: vec![(0, start)],
+                spans: Vec::new(),
+                fresh: 0,
+                base: None,
+                converge_from: 0,
+                #[cfg(test)]
+                parsed: 0,
+                #[cfg(test)]
+                stop_at: usize::MAX,
             })),
             worker: None,
             ran_out: false,
@@ -154,14 +190,59 @@ impl Highlighter {
         self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
-    /// Forget everything from `line` on; call after an edit touching `line`, with the edited
-    /// buffer. Restarts the background parser from the last checkpoint before `line`.
+    /// Call after an edit whose lowest changed line is `line`, with the edited buffer. Marks
+    /// everything from `line` on stale, shifted by the change in line count, and restarts the
+    /// background parser from the last checkpoint at or before `line`.
     pub fn invalidate(&mut self, line: usize, b: &Buffer) {
         drop(self.lines.split_off(&line));
+        let lines = b.len_lines();
         {
             let mut c = lock(&self.shared);
+            // `spans` has a slot per line of the text before the edit, or none at all.
+            let delta = if c.spans.is_empty() {
+                0
+            } else {
+                lines as isize - c.spans.len() as isize
+            };
             c.generation += 1;
-            c.states.truncate(line / CHECKPOINT_LINES + 1);
+            // A running re-parse already replaced the stale data above its frontier, and the
+            // checkpoint at it, with data for a text that is neither `base` nor the current one.
+            let from = if c.done() {
+                0
+            } else {
+                c.converge_from.max(c.fresh + 1)
+            };
+            c.converge_from = if from > line {
+                from.saturating_add_signed(delta).max(line + 1)
+            } else {
+                from
+            };
+            c.fresh = c.fresh.min(line);
+            // Guess: the lines just below `line` were inserted or removed. The re-parse checks
+            // the real extent of the edit (see `unchanged_from`) before trusting stale data.
+            c.states.retain_mut(|(l, _)| {
+                if *l <= line {
+                    return true;
+                }
+                match l.checked_add_signed(delta) {
+                    Some(n) if n > line => {
+                        *l = n;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if !c.spans.is_empty() {
+                let at = (line + 1).min(c.spans.len());
+                if delta > 0 {
+                    let added = std::iter::repeat_n(Vec::new(), delta.unsigned_abs());
+                    c.spans.splice(at..at, added);
+                } else {
+                    let end = at.saturating_add(delta.unsigned_abs()).min(c.spans.len());
+                    c.spans.drain(at..end);
+                }
+                c.spans.resize(lines, Vec::new());
+            }
         }
         if self.worker.is_some() {
             self.spawn_worker(b);
@@ -205,7 +286,7 @@ impl Highlighter {
                 i += 1;
             }
         }
-        self.cached(line)
+        self.lines.get(&line).map(|(s, _)| s.as_slice())
     }
 
     /// The latest known state at or before the start of `line`: the end of a UI-parsed line or a
@@ -214,18 +295,24 @@ impl Highlighter {
         let ui = self.lines.range(..line).next_back();
         let (start, state) = {
             let c = lock(&self.shared);
-            let k = (line / CHECKPOINT_LINES).min(c.states.len() - 1);
+            // Fresh checkpoints only: a parse from a stale state would be cached as fresh.
+            let k = c.states.partition_point(|(l, _)| *l <= line.min(c.fresh)) - 1;
             match ui {
-                Some((&l, (_, s))) if l + 1 >= k * CHECKPOINT_LINES => (l + 1, s.clone()),
-                _ => (k * CHECKPOINT_LINES, c.states[k].clone()),
+                Some((&l, (_, s))) if l + 1 >= c.states[k].0 => (l + 1, s.clone()),
+                _ => c.states[k].clone(),
             }
         };
         (line - start < CHECKPOINT_LINES || !self.worker_running()).then_some((start, state))
     }
 
-    /// Spans for `line` if already parsed; never parses (for the minimap).
-    pub fn cached(&self, line: usize) -> Option<&[Span]> {
-        self.lines.get(&line).map(|(s, _)| s.as_slice())
+    /// Spans for `line` if already known, maybe stale (from before an edit, shifted);
+    /// never parses. For the minimap, and for lines `line_within` can't reach yet.
+    pub fn cached(&self, line: usize) -> Option<Vec<Span>> {
+        if let Some((s, _)) = self.lines.get(&line) {
+            return Some(s.clone());
+        }
+        let c = lock(&self.shared);
+        c.spans.get(line).filter(|s| !s.is_empty()).cloned()
     }
 
     /// Whether the most recent `line_within` call ran out of budget. Describes that call only:
@@ -272,29 +359,123 @@ fn parse_line(text: &str, state: &mut State, styler: &Styler) -> Vec<Span> {
         .collect()
 }
 
-/// Parse `rope` from the last checkpoint to the end, publishing a state every
-/// `CHECKPOINT_LINES` lines. Stops as soon as `generation` is stale.
+/// First line of `new` from which on every line is unchanged since `old` (same text, shifted
+/// by the line-count difference). Found by comparing the two texts backwards from the end.
+fn unchanged_from(old: &Rope, new: &Rope) -> usize {
+    let (mut a, mut b) = (
+        old.chunks_at_byte(old.len_bytes()).0,
+        new.chunks_at_byte(new.len_bytes()).0,
+    );
+    let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]);
+    let mut same = 0;
+    loop {
+        if x.is_empty() {
+            match a.prev() {
+                Some(s) => x = s.as_bytes(),
+                None => break,
+            }
+            continue;
+        }
+        if y.is_empty() {
+            match b.prev() {
+                Some(s) => y = s.as_bytes(),
+                None => break,
+            }
+            continue;
+        }
+        let n = x.len().min(y.len());
+        let (tx, ty) = (&x[x.len() - n..], &y[y.len() - n..]);
+        if tx != ty {
+            same += tx
+                .iter()
+                .rev()
+                .zip(ty.iter().rev())
+                .take_while(|(p, q)| p == q)
+                .count();
+            break;
+        }
+        same += n;
+        (x, y) = (&x[..x.len() - n], &y[..y.len() - n]);
+    }
+    // The line holding the first unchanged byte may still differ before it; the next one
+    // starts after an unchanged newline, so it starts a line in both texts.
+    new.byte_to_line(new.len_bytes() - same) + 1
+}
+
+/// Parse `rope` from the last fresh checkpoint, publishing spans and a state every
+/// `CHECKPOINT_LINES` lines. Stops at the end, when `generation` is stale, or when its state
+/// equals a stale checkpoint in unchanged text: all stale data below is then valid again.
 fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope) {
     let styler = Styler::new(&THEME);
-    let (mut i, mut state) = {
-        let c = lock(shared);
+    let lines = rope.len_lines();
+    let (mut i, mut state, base, converge_from) = {
+        let mut c = lock(shared);
         if c.generation != generation {
             return;
         }
-        let k = c.states.len() - 1;
-        (k * CHECKPOINT_LINES, c.states[k].clone())
+        c.spans.resize(lines, Vec::new());
+        let k = c.states.partition_point(|(l, _)| *l <= c.fresh) - 1;
+        let (i, state) = c.states[k].clone();
+        (i, state, c.base.clone(), c.converge_from)
     };
-    let lines = rope.len_lines();
+    // No complete earlier parse: nothing to converge with.
+    let converge_from = base.map_or(usize::MAX, |old| {
+        converge_from.max(unchanged_from(&old, rope))
+    });
+    let mut last = i; // last published line
+    let mut batch = Vec::with_capacity(CHECKPOINT_LINES);
+    // The first stale checkpoint at or after `i`, and whether there are none left.
+    let mut next: Option<(usize, State)> = None;
+    let mut no_more = false;
     while i < lines {
-        parse_line(&line_text(rope, i), &mut state, &styler);
+        let mut spans = parse_line(&line_text(rope, i), &mut state, &styler);
+        spans.shrink_to_fit();
+        batch.push(spans);
         i += 1;
-        if i % CHECKPOINT_LINES == 0 && i < lines {
-            let mut c = lock(shared);
-            if c.generation != generation || c.states.len() != i / CHECKPOINT_LINES {
-                return;
-            }
-            c.states.push(state.clone());
+        if i >= converge_from && !no_more && next.as_ref().is_none_or(|n| n.0 < i) {
+            let c = lock(shared);
+            next = c
+                .states
+                .get(c.states.partition_point(|(l, _)| *l < i))
+                .cloned();
+            no_more = next.is_none();
         }
+        let converged =
+            i >= converge_from && next.as_ref().is_some_and(|(l, s)| *l == i && *s == state);
+        if !converged && i - last < CHECKPOINT_LINES && i < lines {
+            continue;
+        }
+        let mut c = lock(shared);
+        if c.generation != generation {
+            return;
+        }
+        #[cfg(test)]
+        {
+            c.parsed += batch.len();
+        }
+        c.spans.splice(last..i, batch.drain(..));
+        // Replace the stale checkpoints passed since the last publish; at the end, all left.
+        let from = c.states.partition_point(|(l, _)| *l <= last);
+        let to = if i < lines {
+            c.states.partition_point(|(l, _)| *l <= i)
+        } else {
+            c.states.len()
+        };
+        c.states.drain(from..to);
+        if i < lines {
+            c.states.insert(from, (i, state.clone()));
+        }
+        c.fresh = i;
+        if converged || i == lines {
+            c.fresh = lines;
+            c.base = Some(rope.clone());
+            return;
+        }
+        #[cfg(test)]
+        if i >= c.stop_at {
+            return;
+        }
+        last = i;
     }
 }
 
@@ -393,18 +574,20 @@ mod tests {
         b
     }
 
+    /// Fresh checkpoints.
     fn checkpoints(h: &Highlighter) -> usize {
-        lock(&h.shared).states.len()
+        let c = lock(&h.shared);
+        c.states.iter().filter(|(l, _)| *l <= c.fresh).count()
     }
 
     fn all_checkpoints(b: &Buffer) -> usize {
         (b.len_lines() - 1) / CHECKPOINT_LINES + 1
     }
 
-    /// Wait (bounded) until the background parser has published every checkpoint.
-    fn wait_for_worker(h: &Highlighter, b: &Buffer) {
+    /// Wait (bounded) until the background parser is done: everything fresh.
+    fn wait_for_worker(h: &Highlighter, _: &Buffer) {
         let deadline = Instant::now() + Duration::from_secs(120);
-        while checkpoints(h) < all_checkpoints(b) {
+        while !lock(&h.shared).done() {
             assert!(Instant::now() < deadline, "background parser too slow");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -418,6 +601,150 @@ mod tests {
             let got = h.line(b, l).to_vec();
             assert_eq!(got, fresh.line(b, l), "line {l}");
         }
+    }
+
+    /// The spans the background parser stored for every line equal one sequential pass.
+    fn assert_store_matches_sequential(h: &Highlighter, b: &Buffer) {
+        let mut fresh = Highlighter::for_path(Some(Path::new("a.rs")), "");
+        for l in 0..b.len_lines() {
+            let got = lock(&h.shared).spans[l].clone();
+            assert_eq!(got, fresh.line(b, l), "line {l}");
+        }
+    }
+
+    /// A highlighter without a thread whose background parse ran to the end, so tests can
+    /// run `parse_in_background` step by step.
+    fn parsed(text: &str) -> (Highlighter, Buffer) {
+        let (h, b) = hl("a.rs", text);
+        reparse(&h, &b);
+        (h, b)
+    }
+
+    /// Run one background parse now; returns how many lines it parsed.
+    fn reparse(h: &Highlighter, b: &Buffer) -> usize {
+        let (generation, before) = {
+            let c = lock(&h.shared);
+            (c.generation, c.parsed)
+        };
+        parse_in_background(&h.shared, generation, b.rope());
+        lock(&h.shared).parsed - before
+    }
+
+    fn edit_at(h: &mut Highlighter, b: &mut Buffer, line: usize, text: &str) {
+        b.move_to(b.line_start(line), false);
+        b.insert(text);
+        h.invalidate(b.take_edited_line().unwrap(), b);
+    }
+
+    #[test]
+    fn test_edit_keeps_lines_below_coloured_shifted_then_stops_early() {
+        let (mut h, mut b) = parsed(&generated(3_000));
+        let old = h.cached(2_000).unwrap();
+        edit_at(&mut h, &mut b, 0, "x\n");
+        assert_eq!(h.cached(2_001), Some(old), "stale, shifted by the new line");
+        let n = reparse(&h, &b);
+        assert!(n <= 2 * CHECKPOINT_LINES, "{n} lines parsed");
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+        // Removing a line shifts the other way.
+        b.move_to(b.line_start(0), false);
+        b.move_to(b.line_start(1), true);
+        b.backspace();
+        h.invalidate(b.take_edited_line().unwrap(), &b);
+        let n = reparse(&h, &b);
+        assert!(n <= 2 * CHECKPOINT_LINES, "{n} lines parsed");
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+    }
+
+    #[test]
+    fn test_one_char_edit_in_plain_text_stops_early() {
+        let (mut h, mut b) = parsed(&generated(3_000));
+        edit_at(&mut h, &mut b, 1_000, "y");
+        let n = reparse(&h, &b);
+        assert!(n <= 2 * CHECKPOINT_LINES, "{n} lines parsed");
+        assert_store_matches_sequential(&h, &b);
+    }
+
+    #[test]
+    fn test_open_comment_at_top_reparses_to_end_with_worker() {
+        let mut b = rust_buffer(&generated(2_000));
+        let mut h = Highlighter::for_buffer(&b);
+        wait_for_worker(&h, &b);
+        let before = lock(&h.shared).parsed;
+        // Rust block comments nest: the old `*/` now closes the inner one only.
+        edit_at(&mut h, &mut b, 0, "/*");
+        assert!(h.cached(1_500).is_some(), "stale spans drawn meanwhile");
+        wait_for_worker(&h, &b);
+        let n = lock(&h.shared).parsed - before;
+        assert!(n >= 2_000 - CHECKPOINT_LINES, "{n} lines parsed");
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+    }
+
+    #[test]
+    fn test_edit_far_below_lowest_edited_line_is_not_trusted_stale() {
+        // One edit in two places: the editor reports only the lowest line.
+        let (mut h, mut b) = parsed(&generated(3_000));
+        let far = b.line_start(2_000);
+        b.replace_many(vec![(0..0, " ".into()), (far..far, "/*".into())]);
+        h.invalidate(b.take_edited_line().unwrap(), &b);
+        reparse(&h, &b);
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+    }
+
+    #[test]
+    fn test_edit_during_reparse_does_not_converge_on_mixed_data() {
+        let (mut h, mut b) = parsed(&generated(3_000));
+        // Everything below line 0 becomes a comment; the re-parse gets only part way.
+        edit_at(&mut h, &mut b, 0, "/*");
+        lock(&h.shared).stop_at = 500;
+        reparse(&h, &b);
+        lock(&h.shared).stop_at = usize::MAX;
+        // Above the old frontier the stale data is comment, as the new text is: it must not
+        // be taken as proof that the older data below the frontier is right too.
+        edit_at(&mut h, &mut b, 200, " ");
+        reparse(&h, &b);
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
+    }
+
+    #[test]
+    fn test_unchanged_from_finds_last_changed_line() {
+        let old = Rope::from_str("a\nb\nc\nd\n");
+        assert_eq!(unchanged_from(&old, &Rope::from_str("a\nX\nc\nd\n")), 2);
+        assert_eq!(unchanged_from(&old, &Rope::from_str("a\nb\nb\nc\nd\n")), 2);
+        assert_eq!(unchanged_from(&old, &Rope::from_str("xa\nb\nc\nd\n")), 1);
+        assert_eq!(unchanged_from(&old, &old.clone()), 1);
+    }
+
+    /// Run with `cargo test --release span_memory -- --ignored --nocapture`: heap held by the
+    /// background parser's spans and checkpoints for a 100k-line Rust file.
+    #[test]
+    #[ignore]
+    fn span_memory() {
+        let src = include_str!("editor.rs");
+        let text = src.repeat(100_000 / src.lines().count() + 1);
+        let b = rust_buffer(&text);
+        let t = Instant::now();
+        let h = Highlighter::for_buffer(&b);
+        wait_for_worker(&h, &b);
+        let c = lock(&h.shared);
+        let spans: usize = c
+            .spans
+            .iter()
+            .map(|s| size_of::<Vec<Span>>() + s.capacity() * size_of::<Span>())
+            .sum();
+        let n: usize = c.spans.iter().map(Vec::len).sum();
+        println!(
+            "{} lines in {:.1}s: {n} spans, {:.1} MB of spans ({} B each), {} checkpoints",
+            b.len_lines(),
+            t.elapsed().as_secs_f64(),
+            spans as f64 / 1e6,
+            size_of::<Span>(),
+            c.states.len()
+        );
     }
 
     #[test]
@@ -453,9 +780,11 @@ mod tests {
         b.move_to(b.line_start(600), false);
         b.insert("/*");
         h.invalidate(b.take_edited_line().unwrap(), &b);
-        assert!(h.cached(599).is_some() && h.cached(700).is_none());
+        // Line 700 is kept as stale spans until the re-parse replaces them.
+        assert!(h.cached(599).is_some() && h.cached(700).is_some());
         wait_for_worker(&h, &b);
         assert_matches_sequential(&mut h, &b);
+        assert_store_matches_sequential(&h, &b);
     }
 
     #[test]
@@ -480,7 +809,7 @@ mod tests {
         }
         assert!(calls < CHECKPOINT_LINES, "{calls} lines parsed");
         let (mut fresh, _) = big();
-        assert_eq!(h.cached(9_000), Some(fresh.line(&b, 9_000)));
+        assert_eq!(h.cached(9_000).as_deref(), Some(fresh.line(&b, 9_000)));
     }
 
     /// Run with `cargo test --release jump_speed -- --ignored --nocapture`: time from opening a
@@ -557,7 +886,7 @@ mod tests {
         let (mut fresh, _) = big();
         assert_eq!(got, fresh.line(&b, 5000));
         // Line 30 is inside the block comment: one comment-colored span.
-        assert_eq!(h.cached(30).map(<[Span]>::len), Some(1));
+        assert_eq!(h.cached(30).map(|s| s.len()), Some(1));
     }
 
     #[test]
@@ -582,7 +911,7 @@ mod tests {
         assert!(h.cached(10).is_none());
         h.line(&b, 9);
         let parsed = h.line_within(&b, 10, &mut zero()).map(<[Span]>::to_vec);
-        assert_eq!(h.cached(10).map(<[Span]>::to_vec), parsed);
+        assert_eq!(h.cached(10), parsed);
         assert!(h.cached(11).is_none());
     }
 

@@ -974,8 +974,8 @@ impl Element for TextArea {
             let mut more = ed.scroll.tick(ed.epoch.elapsed().as_secs_f64(), max);
             let (first, last) =
                 visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
-            // Parse at most a frame's worth of lines; the rest draw plain (an empty span list
-            // falls back to plain text) until later frames catch up.
+            // Parse at most a frame's worth of lines; the rest draw with stale or background
+            // spans if known, else plain (an empty span list), until later frames catch up.
             let mut budget = FRAME_BUDGET;
             let spans = (first..last)
                 .map(
@@ -983,7 +983,7 @@ impl Element for TextArea {
                         Some(s) => s.to_vec(),
                         None => {
                             more = true;
-                            vec![]
+                            ed.highlighter.cached(l).unwrap_or_default()
                         }
                     },
                 )
