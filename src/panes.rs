@@ -45,7 +45,7 @@ impl Layout {
     }
 
     /// Fit to use: fractions finite and rising strictly from 0 to 1, and 1..=`MAX_PANES` cells
-    /// that are non-empty and inside them.
+    /// that are non-empty, inside them and don't overlap.
     pub fn is_valid(&self) -> bool {
         let fracs = |f: &[f32]| {
             f.len() >= 2
@@ -58,6 +58,11 @@ impl Layout {
             && fracs(&self.rows)
             && (1..=MAX_PANES).contains(&self.cells.len())
             && (self.cells.iter()).all(|&[x0, y0, x1, y1]| x0 < x1 && y0 < y1 && x1 < nc && y1 < nr)
+            && (self.cells.iter().enumerate()).all(|(i, a)| {
+                self.cells[i + 1..]
+                    .iter()
+                    .all(|b| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1])
+            })
     }
 
     /// `[x, y, w, h]` per cell in a `w` by `h` area, with `divider` px between neighbours.
@@ -136,9 +141,21 @@ impl<T> Panes<T> {
         if self.items.len() >= MAX_PANES || l.rows.len() != 2 || half * width < MIN_PANE_PX {
             return None;
         }
-        // shortcut: assumes a one-row layout's cells run left to right, as every preset's do.
-        l.cols.insert(x1, l.cols[x0] + half);
-        l.cells = (0..=self.items.len()).map(|i| [i, 0, i + 1, 1]).collect();
+        // Rebuild the boundaries from the cells' edges, so a cell spanning several columns (a
+        // restored layout) splits at its middle without leaving a duplicate boundary.
+        let mut spans: Vec<(f32, f32)> = (l.cells.iter())
+            .map(|&[a, _, b, _]| (l.cols[a], l.cols[b]))
+            .collect();
+        let (a, b) = spans[f];
+        spans[f] = (a, a + half);
+        spans.insert(f + 1, (a + half, b));
+        let mut cols: Vec<f32> = spans.iter().flat_map(|&(a, b)| [a, b]).collect();
+        cols.extend([0.0, 1.0]);
+        cols.sort_by(f32::total_cmp);
+        cols.dedup();
+        let at = |x: f32| cols.iter().position(|&c| c == x).unwrap_or(0);
+        l.cells = spans.iter().map(|&(a, b)| [at(a), 0, at(b), 1]).collect();
+        l.cols = cols;
         self.items.insert(f + 1, item);
         self.focused = f + 1;
         Some(f + 1)
@@ -253,6 +270,33 @@ impl<T> Panes<Tabs<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 7: `is_valid` lets a hand-edited session put two groups in one cell; the later
+    /// group hides the other's tabs.
+    #[test]
+    fn review7_is_valid_rejects_overlapping_cells() {
+        let l = Layout {
+            cells: vec![[0, 0, 1, 1], [0, 0, 1, 1]],
+            ..Layout::columns(1)
+        };
+        assert!(!l.is_valid(), "{l:?}");
+    }
+
+    /// Review 7: a restored one-row layout whose cell spans two columns passes `is_valid`, and
+    /// splitting it inserts a duplicate boundary: a zero-width group and an invalid layout.
+    #[test]
+    fn review7_split_of_a_spanning_cell_stays_valid() {
+        let l = Layout {
+            cols: vec![0.0, 0.5, 1.0],
+            rows: vec![0.0, 1.0],
+            cells: vec![[0, 0, 2, 1]],
+        };
+        assert!(l.is_valid());
+        let mut p = Panes::new('a');
+        p.set_layout(l, || 'x');
+        p.split('b', W);
+        assert_sane(&p);
+    }
 
     const W: f32 = 1000.0;
 
