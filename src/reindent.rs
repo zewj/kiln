@@ -100,8 +100,9 @@ pub fn reindent_buffer(b: &mut Buffer, syn: &Syntax) {
 /// Paste and Indent's text for one caret: `text`'s lines moved so their least indent becomes
 /// `indent` (the caret line's), keeping relative indents, written with spaces or tabs `width`
 /// columns wide. `first_too`: the text goes at the line start, so its first line is indented
-/// as well; else it follows text on the caret's line and goes in as it is. A first line with no
-/// indent of its own (copied from mid-line) doesn't count for the least indent.
+/// as well; else it follows text on the caret's line and goes in as it is. An unindented first
+/// line doesn't count for the least indent when it looks copied from mid-line: no trailing line
+/// break, and a later line at the least indent closes a bracket (`if a {` ... `    }`).
 pub fn indent_paste(
     text: &str,
     indent: &str,
@@ -114,8 +115,13 @@ pub fn indent_paste(
     let lead = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
     let cols = |l: &str| crate::display::cols(l[..lead(l)].chars(), width);
     let blank = |l: &str| l.trim().is_empty();
-    // Whole lines (ending in a line break) start at their line's start, so the first counts.
-    let first_counts = lead(lines[0]) > 0 || text.ends_with('\n');
+    let rest = || lines[1..].iter().filter(|l| !blank(l));
+    let rest_least = rest().map(|l| cols(l)).min();
+    let mid_line = lead(lines[0]) == 0
+        && !text.ends_with('\n')
+        && rest()
+            .any(|l| Some(cols(l)) == rest_least && l.trim_start().starts_with(['}', ')', ']']));
+    let first_counts = !mid_line;
     let least = (lines.iter().enumerate())
         .filter(|&(i, l)| !blank(l) && (i > 0 || first_counts))
         .map(|(_, l)| cols(l))
@@ -390,4 +396,9 @@ mod tests {
         assert_eq!(b.rope().to_string(), "{\n\u{c}\n  x;\n    y;\n}");
     }
 
+    #[test]
+    fn paste_keeps_a_block_copied_from_column_zero_without_its_last_break() {
+        let got = indent_paste("for x in y:\n    print(x)", "    ", true, true, 4);
+        assert_eq!(got, "    for x in y:\n        print(x)");
+    }
 }
