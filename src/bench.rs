@@ -922,6 +922,49 @@ fn bench_big_scroll() {
 
 #[test]
 #[ignore]
+fn bench_big_fold() {
+    let _s = serial();
+    println!("\n== folding, 2M lines");
+    let mut b = huge();
+    report("Fold All (brackets, comments, indent)", 3, || {
+        let mut s = FrameSim::new(std::mem::take(&mut b));
+        let d = timed(|| s.fold_level(1)).1;
+        assert_eq!(s.folds.folds().len(), 100_000);
+        b = std::mem::take(&mut s.buffer);
+        d
+    });
+    // Typing at the end with every function folded: the folds shift, none is rescanned.
+    let mut s = FrameSim::new(b);
+    s.fold_level(1);
+    let end = s.buffer.len_chars();
+    s.buffer.set_selection(Selection::caret(end));
+    s.reveal = true;
+    s.frame();
+    report("folded: type 'a' at end + frame", 21, || {
+        timed(|| {
+            s.buffer.type_text("a");
+            s.reveal = true;
+            s.frame()
+        })
+        .1
+    });
+    // The gutter on hover: fold markers for a screen of lines.
+    let f = crate::fold::Folder {
+        syn: crate::fold::syntax_for(Some("rs")),
+        rope: s.buffer.rope(),
+        tab: 4,
+        max: 400,
+    };
+    report("gutter markers, 41 lines mid-file", 21, || {
+        timed(|| (1_000_000..1_000_041).filter(|&l| f.foldable(l)).count()).1
+    });
+    report("Fold at caret (enclosing), mid-file", 7, || {
+        timed(|| black_box(f.enclosing(1_000_010))).1
+    });
+}
+
+#[test]
+#[ignore]
 fn bench_big_edit() {
     let _s = serial();
     println!("\n== edits, 2M lines");

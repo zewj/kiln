@@ -400,19 +400,20 @@ fn indent_of(b: &Buffer, tab: usize, line: usize) -> Option<usize> {
     leading_cols(line_chars(b, line), tab, GUIDE_SCAN)
 }
 
-/// Whether `line` only closes brackets (see `fold::is_closer`).
-fn closer_of(b: &Buffer, line: usize) -> bool {
-    crate::fold::is_closer(b.line_prefix(line, GUIDE_SCAN).trim())
+/// Fold regions of `b`: brackets, comments and headings for its file type, else indentation.
+fn folder(b: &Buffer, tab: usize) -> crate::fold::Folder<'_> {
+    let ext = b.path.as_deref().and_then(|p| p.extension());
+    crate::fold::Folder {
+        syn: crate::fold::syntax_for(ext.and_then(|e| e.to_str())),
+        rope: b.rope(),
+        tab,
+        max: GUIDE_SCAN,
+    }
 }
 
 /// The region `line` heads, if any.
 fn region(b: &Buffer, tab: usize, line: usize) -> Option<Region> {
-    crate::fold::region_at(
-        line,
-        b.len_lines(),
-        |l| indent_of(b, tab, l),
-        |l| closer_of(b, l),
-    )
+    folder(b, tab).region_at(line)
 }
 
 /// Where `line` breaks into rows `cols` wide.
@@ -426,20 +427,7 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
 
 /// The regions `level` deep (1: the outermost), for Fold Level.
 fn level_regions(b: &Buffer, tab: usize, level: usize) -> Vec<Region> {
-    if let Some(heads) = crate::fold::line_heads(b.rope(), tab, GUIDE_SCAN) {
-        let n = b.len_lines();
-        return crate::fold::regions_at_depth(level - 1, n, |l| heads[l].0, |l| heads[l].1);
-    }
-    // One walk down the rope rather than a lookup per line.
-    let indents: Vec<Option<usize>> = (b.rope().lines())
-        .map(|l| leading_cols(l.chars(), tab, GUIDE_SCAN))
-        .collect();
-    crate::fold::regions_at_depth(
-        level - 1,
-        b.len_lines(),
-        |l| indents[l],
-        |l| closer_of(b, l),
-    )
+    folder(b, tab).level(level - 1)
 }
 
 /// Bring the highlighter, folds and row layout up to date with the buffer's edits since the
@@ -1381,12 +1369,7 @@ impl Editor {
             let mut low = None;
             for s in b.selections() {
                 let line = b.line_of(s.head);
-                if let Some(r) = crate::fold::enclosing(
-                    line,
-                    b.len_lines(),
-                    |l| indent_of(b, tab, l),
-                    |l| closer_of(b, l),
-                ) {
+                if let Some(r) = folder(b, tab).enclosing(line) {
                     ed.folds.add(r);
                     low = Some(low.map_or(r.start, |l: usize| l.min(r.start)));
                 }
@@ -3280,9 +3263,7 @@ impl Element for TextArea {
                 // Fold arrows: always on folded lines, on every foldable line while hovered.
                 let arrow = if folds.at(line).is_some() {
                     Some("\u{25b8}")
-                } else if ed.gutter_hover
-                    && crate::fold::foldable(line, total, |l| indent_of(b, tab_size, l))
-                {
+                } else if ed.gutter_hover && folder(b, tab_size).foldable(line) {
                     Some("\u{25be}")
                 } else {
                     None
@@ -4099,6 +4080,8 @@ mod tests {
     #[test]
     fn folds_follow_buffer_edits() {
         let mut b = Buffer::from_str("x\nfn a() {\n    y\n}\nfn b() {\n    z\n}");
+        // Markdown: indentation alone, so re-indenting a header can break its region.
+        b.path = Some("notes.md".into());
         let mut f = FoldSet::default();
         f.set_lines(b.len_lines());
         f.add(region(&b, 4, 1).unwrap());
@@ -4151,11 +4134,7 @@ mod tests {
     fn perf_fold_level_110k_lines() {
         let b = Buffer::from_str(&"fn f() {\n    let x = 1;\n    g(x);\n}\n".repeat(27_500));
         let t = std::time::Instant::now();
-        let indents: Vec<Option<usize>> = (b.rope().lines())
-            .map(|l| leading_cols(l.chars(), 4, GUIDE_SCAN))
-            .collect();
-        let regions =
-            crate::fold::regions_at_depth(0, b.len_lines(), |l| indents[l], |l| closer_of(&b, l));
+        let regions = level_regions(&b, 4, 1);
         let find = t.elapsed();
         let mut f = FoldSet::default();
         f.set_lines(b.len_lines());
