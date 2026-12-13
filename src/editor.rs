@@ -102,7 +102,7 @@ actions!(
         Fold,
         Unfold,
         UnfoldAll,
-        FoldLevel1,
+        FoldAll,
         FoldLevel2,
         FoldLevel3,
         FoldLevel4,
@@ -197,7 +197,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-}", Unfold, c),
         K::new("ctrl-k ctrl-0", UnfoldAll, c),
         K::new("ctrl-k ctrl-j", UnfoldAll, c),
-        K::new("ctrl-k ctrl-1", FoldLevel1, c),
+        K::new("ctrl-k ctrl-1", FoldAll, c),
         K::new("ctrl-k ctrl-2", FoldLevel2, c),
         K::new("ctrl-k ctrl-3", FoldLevel3, c),
         K::new("ctrl-k ctrl-4", FoldLevel4, c),
@@ -747,8 +747,15 @@ impl Editor {
         let lh = self.layout.as_ref().map_or(20., |l| l.line_height / px(1.));
         let (top, into) = self.top_row(lh);
         let Some(from) = f(self) else { return };
-        // A caret now folded away goes to the end of the fold's header line.
+        // A caret now folded away goes to the end of the fold's header line, kept in view.
         let folds = &self.folds;
+        let b = &self.buffer;
+        if b.selections()
+            .iter()
+            .any(|s| folds.is_hidden(b.line_of(s.head)))
+        {
+            self.autoscroll = Some(Reveal::Keyboard);
+        }
         self.buffer.move_heads(|b, h| {
             let header = folds.header_of(b.line_of(h))?;
             Some(b.line_end(header))
@@ -852,6 +859,27 @@ impl Editor {
         let Some(w) = &mut self.wrap else {
             return self.act(cx, |b| b.vertical(delta, extend));
         };
+        // A step onto a folded-away line unfolds it rather than skipping the fold.
+        if delta.abs() == 1 && !self.folds.is_empty() {
+            let b = &self.buffer;
+            let mut low: Option<usize> = None;
+            for s in b.selections() {
+                let line = b.line_of(s.head);
+                let wr = w.wrap(b, line);
+                let r = wr.row_of(s.head - b.line_start(line));
+                let next = match delta {
+                    1 if r + 1 == wr.rows() => line + 1,
+                    -1 if r == 0 && line > 0 => line - 1,
+                    _ => continue,
+                };
+                if let Some(h) = self.folds.reveal(next) {
+                    low = Some(low.map_or(h, |l| l.min(h)));
+                }
+            }
+            if let Some(h) = low {
+                w.edited(b, h);
+            }
+        }
         let f = &self.folds;
         self.buffer.tracked(|b| {
             b.vertical_with(extend, |b, head, goal| {
@@ -1522,7 +1550,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::fold))
             .on_action(cx.listener(Self::unfold))
             .on_action(cx.listener(Self::unfold_all))
-            .on_action(cx.listener(|this, _: &FoldLevel1, _, cx| this.fold_level(1, cx)))
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold_level(1, cx)))
             .on_action(cx.listener(|this, _: &FoldLevel2, _, cx| this.fold_level(2, cx)))
             .on_action(cx.listener(|this, _: &FoldLevel3, _, cx| this.fold_level(3, cx)))
             .on_action(cx.listener(|this, _: &FoldLevel4, _, cx| this.fold_level(4, cx)))
@@ -2497,6 +2525,49 @@ mod tests {
         let mut w = WrapView::new(&long, false, 6, 4);
         assert_eq!(w.total(&long, &FoldSet::default()), 1);
         assert_eq!(w.wrap(&long, 0).rows(), 1);
+    }
+
+    /// Feed `b`'s pending edit to `f` as `sync_edits` does.
+    fn follow(b: &mut Buffer, f: &mut FoldSet) {
+        let (line, tail) = (b.take_edited_line().unwrap(), b.take_edited_tail());
+        f.map_edit(line, tail.unwrap_or(0), b.len_lines(), |l| region(b, 4, l));
+    }
+
+    #[test]
+    fn folds_follow_buffer_edits() {
+        let mut b = Buffer::from_str("x\nfn a() {\n    y\n}\nfn b() {\n    z\n}");
+        let mut f = FoldSet::default();
+        f.set_lines(b.len_lines());
+        f.add(region(&b, 4, 1).unwrap());
+        f.add(region(&b, 4, 4).unwrap());
+        // Typing on a folded header keeps it folded.
+        b.set_selection(Selection::caret(b.line_start(1) + 4));
+        b.insert("q");
+        follow(&mut b, &mut f);
+        assert_eq!(
+            f.folds().iter().map(|r| r.start).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        // Deleting the line above moves both folds up.
+        b.set_selection(Selection::caret(0));
+        b.select_lines();
+        b.delete_lines();
+        follow(&mut b, &mut f);
+        assert_eq!(
+            f.folds().iter().map(|r| r.start).collect::<Vec<_>>(),
+            [0, 3]
+        );
+        // Indenting a header past its body breaks the region: that fold goes.
+        b.set_selection(Selection::caret(b.line_start(3)));
+        b.insert("        ");
+        follow(&mut b, &mut f);
+        assert_eq!(
+            f.folds()
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            [(0, 2)]
+        );
     }
 
     #[test]

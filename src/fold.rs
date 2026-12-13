@@ -232,6 +232,9 @@ impl FoldSet {
 
     /// Unfold every fold hiding `line`; the lowest header unfolded, if any.
     pub fn reveal(&mut self, line: usize) -> Option<usize> {
+        if !self.is_hidden(line) {
+            return None;
+        }
         let low = self.header_of(line)?;
         self.folds.retain(|f| !(f.start < line && line <= f.end));
         self.rebuild();
