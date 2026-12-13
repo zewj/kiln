@@ -1,10 +1,15 @@
 //! Hot exit: what a window had open, saved to `Session.json` on close and put back on the next
 //! launch without a file argument. Pure data plus file I/O; the workspace does the GPUI side.
 
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -46,6 +51,70 @@ pub struct Tab {
     /// The file's modified time when the buffer last matched disk, so a later outside change
     /// is still noticed after a restore.
     pub mtime: Option<SystemTime>,
+    /// Set Syntax's choice, or None for the syntax the path picks.
+    pub syntax: Option<String>,
+}
+
+/// What autosave compares to see whether anything changed since its last write.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Key {
+    /// The session with every tab's `text` left out.
+    pub session: Session,
+    /// Per tab in order: (editor id, buffer version, dirty), standing in for the text.
+    pub marks: Vec<(u64, u64, bool)>,
+}
+
+/// A session taken on the UI thread without copying any text: ropes clone cheaply.
+pub struct Snapshot {
+    pub key: Key,
+    /// Per tab in order: the unsaved text, or None.
+    pub texts: Vec<Option<Rope>>,
+}
+
+impl Snapshot {
+    /// The session to write, with the unsaved text put back in (slow for big buffers).
+    pub fn into_session(self) -> Session {
+        let mut s = self.key.session;
+        let tabs = s.panes.iter_mut().flat_map(|p| &mut p.tabs);
+        for (t, text) in tabs.zip(self.texts) {
+            t.text = text.map(String::from);
+        }
+        s
+    }
+}
+
+/// Writes one folder's `Session.json` for autosave and close alike: one write at a time, and a
+/// snapshot never replaces a newer one that landed first.
+pub struct Saver {
+    dir: PathBuf,
+    taken: AtomicU64,
+    written: Mutex<u64>,
+}
+
+impl Saver {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            taken: AtomicU64::new(0),
+            written: Mutex::new(0),
+        }
+    }
+
+    /// Take one when the snapshot is taken; it orders the saves.
+    pub fn ticket(&self) -> u64 {
+        self.taken.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Write `s` unless a later ticket already wrote; false if skipped.
+    pub fn save(&self, ticket: u64, s: &Session) -> io::Result<bool> {
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        if ticket <= *written {
+            return Ok(false);
+        }
+        save(&self.dir, s)?;
+        *written = ticket;
+        Ok(true)
+    }
 }
 
 impl Session {
@@ -185,6 +254,7 @@ mod tests {
                             text: Some("héllo\nworld".into()),
                             crlf: true,
                             mtime: Some(t),
+                            syntax: Some("Python".into()),
                         },
                         unsaved(None, "untitled"),
                     ],
@@ -200,6 +270,86 @@ mod tests {
         save(&d, &s).unwrap();
         assert_eq!(load(&d), Some(s));
         // No temp file is left behind.
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn a_session_written_before_set_syntax_was_stored_still_loads() {
+        let d = tmp_dir("oldformat");
+        let old = r#"{"root":null,"sidebar":true,"panes":[{"tabs":[{"path":null,
+            "sels":[[1,1]],"scroll_y":0.0,"text":"hi","crlf":false,"mtime":null}],
+            "active":0}],"focused":0}"#;
+        std::fs::write(d.join(SESSION_FILE), old).unwrap();
+        let s = load(&d).unwrap();
+        assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("hi"));
+        assert_eq!(s.panes[0].tabs[0].syntax, None);
+    }
+
+    fn snapshot(version: u64, caret: usize) -> Snapshot {
+        Snapshot {
+            key: Key {
+                session: Session {
+                    panes: vec![Pane {
+                        tabs: vec![Tab {
+                            sels: vec![(caret, caret)],
+                            ..Default::default()
+                        }],
+                        active: 0,
+                    }],
+                    ..Default::default()
+                },
+                marks: vec![(7, version, true)],
+            },
+            texts: vec![Some(Rope::from_str("abc"))],
+        }
+    }
+
+    #[test]
+    fn the_key_changes_with_an_edit_a_caret_or_the_root_but_not_otherwise() {
+        let k = snapshot(3, 1).key;
+        assert_eq!(k, snapshot(3, 1).key);
+        assert_ne!(k, snapshot(4, 1).key);
+        assert_ne!(k, snapshot(3, 2).key);
+        let mut rooted = snapshot(3, 1).key;
+        rooted.session.root = Some(PathBuf::from("x"));
+        assert_ne!(k, rooted);
+    }
+
+    #[test]
+    fn a_snapshot_becomes_the_session_with_its_text() {
+        let s = snapshot(3, 1).into_session();
+        assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("abc"));
+        assert_eq!(s.panes[0].tabs[0].sels, vec![(1, 1)]);
+    }
+
+    fn one_tab(text: &str) -> Session {
+        Session {
+            panes: vec![Pane {
+                tabs: vec![unsaved(None, &text.repeat(200_000))],
+                active: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quick_saves_from_two_threads_leave_the_newest_valid_session() {
+        let d = tmp_dir("race");
+        let saver = std::sync::Arc::new(Saver::new(d.clone()));
+        // A snapshot taken earlier never replaces a later one, whatever order they land in.
+        let (older, newer) = (saver.ticket(), saver.ticket());
+        assert!(saver.save(newer, &one_tab("b")).unwrap());
+        assert!(!saver.save(older, &one_tab("a")).unwrap());
+        assert_eq!(load(&d), Some(one_tab("b")));
+        for _ in 0..5 {
+            let (older, newer) = (saver.ticket(), saver.ticket());
+            let s = saver.clone();
+            let late = std::thread::spawn(move || s.save(older, &one_tab("a")).unwrap());
+            saver.save(newer, &one_tab("b")).unwrap();
+            late.join().unwrap();
+            assert_eq!(load(&d), Some(one_tab("b")));
+        }
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
         assert_eq!(names.len(), 1);
     }

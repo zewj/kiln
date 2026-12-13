@@ -870,6 +870,11 @@ impl Buffer {
         }
     }
 
+    /// Bumped on every text change (restarts at 0 on reload).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     fn mark_edited(&mut self, char_idx: usize) {
         self.version += 1;
         let line = self.line_of(char_idx);

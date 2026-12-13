@@ -275,6 +275,11 @@ impl Highlighter {
         .unwrap_or_else(|| Self::for_buffer(b))
     }
 
+    /// Set Syntax's choice, if one is in force.
+    pub fn forced_syntax(&self) -> Option<&'static str> {
+        self.forced.as_ref().map(|_| self.syntax_name())
+    }
+
     /// Name of the syntax this highlights as, e.g. "Rust" or "Plain Text".
     pub fn syntax_name(&self) -> &'static str {
         &self.syntax.name

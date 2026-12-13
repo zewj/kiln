@@ -373,6 +373,11 @@ impl Editor {
         true
     }
 
+    /// Set Syntax's choice, if one is in force.
+    pub fn forced_syntax(&self) -> Option<&'static str> {
+        self.highlighter.forced_syntax()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.buffer.dirty
     }

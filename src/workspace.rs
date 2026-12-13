@@ -322,6 +322,12 @@ impl Workspace {
 
     /// What this window has open, for hot exit. Clean untitled tabs are left out.
     pub fn session(&self, cx: &gpui::App) -> Session {
+        self.snapshot(cx).into_session()
+    }
+
+    /// `session` without copying any text, cheap enough for autosave to take on a timer.
+    pub fn snapshot(&self, cx: &gpui::App) -> session::Snapshot {
+        let (mut marks, mut texts) = (vec![], vec![]);
         let panes = self.panes.items().iter().map(|tabs| {
             let mut out = session::Pane::default();
             for (i, e) in tabs.items().iter().enumerate() {
@@ -335,22 +341,29 @@ impl Workspace {
                 }
                 let view = ed.view_state();
                 let (sels, scroll_y) = view.parts();
+                marks.push((e.entity_id().as_u64(), b.version(), dirty));
+                texts.push(dirty.then(|| b.rope().clone()));
                 out.tabs.push(session::Tab {
                     path: path.map(Path::to_path_buf),
                     sels: sels.as_slice().iter().map(|s| (s.anchor, s.head)).collect(),
                     scroll_y,
-                    text: dirty.then(|| b.rope().to_string()),
+                    text: None,
                     crlf: b.crlf,
                     mtime: b.disk_mtime,
+                    syntax: ed.forced_syntax().map(String::from),
                 });
             }
             out
         });
-        Session {
+        let session = Session {
             root: Some(self.root.clone()),
             sidebar: self.show_sidebar,
             panes: panes.collect(),
             focused: self.panes.focused(),
+        };
+        session::Snapshot {
+            key: session::Key { session, marks },
+            texts,
         }
     }
 
@@ -1714,6 +1727,10 @@ fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
     Some(cx.new(|cx| {
         let mut ed = Editor::with_buffer(buffer, cx);
         ed.restore_view(&view, cx);
+        // A syntax no longer installed falls back to the one the path picks.
+        if let Some(name) = &t.syntax {
+            ed.set_syntax(name, cx);
+        }
         ed
     }))
 }

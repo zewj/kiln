@@ -30,10 +30,10 @@ mod tabs;
 mod tree;
 mod workspace;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, WeakEntity, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 use session::Session;
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 use workspace::Workspace;
 
 fn main() {
@@ -53,6 +53,9 @@ fn main() {
         let restore = settings::get(cx).hot_exit && path.is_none();
         let owns_session = restore || !stored.as_ref().is_some_and(Session::has_unsaved);
         let session = stored.filter(|_| restore).map(Session::sanitized);
+        let saver = dir
+            .filter(|_| owns_session)
+            .map(|d| Arc::new(session::Saver::new(d)));
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         cx.open_window(
@@ -67,6 +70,10 @@ fn main() {
                     ws.update(cx, |ws, cx| ws.set_status(errors.join(" | "), cx));
                 }
 
+                if let Some(saver) = &saver {
+                    autosave(ws.downgrade(), saver.clone(), cx);
+                }
+
                 // Save the session and close, or ask before closing with unsaved changes.
                 let confirmed = Rc::new(Cell::new(false));
                 let w = ws.clone();
@@ -74,13 +81,12 @@ fn main() {
                     if confirmed.get() {
                         return true;
                     }
-                    if owns_session
-                        && settings::get(cx).hot_exit
-                        && let Some(dir) = &dir
+                    if settings::get(cx).hot_exit
+                        && let Some(saver) = &saver
                     {
                         let s = w.read(cx).session(cx);
-                        match session::save(dir, &s) {
-                            Ok(()) => return true,
+                        match saver.save(saver.ticket(), &s) {
+                            Ok(_) => return true,
                             Err(e) => w.update(cx, |w, cx| {
                                 w.set_status(format!("Could not save the session: {e}"), cx)
                             }),
@@ -106,4 +112,43 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// How often hot exit writes the session while kiln runs, so a crash loses at most this much.
+const AUTOSAVE_EVERY: Duration = Duration::from_secs(10);
+
+/// While hot exit is on, write the session every `AUTOSAVE_EVERY` if anything changed. The
+/// snapshot is taken on the UI thread (no text copied); the text and the write go to the
+/// background. One write at a time: the loop waits for each before the next tick.
+fn autosave(ws: WeakEntity<Workspace>, saver: Arc<session::Saver>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut last: Option<session::Key> = None;
+        loop {
+            cx.background_executor().timer(AUTOSAVE_EVERY).await;
+            let Some(ws) = ws.upgrade() else { return };
+            let snap = cx.update(|cx| {
+                let snap = settings::get(cx)
+                    .hot_exit
+                    .then(|| ws.read(cx).snapshot(cx))?;
+                (last.as_ref() != Some(&snap.key)).then(|| (saver.ticket(), snap))
+            });
+            let Some((ticket, snap)) = snap else {
+                continue;
+            };
+            let key = snap.key.clone();
+            let s = saver.clone();
+            let saved = cx
+                .background_spawn(async move { s.save(ticket, &snap.into_session()) })
+                .await;
+            match saved {
+                Ok(_) => last = Some(key),
+                Err(e) => {
+                    ws.update(cx, |w, cx| {
+                        w.set_status(format!("Could not save the session: {e}"), cx)
+                    });
+                }
+            }
+        }
+    })
+    .detach();
 }
