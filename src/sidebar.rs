@@ -76,7 +76,6 @@ impl Sidebar {
     }
 
     /// Drops the highlight, e.g. when the active tab has no file.
-    #[allow(dead_code)] // shortcut: Workspace wires this on main
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.tree.clear_selection();
         cx.notify();

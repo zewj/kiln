@@ -64,6 +64,15 @@ actions!(
         AddNextOccurrence,
         AddCursorAbove,
         AddCursorBelow,
+        DuplicateLine,
+        DeleteLine,
+        MoveLineUp,
+        MoveLineDown,
+        SelectLine,
+        Indent,
+        Outdent,
+        SplitIntoLines,
+        JoinLines,
     ]
 );
 
@@ -113,6 +122,15 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-d", AddNextOccurrence, c),
         K::new("ctrl-alt-up", AddCursorAbove, c),
         K::new("ctrl-alt-down", AddCursorBelow, c),
+        K::new("ctrl-shift-d", DuplicateLine, c),
+        K::new("ctrl-shift-k", DeleteLine, c),
+        K::new("ctrl-shift-up", MoveLineUp, c),
+        K::new("ctrl-shift-down", MoveLineDown, c),
+        K::new("ctrl-l", SelectLine, c),
+        K::new("ctrl-]", Indent, c),
+        K::new("ctrl-[", Outdent, c),
+        K::new("ctrl-shift-l", SplitIntoLines, c),
+        K::new("ctrl-j", JoinLines, c),
     ]
 }
 
@@ -611,6 +629,10 @@ impl Render for Editor {
             SelectHome => |b| b.home(true), SelectEnd => |b| b.end(true),
             DocStart => |b| b.doc_start(false), DocEnd => |b| b.doc_end(false),
             SelectDocStart => |b| b.doc_start(true), SelectDocEnd => |b| b.doc_end(true),
+            DuplicateLine => |b| b.duplicate_lines(), DeleteLine => |b| b.delete_lines(),
+            MoveLineUp => |b| b.move_lines(true), MoveLineDown => |b| b.move_lines(false),
+            SelectLine => |b| b.select_lines(), SplitIntoLines => |b| b.split_into_lines(),
+            Indent => |b| b.indent(), Outdent => |b| b.outdent(), JoinLines => |b| b.join_lines(),
         );
 
         el.child(

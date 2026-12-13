@@ -1010,7 +1010,6 @@ impl Buffer {
 
     /// Ctrl+Shift+D: a caret duplicates its line (caret moves to the lower copy);
     /// a selection duplicates its text right after it and selects the copy.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn duplicate_lines(&mut self) {
         let all = self.all();
         let mut parts: Vec<(Range<usize>, String)> = Vec::new();
@@ -1064,7 +1063,6 @@ impl Buffer {
 
     /// Ctrl+Shift+K: delete every line a selection covers; the caret keeps its
     /// column on the line that follows (the one above when the last line goes).
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn delete_lines(&mut self) {
         let all = self.all();
         let (blocks, of) = self.line_blocks(&all);
@@ -1106,7 +1104,6 @@ impl Buffer {
 
     /// Ctrl+Shift+Up/Down: swap each block of covered lines with the line
     /// above/below; a block already at that edge stays.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn move_lines(&mut self, up: bool) {
         let all = self.all();
         let (blocks, of) = self.line_blocks(&all);
@@ -1154,7 +1151,6 @@ impl Buffer {
 
     /// Ctrl+L: extend each selection to whole lines, newline included; a
     /// selection already ending at a line start takes that line too.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn select_lines(&mut self) {
         self.map(|b, s| {
             let r = s.range();
@@ -1171,7 +1167,6 @@ impl Buffer {
     }
 
     /// Ctrl+]: indent every touched line by one tab (if it starts with one) or 4 spaces.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn indent(&mut self) {
         self.reindent(|b, line| {
             let unit = if b.line_prefix(line, 1) == "\t" {
@@ -1184,7 +1179,6 @@ impl Buffer {
     }
 
     /// Ctrl+[: remove one leading tab, or up to 4 leading spaces, from every touched line.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn outdent(&mut self) {
         self.reindent(|b, line| {
             let head = b.line_prefix(line, 4);
@@ -1226,7 +1220,6 @@ impl Buffer {
     }
 
     /// Ctrl+Shift+L: each selection spanning several lines becomes one per line.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn split_into_lines(&mut self) {
         let all = self.all();
         let pi = self.primary_index(&all);
@@ -1254,7 +1247,6 @@ impl Buffer {
     /// Ctrl+J: join each touched line with the next (a multi-line selection joins
     /// only its own lines), replacing the newline and the next line's leading
     /// whitespace with one space.
-    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
     pub fn join_lines(&mut self) {
         let all = self.all();
         let n = self.len_lines();

@@ -251,6 +251,8 @@ impl Workspace {
     fn place(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         let i = self.panes.focused_item_mut().open(editor, |_| false);
         self.activate(i, window, cx);
+        // A newly opened file is worth expanding folders for; a tab switch is not.
+        self.reveal_active(true, cx);
     }
 
     fn activate_in(&mut self, pane: usize, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -262,10 +264,17 @@ impl Workspace {
         self.panes.focused_item_mut().set_active(i);
         let ed = self.active_editor().clone();
         window.focus(&ed.focus_handle(cx), cx);
-        if let Some(p) = ed.read(cx).path().map(Path::to_path_buf) {
-            self.sidebar.update(cx, |s, cx| s.reveal(&p, true, cx));
-        }
+        self.reveal_active(false, cx);
         cx.notify();
+    }
+
+    /// Highlight the active file in the sidebar, or nothing for an untitled tab.
+    fn reveal_active(&mut self, expand: bool, cx: &mut Context<Self>) {
+        let path = self.active_editor().read(cx).path().map(Path::to_path_buf);
+        self.sidebar.update(cx, |s, cx| match path {
+            Some(p) => s.reveal(&p, expand, cx),
+            None => s.clear_selection(cx),
+        });
     }
 
     /// Show the editor for `path`, opening the file if no editor has it yet.
