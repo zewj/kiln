@@ -61,6 +61,24 @@ fn moved(s: Selection, to: usize, extend: bool) -> Selection {
     }
 }
 
+/// Where pre-edit position `p` lands after `parts` (ascending, disjoint, pre-edit
+/// coordinates). Inside removed text it clamps to the part's start; at an
+/// insertion point `after` puts it past the inserted text.
+fn shift(parts: &[(Range<usize>, String)], p: usize, after: bool) -> usize {
+    let mut delta = 0isize;
+    for (r, t) in parts {
+        if r.start > p || (r.start == p && r.is_empty() && !after) {
+            break;
+        }
+        let ins = t.chars().count() as isize;
+        if p < r.end {
+            return (r.start as isize + delta + if after { ins } else { 0 }) as usize;
+        }
+        delta += ins - r.len() as isize;
+    }
+    (p as isize + delta) as usize
+}
+
 #[derive(Default)]
 pub struct Buffer {
     rope: Rope,
@@ -373,28 +391,64 @@ impl Buffer {
         }
         self.goals.clear();
         self.set_all(carets, pi);
-        let after = self.state();
 
         if merge {
+            let after = self.state();
             let last = self.undo.last_mut().unwrap();
             for (lp, p) in last.parts.iter_mut().zip(&stored) {
                 lp.inserted.push_str(&p.inserted);
             }
             last.after = after;
+            self.redo.clear();
+            self.update_dirty();
         } else {
-            // The saved state is in the redo stack, which this edit discards.
-            if self.saved_at > self.undo.len() {
-                self.saved_lost = true;
-            }
-            self.undo.push(Edit {
-                parts: stored,
-                before,
-                after,
-            });
+            self.record(stored, before);
         }
-        self.redo.clear();
         self.can_merge = typed;
+    }
+
+    /// Push an applied edit as a new undo step; the current selections are its `after`.
+    fn record(&mut self, parts: Vec<Part>, before: Sels) {
+        // The saved state is in the redo stack, which this edit discards.
+        if self.saved_at > self.undo.len() {
+            self.saved_lost = true;
+        }
+        let after = self.state();
+        self.undo.push(Edit {
+            parts,
+            before,
+            after,
+        });
+        self.redo.clear();
         self.update_dirty();
+    }
+
+    /// Apply `parts` (pre-edit coordinates, ascending, disjoint) as one undo step
+    /// that typing never merges into, then select `sels` (post-edit coordinates).
+    fn commit(&mut self, parts: Vec<(Range<usize>, String)>, sels: Vec<Selection>, pi: usize) {
+        let stored: Vec<Part> = parts
+            .into_iter()
+            .filter(|(r, t)| !(r.is_empty() && t.is_empty()))
+            .map(|(r, t)| Part {
+                at: r.start,
+                removed: self.slice(r),
+                inserted: t,
+            })
+            .collect();
+        let before = self.state();
+        if let Some(first) = stored.first() {
+            self.mark_edited(first.at);
+        }
+        for p in stored.iter().rev() {
+            self.rope.remove(p.at..p.at + p.removed.chars().count());
+            self.rope.insert(p.at, &p.inserted);
+        }
+        self.goals.clear();
+        self.set_all(sels, pi);
+        self.can_merge = false;
+        if !stored.is_empty() {
+            self.record(stored, before);
+        }
     }
 
     /// Replace `range` with `text`, leaving a caret after the insertion.
@@ -863,6 +917,331 @@ impl Buffer {
             anchor: r.start,
             head: r.end,
         });
+    }
+
+    // ---- line commands ----
+
+    /// First and last line `s` covers; a non-empty selection ending at
+    /// column 0 does not cover that last line.
+    fn line_span(&self, s: Selection) -> (usize, usize) {
+        let r = s.range();
+        let (first, last) = (self.line_of(r.start), self.line_of(r.end));
+        if last > first && r.end == self.line_start(last) {
+            (first, last - 1)
+        } else {
+            (first, last)
+        }
+    }
+
+    /// Line blocks covered by `all` with overlapping or touching ones merged,
+    /// plus each selection's block index.
+    fn line_blocks(&self, all: &[Selection]) -> (Vec<(usize, usize)>, Vec<usize>) {
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        let mut of = Vec::with_capacity(all.len());
+        for s in all {
+            let (f, l) = self.line_span(*s);
+            match blocks.last_mut() {
+                Some((_, pl)) if f <= *pl + 1 => *pl = (*pl).max(l),
+                _ => blocks.push((f, l)),
+            }
+            of.push(blocks.len() - 1);
+        }
+        (blocks, of)
+    }
+
+    /// Every line touched by `all`, ascending, once each.
+    fn touched_lines(&self, all: &[Selection]) -> Vec<usize> {
+        let mut lines: Vec<usize> = all
+            .iter()
+            .flat_map(|s| {
+                let (f, l) = self.line_span(*s);
+                f..=l
+            })
+            .collect();
+        lines.dedup();
+        lines
+    }
+
+    /// Ctrl+Shift+D: a caret duplicates its line (caret moves to the lower copy);
+    /// a selection duplicates its text right after it and selects the copy.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn duplicate_lines(&mut self) {
+        let all = self.all();
+        let mut parts: Vec<(Range<usize>, String)> = Vec::new();
+        let mut prev_line = None;
+        for s in &all {
+            let (at, text) = if s.is_empty() {
+                let l = self.line_of(s.head);
+                if prev_line.replace(l) == Some(l) {
+                    continue;
+                }
+                let start = self.line_start(l);
+                (start, self.slice(start..self.line_end(l)) + "\n")
+            } else {
+                (s.range().end, self.slice(s.range()))
+            };
+            parts.push((at..at, text));
+        }
+        // Stable: at a shared point a selection's copy comes before a line copy.
+        parts.sort_by_key(|(r, _)| r.start);
+        parts.dedup_by(|cur, prev| {
+            let same = cur.0 == prev.0;
+            if same {
+                prev.1.push_str(&cur.1);
+            }
+            same
+        });
+        let sels = all
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    return Selection::caret(shift(&parts, s.head, true));
+                }
+                let start = shift(&parts, s.range().end, false);
+                let end = start + s.range().len();
+                if s.reversed() {
+                    Selection {
+                        anchor: end,
+                        head: start,
+                    }
+                } else {
+                    Selection {
+                        anchor: start,
+                        head: end,
+                    }
+                }
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+Shift+K: delete every line a selection covers; the caret keeps its
+    /// column on the line that follows (the one above when the last line goes).
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn delete_lines(&mut self) {
+        let all = self.all();
+        let (blocks, of) = self.line_blocks(&all);
+        let n = self.len_lines();
+        let parts: Vec<_> = blocks
+            .iter()
+            .map(|&(f, l)| {
+                let r = if l + 1 < n {
+                    self.line_start(f)..self.line_start(l + 1)
+                } else if f > 0 {
+                    self.line_end(f - 1)..self.len_chars()
+                } else {
+                    0..self.len_chars()
+                };
+                (r, String::new())
+            })
+            .collect();
+        let width = |line: usize| self.line_end(line) - self.line_start(line);
+        let sels = all
+            .iter()
+            .zip(&of)
+            .map(|(s, &b)| {
+                let (f, l) = blocks[b];
+                // Pre-edit start and width of the line the caret lands on.
+                let (start, w) = if l + 1 < n {
+                    (parts[b].0.start, width(l + 1))
+                } else if f > 0 {
+                    (self.line_start(f - 1), width(f - 1))
+                } else {
+                    (0, 0)
+                };
+                let col = s.head - self.line_start(self.line_of(s.head));
+                Selection::caret(shift(&parts, start, false) + col.min(w))
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+Shift+Up/Down: swap each block of covered lines with the line
+    /// above/below; a block already at that edge stays.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn move_lines(&mut self, up: bool) {
+        let all = self.all();
+        let (blocks, of) = self.line_blocks(&all);
+        let n = self.len_lines();
+        let mut parts = Vec::new();
+        // Per block: (its part, offset of the block's text inside the new text).
+        let mut moves = Vec::with_capacity(blocks.len());
+        for &(f, l) in &blocks {
+            let body = self.slice(self.line_start(f)..self.line_end(l));
+            if up && f > 0 {
+                let other = self.line_text(f - 1);
+                moves.push(Some((parts.len(), 0)));
+                parts.push((
+                    self.line_start(f - 1)..self.line_end(l),
+                    format!("{body}\n{other}"),
+                ));
+            } else if !up && l + 1 < n {
+                let other = self.line_text(l + 1);
+                moves.push(Some((parts.len(), other.chars().count() + 1)));
+                parts.push((
+                    self.line_start(f)..self.line_end(l + 1),
+                    format!("{other}\n{body}"),
+                ));
+            } else {
+                moves.push(None);
+            }
+        }
+        let map = |p: usize, b: usize| match moves[b] {
+            Some((k, off)) => {
+                shift(&parts, parts[k].0.start, false) + off + p - self.line_start(blocks[b].0)
+            }
+            None => shift(&parts, p, false),
+        };
+        let sels = all
+            .iter()
+            .zip(&of)
+            .map(|(s, &b)| Selection {
+                anchor: map(s.anchor, b),
+                head: map(s.head, b),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+L: extend each selection to whole lines, newline included; a
+    /// selection already ending at a line start takes that line too.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn select_lines(&mut self) {
+        self.map(|b, s| {
+            let r = s.range();
+            let last = b.line_of(r.end);
+            Selection {
+                anchor: b.line_start(b.line_of(r.start)),
+                head: if last + 1 < b.len_lines() {
+                    b.line_start(last + 1)
+                } else {
+                    b.len_chars()
+                },
+            }
+        });
+    }
+
+    /// Ctrl+]: indent every touched line by one tab (if it starts with one) or 4 spaces.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn indent(&mut self) {
+        self.reindent(|b, line| {
+            let unit = if b.line_prefix(line, 1) == "\t" {
+                "\t"
+            } else {
+                "    "
+            };
+            (0, unit.to_string())
+        });
+    }
+
+    /// Ctrl+[: remove one leading tab, or up to 4 leading spaces, from every touched line.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn outdent(&mut self) {
+        self.reindent(|b, line| {
+            let head = b.line_prefix(line, 4);
+            let n = if head.starts_with('\t') {
+                1
+            } else {
+                head.chars().take_while(|c| *c == ' ').count()
+            };
+            (n, String::new())
+        });
+    }
+
+    /// Replace the first `n` chars of every touched line with `text`, as `f(line)` says.
+    fn reindent(&mut self, f: impl Fn(&Self, usize) -> (usize, String)) {
+        let all = self.all();
+        let parts: Vec<_> = self
+            .touched_lines(&all)
+            .into_iter()
+            .map(|l| {
+                let (n, text) = f(self, l);
+                let at = self.line_start(l);
+                (at..at + n, text)
+            })
+            .collect();
+        // A selection edge at column 0 stays there, so whole-line selections stay whole.
+        let map = |s: &Selection, p: usize| {
+            let col0 = p == self.line_start(self.line_of(p));
+            shift(&parts, p, s.is_empty() || !col0)
+        };
+        let sels = all
+            .iter()
+            .map(|s| Selection {
+                anchor: map(s, s.anchor),
+                head: map(s, s.head),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+Shift+L: each selection spanning several lines becomes one per line.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn split_into_lines(&mut self) {
+        let all = self.all();
+        let pi = self.primary_index(&all);
+        let (mut v, mut new_pi) = (Vec::new(), 0);
+        for (i, s) in all.iter().enumerate() {
+            if i == pi {
+                new_pi = v.len();
+            }
+            let r = s.range();
+            if self.line_of(r.start) == self.line_of(r.end) {
+                v.push(*s);
+                continue;
+            }
+            let (f, l) = self.line_span(*s);
+            v.extend((f..=l).map(|line| Selection {
+                anchor: r.start.max(self.line_start(line)),
+                head: r.end.min(self.line_end(line)),
+            }));
+        }
+        self.goals.clear();
+        self.set_all(v, new_pi);
+        self.can_merge = false;
+    }
+
+    /// Ctrl+J: join each touched line with the next (a multi-line selection joins
+    /// only its own lines), replacing the newline and the next line's leading
+    /// whitespace with one space.
+    #[allow(dead_code)] // shortcut: keys wired in editor.rs next
+    pub fn join_lines(&mut self) {
+        let all = self.all();
+        let n = self.len_lines();
+        let mut joins: Vec<usize> = all
+            .iter()
+            .flat_map(|s| {
+                let (f, l) = self.line_span(*s);
+                f..l.max(f + 1)
+            })
+            .filter(|&k| k + 1 < n)
+            .collect();
+        joins.dedup();
+        let parts: Vec<_> = joins
+            .into_iter()
+            .map(|k| {
+                let next = self.line_start(k + 1);
+                let ws = self
+                    .line_text(k + 1)
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                (self.line_end(k)..next + ws, " ".to_string())
+            })
+            .collect();
+        let sels = all
+            .iter()
+            .map(|s| Selection {
+                anchor: shift(&parts, s.anchor, false),
+                head: shift(&parts, s.head, false),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
     }
 }
 
@@ -1543,5 +1922,285 @@ mod tests {
         b.backspace();
         b.undo();
         assert_eq!(b.text(), "ab\nab");
+    }
+
+    // ---- line commands ----
+
+    /// Runs `cmd`, checks it is one clean-undoable step that restores text and
+    /// selections both ways, and returns the buffer in its post-command state.
+    fn one_step(mut b: Buffer, cmd: impl Fn(&mut Buffer)) -> Buffer {
+        let (text0, sels0, sel0, n) = (b.text(), b.selections(), b.sel, b.undo.len());
+        let dirty0 = b.dirty;
+        cmd(&mut b);
+        assert_eq!(b.undo.len(), n + 1, "exactly one undo step");
+        assert!(b.dirty);
+        let (text1, sels1, sel1) = (b.text(), b.selections(), b.sel);
+        b.undo();
+        assert_eq!((b.text(), b.selections(), b.sel), (text0, sels0, sel0));
+        assert_eq!(b.dirty, dirty0);
+        b.redo();
+        assert_eq!((b.text(), b.selections(), b.sel), (text1, sels1, sel1));
+        b
+    }
+
+    /// `cmd` changes nothing and records no undo step.
+    fn no_op(mut b: Buffer, cmd: impl Fn(&mut Buffer)) {
+        let (text0, sels0) = (b.text(), b.selections());
+        cmd(&mut b);
+        assert_eq!((b.text(), b.selections()), (text0, sels0));
+        assert!(b.undo.is_empty() && !b.dirty);
+    }
+
+    #[test]
+    fn duplicate_line_moves_caret_down() {
+        let b = one_step(buf("ab\ncd", 1), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "ab\nab\ncd");
+        assert_eq!(b.selections(), vec![c(4)]);
+        let b = one_step(buf("ab", 2), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "ab\nab");
+        assert_eq!(b.selections(), vec![c(5)]);
+        let b = one_step(buf("", 0), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "\n");
+        assert_eq!(b.selections(), vec![c(1)]);
+        let b = one_step(buf("a\n", 2), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "a\n\n");
+        assert_eq!(b.selections(), vec![c(3)]);
+    }
+
+    #[test]
+    fn duplicate_selection_selects_copy() {
+        let b = one_step(multi("abc", &[s(0, 2)], 0), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "ababc");
+        assert_eq!(b.selections(), vec![s(2, 4)]);
+        let b = one_step(multi("abc", &[s(2, 0)], 0), Buffer::duplicate_lines);
+        assert_eq!(b.selections(), vec![s(4, 2)]);
+    }
+
+    #[test]
+    fn duplicate_multi_cursor_once_per_line() {
+        let b = one_step(
+            multi("ab\ncd", &[c(0), c(1), c(4)], 1),
+            Buffer::duplicate_lines,
+        );
+        assert_eq!(b.text(), "ab\nab\ncd\ncd");
+        assert_eq!(b.selections(), vec![c(3), c(4), c(10)]);
+        assert_eq!(b.sel, c(4));
+        // A selection and a caret on one line.
+        let b = one_step(multi("abcd", &[s(0, 1), c(3)], 3), Buffer::duplicate_lines);
+        assert_eq!(b.text(), "abcd\naabcd");
+        assert_eq!(b.selections(), vec![s(6, 7), c(9)]);
+    }
+
+    #[test]
+    fn line_commands_do_not_merge_with_typing() {
+        let mut b = buf("ab", 2);
+        b.insert("x");
+        b.duplicate_lines();
+        b.insert("y");
+        b.undo();
+        assert_eq!(b.text(), "abx\nabx");
+        b.undo();
+        assert_eq!(b.text(), "abx");
+    }
+
+    #[test]
+    fn delete_lines_keeps_column() {
+        let b = one_step(buf("ab\ncd\nef", 4), Buffer::delete_lines);
+        assert_eq!(b.text(), "ab\nef");
+        assert_eq!(b.selections(), vec![c(4)]);
+        // Last line: takes the newline before it, caret goes up.
+        let b = one_step(buf("abc\nd", 5), Buffer::delete_lines);
+        assert_eq!(b.text(), "abc");
+        assert_eq!(b.selections(), vec![c(1)]);
+        let b = one_step(buf("ab", 1), Buffer::delete_lines);
+        assert_eq!(b.text(), "");
+        assert_eq!(b.selections(), vec![c(0)]);
+        // Column clamps to the shorter next line.
+        let b = one_step(buf("abcd\nx", 3), Buffer::delete_lines);
+        assert_eq!(b.text(), "x");
+        assert_eq!(b.selections(), vec![c(1)]);
+        no_op(buf("", 0), Buffer::delete_lines);
+    }
+
+    #[test]
+    fn delete_lines_selection_and_multi() {
+        // Selection ending at column 0 does not take that line.
+        let b = one_step(multi("ab\ncd\nef", &[s(1, 6)], 1), Buffer::delete_lines);
+        assert_eq!(b.text(), "ef");
+        assert_eq!(b.selections(), vec![c(0)]);
+        let b = one_step(
+            multi("a\nb\nc\nd", &[c(0), c(2), c(6)], 2),
+            Buffer::delete_lines,
+        );
+        assert_eq!(b.text(), "c");
+        assert_eq!(b.selections(), vec![c(0)]);
+    }
+
+    #[test]
+    fn move_lines_up_down() {
+        let up = |b: &mut Buffer| b.move_lines(true);
+        let down = |b: &mut Buffer| b.move_lines(false);
+        let b = one_step(buf("a\nbc\nd", 3), up);
+        assert_eq!(b.text(), "bc\na\nd");
+        assert_eq!(b.selections(), vec![c(1)]);
+        let b = one_step(buf("a\nbc\nd", 3), down);
+        assert_eq!(b.text(), "a\nd\nbc");
+        assert_eq!(b.selections(), vec![c(5)]);
+        no_op(buf("a\nb", 1), up);
+        no_op(buf("a\nb", 2), down);
+        no_op(buf("", 0), up);
+    }
+
+    #[test]
+    fn move_lines_blocks_and_edges() {
+        let down = |b: &mut Buffer| b.move_lines(false);
+        let b = one_step(multi("a\nb\nc\nd", &[s(2, 5)], 2), down);
+        assert_eq!(b.text(), "a\nd\nb\nc");
+        assert_eq!(b.selections(), vec![s(4, 7)]);
+        // Two blocks move independently.
+        let b = one_step(multi("a\nb\nc\nd", &[c(2), c(6)], 2), |b| {
+            b.move_lines(true)
+        });
+        assert_eq!(b.text(), "b\na\nd\nc");
+        assert_eq!(b.selections(), vec![c(0), c(4)]);
+        // Adjacent cursors move as one block.
+        let b = one_step(multi("a\nb\nc", &[c(0), c(2)], 0), down);
+        assert_eq!(b.text(), "c\na\nb");
+        assert_eq!(b.selections(), vec![c(2), c(4)]);
+        // A block at the edge stays; the other one moves.
+        let b = one_step(multi("a\nb\nc", &[c(0), c(4)], 0), |b| b.move_lines(true));
+        assert_eq!(b.text(), "a\nc\nb");
+        assert_eq!(b.selections(), vec![c(0), c(2)]);
+    }
+
+    #[test]
+    fn select_lines_grows_by_a_line() {
+        let mut b = buf("ab\ncd\nef", 1);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![s(0, 3)]);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![s(0, 6)]);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![s(0, 8)]);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![s(0, 8)]);
+        assert!(b.undo.is_empty());
+        let mut b = multi("ab\ncd\nef", &[c(0), c(7)], 7);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![s(0, 3), s(6, 8)]);
+        assert_eq!(b.sel, s(6, 8));
+        let mut b = buf("", 0);
+        b.select_lines();
+        assert_eq!(b.selections(), vec![c(0)]);
+    }
+
+    #[test]
+    fn indent_and_outdent() {
+        let b = one_step(buf("ab\ncd", 1), Buffer::indent);
+        assert_eq!(b.text(), "    ab\ncd");
+        assert_eq!(b.selections(), vec![c(5)]);
+        let b = one_step(b, Buffer::outdent);
+        assert_eq!(b.text(), "ab\ncd");
+        assert_eq!(b.selections(), vec![c(1)]);
+        let b = one_step(buf("\tab", 1), Buffer::indent);
+        assert_eq!(b.text(), "\t\tab");
+        let b = one_step(buf("\t  ab", 4), Buffer::outdent);
+        assert_eq!(b.text(), "  ab");
+        assert_eq!(b.selections(), vec![c(3)]);
+        let b = one_step(buf("  ab", 1), Buffer::outdent);
+        assert_eq!(b.text(), "ab");
+        assert_eq!(b.selections(), vec![c(0)]);
+        no_op(buf("ab", 1), Buffer::outdent);
+    }
+
+    #[test]
+    fn indent_selection_and_multi() {
+        // Whole-line selection keeps its column-0 start; end at column 0 is not touched.
+        let b = one_step(multi("ab\ncd\nef", &[s(0, 6)], 0), Buffer::indent);
+        assert_eq!(b.text(), "    ab\n    cd\nef");
+        assert_eq!(b.selections(), vec![s(0, 14)]);
+        let b = one_step(multi("ab\ncd\nef", &[s(4, 1)], 4), Buffer::indent);
+        assert_eq!(b.text(), "    ab\n    cd\nef");
+        assert_eq!(b.selections(), vec![s(12, 5)]);
+        // Two cursors on one line indent it once.
+        let b = one_step(multi("ab", &[c(0), c(2)], 0), Buffer::indent);
+        assert_eq!(b.text(), "    ab");
+        assert_eq!(b.selections(), vec![c(4), c(6)]);
+        let b = one_step(multi("    ab\n  cd", &[s(1, 9)], 1), Buffer::outdent);
+        assert_eq!(b.text(), "ab\ncd");
+        assert_eq!(b.selections(), vec![s(0, 3)]);
+    }
+
+    #[test]
+    fn split_into_lines_per_line() {
+        let mut b = multi("ab\ncd\nef", &[s(1, 7)], 1);
+        b.split_into_lines();
+        assert_eq!(b.selections(), vec![s(1, 2), s(3, 5), s(6, 7)]);
+        let mut b = multi("ab\ncd\nef", &[s(0, 6)], 0);
+        b.split_into_lines();
+        assert_eq!(b.selections(), vec![s(0, 2), s(3, 5)]);
+        // One line plus its newline (Ctrl+L then Ctrl+Shift+L) drops the newline.
+        let mut b = multi("ab\ncd", &[s(0, 3)], 0);
+        b.split_into_lines();
+        assert_eq!(b.selections(), vec![s(0, 2)]);
+        let mut b = multi("a\n\nb", &[s(0, 4)], 0);
+        b.split_into_lines();
+        assert_eq!(b.selections(), vec![s(0, 1), c(2), s(3, 4)]);
+        let mut b = multi("abc d", &[s(2, 0), c(4)], 4);
+        b.split_into_lines();
+        assert_eq!(b.selections(), vec![s(2, 0), c(4)]);
+        assert_eq!(b.sel, c(4));
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn join_lines_eats_indent() {
+        let b = one_step(buf("ab\n   cd\nef", 1), Buffer::join_lines);
+        assert_eq!(b.text(), "ab cd\nef");
+        assert_eq!(b.selections(), vec![c(1)]);
+        no_op(buf("ab", 1), Buffer::join_lines);
+        no_op(buf("", 0), Buffer::join_lines);
+        let b = one_step(buf("a\n", 0), Buffer::join_lines);
+        assert_eq!(b.text(), "a ");
+    }
+
+    #[test]
+    fn line_commands_on_empty_and_trailing_newline() {
+        let b = one_step(buf("", 0), Buffer::indent);
+        assert_eq!(b.text(), "    ");
+        assert_eq!(b.selections(), vec![c(4)]);
+        no_op(buf("", 0), Buffer::outdent);
+        no_op(buf("", 0), Buffer::split_into_lines);
+        // The empty last line of a file ending in "\n" is a real line.
+        let b = one_step(buf("a\nb\n", 2), |b| b.move_lines(false));
+        assert_eq!(b.text(), "a\n\nb");
+        assert_eq!(b.selections(), vec![c(3)]);
+        let b = one_step(buf("a\n", 2), Buffer::delete_lines);
+        assert_eq!(b.text(), "a");
+        assert_eq!(b.selections(), vec![c(0)]);
+    }
+
+    #[test]
+    fn line_command_undo_to_save_point_is_clean() {
+        let (mut b, p) = saved_buf("linecmd", "ab\ncd");
+        b.save().unwrap();
+        b.move_lines(true);
+        assert!(b.dirty);
+        b.undo();
+        assert!(!b.dirty);
+        b.redo();
+        assert!(b.dirty);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn join_lines_selection_and_multi() {
+        // A multi-line selection joins only its own lines.
+        let b = one_step(multi("a\nb\nc\nd", &[s(0, 5)], 0), Buffer::join_lines);
+        assert_eq!(b.text(), "a b c\nd");
+        assert_eq!(b.selections(), vec![s(0, 5)]);
+        let b = one_step(multi("a\nb\nc", &[c(0), c(1)], 0), Buffer::join_lines);
+        assert_eq!(b.text(), "a b\nc");
+        assert_eq!(b.selections(), vec![c(0), c(1)]);
     }
 }
