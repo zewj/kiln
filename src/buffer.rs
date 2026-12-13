@@ -1,7 +1,7 @@
 //! Text buffer: rope storage, multiple selections, undo/redo, load/save.
 //! All positions are char indices into the rope. No UI code lives here.
 
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
 use std::{
     cell::RefCell,
     fs, io,
@@ -258,18 +258,27 @@ fn common_bytes<'a>(
     }
 }
 
-/// How many chars `old` and `new` share at the start, then at the end of the rest. Found a
-/// chunk at a time: equal bytes up to a char boundary are equal chars.
-fn common_ends(old: &Rope, new: &Rope) -> (usize, usize) {
+/// How many chars `old` and `new` share at the start, then at the end of the rest, given that
+/// they share at least their first `head` and last `tail`. Found a chunk at a time: equal bytes
+/// up to a char boundary are equal chars.
+fn common_ends(old: &Rope, new: &Rope, head: usize, tail: usize) -> (usize, usize) {
     let (ol, nl) = (old.len_chars(), new.len_chars());
-    let pre = old.byte_to_char(common_bytes(old.chunks(), new.chunks(), false));
-    fn back(r: &Rope) -> ropey::iter::Chunks<'_> {
+    let head = head.min(ol.min(nl));
+    let (o, n) = (old.slice(head..), new.slice(head..));
+    let pre = head + o.byte_to_char(common_bytes(o.chunks(), n.chunks(), false));
+    let most = ol.min(nl) - pre;
+    if tail >= most {
+        return (pre, most);
+    }
+    // The rest between the shared start and the known shared end, compared from its end.
+    let (o, n) = (old.slice(pre..ol - tail), new.slice(pre..nl - tail));
+    fn back(r: RopeSlice<'_>) -> ropey::iter::Chunks<'_> {
         r.chunks_at_byte(r.len_bytes()).0.reversed()
     }
-    let tail = old.len_bytes() - common_bytes(back(old), back(new), true);
-    let first = old.byte_to_char(tail);
-    let first = first + usize::from(old.char_to_byte(first) < tail);
-    (pre, (ol - first).min(ol.min(nl) - pre))
+    let at = o.len_bytes() - common_bytes(back(o), back(n), true);
+    let first = o.byte_to_char(at);
+    let first = first + usize::from(o.char_to_byte(first) < at);
+    (pre, tail + o.len_chars() - first)
 }
 
 /// Where an undo group starts; see `Buffer::group_undo`.
@@ -2590,7 +2599,24 @@ impl Buffer {
         let steps = self.undo.split_off(n);
         let (old, new) = (&mark.rope, &self.rope);
         let (ol, nl) = (old.len_chars(), new.len_chars());
-        let (pre, suf) = common_ends(old, new);
+        // The steps leave the text before their first part and after their last alone, so
+        // only the span between is compared.
+        let (mut head, mut tail, mut len) = (usize::MAX, usize::MAX, ol);
+        for e in &steps {
+            let (Some(first), Some(last)) = (e.parts.first(), e.parts.last()) else {
+                continue;
+            };
+            head = head.min(first.at);
+            tail = tail.min(len.saturating_sub(last.at + last.removed.chars().count()));
+            for p in &e.parts {
+                len = (len + p.inserted.chars().count()).saturating_sub(p.removed.chars().count());
+            }
+        }
+        if len != nl {
+            (head, tail) = (0, 0);
+        }
+        let (pre, suf) = common_ends(old, new, head, tail);
+        debug_assert_eq!((pre, suf), common_ends(old, new, 0, 0));
         let changed = pre + suf < ol.max(nl);
         if self.saved_at > n {
             if self.saved_at == n + steps.len() {
@@ -2641,12 +2667,15 @@ mod tests {
             ("x😀y", "x😁y"),
             ("ééé", "éé"),
             ("aaa", "aaaa"),
+            ("é", "ũ"),
+            ("éz", "ũz"),
+            ("aéz", "bũz"),
             ("héllo wörld", "héllo, wörld"),
         ];
         for (a, b) in pairs {
             let (a, b) = (Rope::from_str(a), Rope::from_str(b));
-            assert_eq!(common_ends(&a, &b), naive(&a, &b));
-            assert_eq!(common_ends(&b, &a), naive(&b, &a));
+            assert_eq!(common_ends(&a, &b, 0, 0), naive(&a, &b));
+            assert_eq!(common_ends(&b, &a, 0, 0), naive(&b, &a));
         }
         // Many chunks, some shared with the clone.
         let a = Rope::from_str(&long);
@@ -2657,8 +2686,11 @@ mod tests {
                 if at < b.len_chars() {
                     b.remove(at..at + 1);
                 }
-                assert_eq!(common_ends(&a, &b), naive(&a, &b));
-                assert_eq!(common_ends(&b, &a), naive(&b, &a));
+                assert_eq!(common_ends(&a, &b, 0, 0), naive(&a, &b));
+                assert_eq!(common_ends(&b, &a, 0, 0), naive(&b, &a));
+                // Known shared ends, as an edit at `at` gives them.
+                let (h, t) = (at.saturating_sub(1), a.len_chars().saturating_sub(at + 2));
+                assert_eq!(common_ends(&a, &b, h, t), naive(&a, &b));
             }
         }
     }
