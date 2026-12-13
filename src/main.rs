@@ -54,6 +54,13 @@ struct Open {
 }
 impl Global for Open {}
 
+/// Every open window's workspace, for changes that must reach all of them (a file rename).
+pub(crate) fn all_workspaces(cx: &App) -> Vec<gpui::Entity<Workspace>> {
+    cx.try_global::<Open>()
+        .map(|o| o.windows.iter().filter_map(|(_, w)| w.upgrade()).collect())
+        .unwrap_or_default()
+}
+
 fn main() {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
 
@@ -67,6 +74,15 @@ fn main() {
             open.windows.retain(|(w, _)| *w != id);
             if open.windows.is_empty() {
                 cx.quit();
+                return;
+            }
+            // Drop the closed window from the session now, not at the next autosave: a crash in
+            // between would bring back text the user just chose to discard.
+            if let Some(saver) = open.saver.clone()
+                && settings::get(cx).hot_exit
+            {
+                let s = session::Windows::from_snapshots(snapshots(cx));
+                let _ = saver.save(saver.ticket(), &s);
             }
         })
         .detach();

@@ -2601,6 +2601,23 @@ impl Workspace {
                 for (ed, new) in moved {
                     ed.update(cx, |ed, cx| ed.act(cx, |b| b.path = Some(new)));
                 }
+                // Other windows on the same folder: their tabs must follow too, or saving one
+                // would quietly write the old name again.
+                let me = cx.entity_id();
+                let others: Vec<Entity<Editor>> = crate::all_workspaces(cx)
+                    .into_iter()
+                    .filter(|w| w.entity_id() != me)
+                    .flat_map(|w| w.read(cx).all_editors())
+                    .collect();
+                for ed in others {
+                    let new = ed
+                        .read(cx)
+                        .path()
+                        .and_then(|p| files::retarget(p, &t.path, &to));
+                    if let Some(new) = new {
+                        ed.update(cx, |ed, cx| ed.act(cx, |b| b.path = Some(new)));
+                    }
+                }
                 for (p, _) in &mut self.closed {
                     if let Some(new) = files::retarget(p, &t.path, &to) {
                         *p = new;

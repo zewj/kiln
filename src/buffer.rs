@@ -983,7 +983,18 @@ impl Buffer {
                 let new_last = (last + breaks(inserted)).saturating_sub(breaks(removed));
                 (first, last, new_last.max(first))
             })
-            .collect();
+            .fold(Vec::<(usize, usize, usize)>::new(), |mut g, (f, l, n)| {
+                // Parts sharing a line are one span to the folds: their line changes add up.
+                match g.last_mut() {
+                    Some(p) if f <= p.1 => {
+                        let delta = (p.2 as isize - p.1 as isize) + (n as isize - l as isize);
+                        p.1 = p.1.max(l);
+                        p.2 = (p.1 as isize + delta).max(p.0 as isize) as usize;
+                    }
+                    _ => g.push((f, l, n)),
+                }
+                g
+            });
         self.line_parts += g.len();
         if self.line_parts > MAX_LINE_PARTS {
             self.line_edits = vec![];

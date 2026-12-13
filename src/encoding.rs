@@ -38,7 +38,8 @@ fn invalid(msg: String) -> io::Error {
 }
 
 /// Decode a file: a UTF-8 or UTF-16 BOM picks the encoding, else UTF-8. Bytes that aren't
-/// valid in it read as Windows 1252, which takes any bytes and saves them back unchanged.
+/// valid in it read as Windows 1252, which maps every byte to a char and back. Line endings are
+/// still normalised like any file's, so mixed CR/LF bytes (binary files) can change on save.
 pub fn decode(bytes: Vec<u8>) -> (String, Encoding) {
     let enc = match bytes.as_slice() {
         [0xEF, 0xBB, 0xBF, ..] => Encoding::Utf8Bom,

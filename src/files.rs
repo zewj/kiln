@@ -50,6 +50,20 @@ pub fn validate_name(name: &str, dir: &Path, renaming: Option<&Path>) -> Result<
         {
             return Err("Name cannot contain < > : \" | ? *".into());
         }
+        // Windows drops these, so the name on disk would not be the one asked for.
+        if part.ends_with(['.', ' ']) {
+            return Err("Name cannot end in a dot or a space".into());
+        }
+        // Device names: writing to `NUL` (even `nul.txt`) throws the text away.
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if device {
+            return Err(format!("{part} is a reserved device name"));
+        }
     }
     let to = parts.iter().fold(dir.to_path_buf(), |p, part| p.join(part));
     if let Some(old) = renaming {
@@ -107,6 +121,12 @@ pub fn trash(path: &Path) -> std::io::Result<()> {
     let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI;
     // The shell wants a full path without the \\?\ prefix, ended by two NULs.
     let full = std::path::absolute(path)?;
+    // Windows strips trailing dots and spaces here, which would name a different file.
+    if full.file_name() != path.file_name() {
+        return Err(std::io::Error::other(
+            "this name can't be sent to the Recycle Bin (it ends in a dot or a space)",
+        ));
+    }
     let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
     let mut op = SHFILEOPSTRUCTW {
@@ -161,6 +181,35 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn validate_refuses_device_names_and_trailing_dots_or_spaces() {
+        let root = tree("devices");
+        for bad in [
+            "NUL", "nul.txt", "CON", "com1", "LPT9.log", "a/aux", "x.", "y ", "d./z",
+        ] {
+            assert!(
+                validate_name(bad, &root, None).is_err(),
+                "{bad} was allowed"
+            );
+        }
+        for good in ["null", "console.rs", "com10", ".gitignore", "a.b"] {
+            assert!(
+                validate_name(good, &root, None).is_ok(),
+                "{good} was refused"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trash_refuses_a_name_windows_would_change() {
+        // GetFullPathNameW strips the trailing dot, so the shell would act on `x` instead.
+        let root = tree("trashdot");
+        fs::write(root.join("x"), "keep").unwrap();
+        assert!(trash(&root.join("x.")).is_err());
+        assert!(root.join("x").exists());
+    }
 
     #[test]
     fn validate_refuses_empty_separators_dots_and_existing() {

@@ -618,6 +618,29 @@ mod review_tests {
     }
 
     #[test]
+    fn two_breaks_added_on_a_fold_end_line_keep_the_fold() {
+        let mut b = Buffer::from_str("def f():\n    g(x, y, z)\nb");
+        let mut s = folded(&b, 0);
+        b.set_selection(Selection::caret(0));
+        let t = b.text();
+        let hits: Vec<usize> = t.match_indices(", ").map(|(i, _)| i).collect();
+        let edits = hits
+            .iter()
+            .map(|&i| (i..i + 2, ",\n      ".to_string()))
+            .collect();
+        b.replace_keeping_selections(edits);
+        sync(&mut b, &mut s);
+        assert_eq!(
+            s.folds(),
+            &[Region {
+                start: 0,
+                end: 3,
+                closer: false
+            }]
+        );
+    }
+
+    #[test]
     fn review_save_tidy_around_a_fold_keeps_it() {
         let mut b = Buffer::from_str("a \nfn f() {\n    x\n}\nb ");
         let mut s = folded(&b, 1);

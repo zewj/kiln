@@ -14,6 +14,15 @@ use std::{
 };
 
 pub const SESSION_FILE: &str = "Session.json";
+/// Where a Session.json that can't be read is moved, so the next save doesn't destroy it.
+pub const BAD_SESSION_FILE: &str = "Session.unreadable.json";
+
+fn lenient_encoding<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::encoding::Encoding, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
 
 /// Most tabs a restore opens. Tabs with unsaved text are always kept; clean files fill the rest.
 pub const MAX_TABS: usize = 200;
@@ -86,7 +95,9 @@ pub struct Tab {
     pub top: Option<(usize, f32)>,
     /// Whether the text is written back with lone CR (old Mac) line ends.
     pub cr: bool,
-    /// What the text is written back as.
+    /// What the text is written back as. An unknown name (from another kiln version) reads as
+    /// UTF-8 rather than failing the whole session.
+    #[serde(deserialize_with = "lenient_encoding")]
     pub encoding: crate::encoding::Encoding,
 }
 
@@ -279,14 +290,23 @@ pub fn save(dir: &Path, session: &Windows) -> io::Result<()> {
 /// The session in `dir`, or None if there is none or it can't be read or parsed. A file from
 /// before several windows (one bare `Session`) loads as one window.
 pub fn load(dir: &Path) -> Option<Windows> {
-    let bytes = std::fs::read(dir.join(SESSION_FILE)).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    // `Session` takes any object (all fields default), so look for the list first.
-    if v.get("windows").is_some() {
-        serde_json::from_value(v).ok()
-    } else {
-        serde_json::from_value::<Session>(v).ok().map(Windows::from)
+    let file = dir.join(SESSION_FILE);
+    let bytes = std::fs::read(&file).ok()?;
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            // `Session` takes any object (all fields default), so look for the list first.
+            if v.get("windows").is_some() {
+                serde_json::from_value(v).ok()
+            } else {
+                serde_json::from_value::<Session>(v).ok().map(Windows::from)
+            }
+        });
+    if parsed.is_none() {
+        // It may hold unsaved text this version can't read: keep it rather than overwrite it.
+        let _ = std::fs::rename(&file, dir.join(BAD_SESSION_FILE));
     }
+    parsed
 }
 
 #[cfg(test)]
@@ -413,6 +433,29 @@ mod tests {
         let s = snapshot(3, 1).into_session();
         assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("abc"));
         assert_eq!(s.panes[0].tabs[0].sels, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn an_unknown_encoding_loads_as_utf8() {
+        let d = tmp_dir("enc");
+        let json =
+            r#"{"windows":[{"panes":[{"tabs":[{"text":"hi","encoding":"Latin9"}],"active":0}]}]}"#;
+        std::fs::write(d.join(SESSION_FILE), json).unwrap();
+        let w = load(&d).expect("one odd field must not lose the session");
+        let tab = &w.windows[0].panes[0].tabs[0];
+        assert_eq!(tab.text.as_deref(), Some("hi"));
+        assert_eq!(tab.encoding, crate::encoding::Encoding::Utf8);
+    }
+
+    #[test]
+    fn an_unreadable_session_is_kept_aside_not_overwritten() {
+        let d = tmp_dir("bad");
+        std::fs::write(d.join(SESSION_FILE), "{ not json").unwrap();
+        assert!(load(&d).is_none());
+        assert_eq!(
+            std::fs::read_to_string(d.join(BAD_SESSION_FILE)).unwrap(),
+            "{ not json"
+        );
     }
 
     fn one_tab(text: &str) -> Session {
