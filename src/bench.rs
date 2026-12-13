@@ -1011,6 +1011,19 @@ fn bench_big_search() {
             d
         });
         println!("    {n} matches");
+        report(
+            &format!("find bar typing '{q}': UI thread (compile + rope clone)"),
+            3,
+            || {
+                let q = search::Query {
+                    text: q.into(),
+                    regex,
+                    case_sensitive: true,
+                    whole_word: false,
+                };
+                timed(|| black_box((search::compile(&q).unwrap(), b.rope().clone()))).1
+            },
+        );
         if !regex {
             let sel = 0..0;
             report(

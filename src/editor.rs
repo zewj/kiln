@@ -377,6 +377,8 @@ struct WrapView {
 
 /// Lines' breaks kept in a `WrapView` before it starts over.
 const WRAP_CACHE: usize = 4096;
+/// Lines this many chars long keep the breaks counting their rows found, for drawing them.
+const WRAP_KEEP: usize = 1 << 16;
 
 fn line_chars(b: &Buffer, line: usize) -> impl Iterator<Item = char> + '_ {
     let s = b.line_start(line);
@@ -414,6 +416,10 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
 
 /// The regions `level` deep (1: the outermost), for Fold Level.
 fn level_regions(b: &Buffer, tab: usize, level: usize) -> Vec<Region> {
+    if let Some(heads) = crate::fold::line_heads(b.rope(), tab, GUIDE_SCAN) {
+        let n = b.len_lines();
+        return crate::fold::regions_at_depth(level - 1, n, |l| heads[l].0, |l| heads[l].1);
+    }
     // One walk down the rope rather than a lookup per line.
     let indents: Vec<Option<usize>> = (b.rope().lines())
         .map(|l| leading_cols(l.chars(), tab, GUIDE_SCAN))
@@ -511,20 +517,22 @@ fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
 }
 
 /// Rows each of `lines` wraps into (0 if folded away, 1 if `cols` is None), walking them in
-/// order (cheaper than looking up each); short lines skip finding the breaks.
+/// order (cheaper than looking up each); short lines skip finding the breaks. Very long lines'
+/// breaks are shared with `kept` (`WrapView::lines`), so an edit wraps them once.
 fn row_counts(
     b: &Buffer,
     f: &FoldSet,
     lines: Range<usize>,
     tab: usize,
     cols: Option<usize>,
+    kept: &mut HashMap<usize, Rc<Wrap>>,
 ) -> Vec<u32> {
     let shown = f.shown_in(lines.clone());
     let Some(cols) = cols else {
         return shown.map(u32::from).collect();
     };
     let rope = b.rope();
-    let rows = |l: ropey::RopeSlice| {
+    let mut rows = |i: usize, l: ropey::RopeSlice| {
         let len = l.len_chars();
         let l = match len > 0 && l.char(len - 1) == '\n' {
             true => l.slice(..len - 1),
@@ -532,6 +540,12 @@ fn row_counts(
         };
         if l.len_chars() * tab.max(1) <= cols {
             return 1;
+        }
+        if l.len_chars() >= WRAP_KEEP && l.len_chars() == b.line_end(i) - b.line_start(i) {
+            let w = kept
+                .entry(i)
+                .or_insert_with(|| Rc::new(wrap_of(b, i, tab, cols)));
+            return w.rows() as u32;
         }
         let w = match l.as_str() {
             Some(s) => wrap_str(s, tab, cols),
@@ -548,13 +562,14 @@ fn row_counts(
             .map(|(((len, tabs), i), shown)| match shown {
                 false => 0,
                 true if len + tabs * tab.saturating_sub(1) <= cols => 1,
-                true => rows(rope.line(i)),
+                true => rows(i, rope.line(i)),
             })
             .collect();
     }
     // Other line breaks than '\n' (which ropey also counts) are in there: walk the lines.
     (rope.lines_at(lines.start).take(lines.len()).zip(shown))
-        .map(|(l, shown)| if shown { rows(l) } else { 0 })
+        .zip(lines)
+        .map(|((l, shown), i)| if shown { rows(i, l) } else { 0 })
         .collect()
 }
 
@@ -631,9 +646,9 @@ impl WrapView {
 
     /// First visual row of `line`.
     fn row_of_line(&mut self, b: &Buffer, f: &FoldSet, line: usize) -> usize {
-        let (tab, cols) = (self.tab, self.counted_cols());
+        let (tab, cols, kept) = (self.tab, self.counted_cols(), &mut self.lines);
         self.map
-            .row_of(line, &mut |r| row_counts(b, f, r, tab, cols))
+            .row_of(line, &mut |r| row_counts(b, f, r, tab, cols, kept))
     }
 
     /// Visual row of the caret at char `at`.
@@ -644,9 +659,9 @@ impl WrapView {
 
     /// (line, row within it) at visual row `row`.
     fn locate(&mut self, b: &Buffer, f: &FoldSet, row: usize) -> (usize, usize) {
-        let (tab, cols) = (self.tab, self.counted_cols());
+        let (tab, cols, kept) = (self.tab, self.counted_cols(), &mut self.lines);
         self.map
-            .locate(row, &mut |r| row_counts(b, f, r, tab, cols))
+            .locate(row, &mut |r| row_counts(b, f, r, tab, cols, kept))
     }
 
     /// Visual rows in the document; estimated for stretches not counted yet.
@@ -3642,18 +3657,28 @@ mod tests {
             format!("a\n{long}\n\tx\t{long}\n{wide}\n\n{{\n  {long}\n}}\nend\n"),
             format!("a\r\n{long}\u{2028}b\rc\n{long}"),
             format!("{long}\n").repeat(3000),
+            // Lines long enough for their breaks to be kept, ending in "\n" and "\r\n".
+            format!(
+                "a\n{}\n{}\r\nb",
+                "ab ".repeat(30_000),
+                "cd\t".repeat(30_000)
+            ),
         ] {
             let b = Buffer::from_str(&text);
             let n = b.len_lines();
             let mut f = folds(&b, &[(2, 4), (6, 7)]);
             for fs in [FoldSet::default(), std::mem::take(&mut f)] {
                 for cols in [None, Some(10), Some(37), Some(500)] {
+                    // Kept breaks are for one width: a new map per `cols`, used twice.
+                    let mut kept = HashMap::new();
                     for r in [0..n, 1..n.min(4), n - 1..n, 0..n.min(1024), n.min(1024)..n] {
-                        assert_eq!(
-                            row_counts(&b, &fs, r.clone(), 4, cols),
-                            each(&b, &fs, r.clone(), 4, cols),
-                            "{r:?} {cols:?}"
-                        );
+                        for _ in 0..2 {
+                            assert_eq!(
+                                row_counts(&b, &fs, r.clone(), 4, cols, &mut kept),
+                                each(&b, &fs, r.clone(), 4, cols),
+                                "{r:?} {cols:?}"
+                            );
+                        }
                     }
                 }
             }

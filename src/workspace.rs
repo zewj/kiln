@@ -13,7 +13,7 @@ use crate::index::{self, Entry, Index};
 use crate::jumps::Jumps;
 use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
-use crate::search::{self, Query};
+use crate::search::{self, Query, Step};
 use crate::session::{self, Session};
 use crate::sidebar::{Sidebar, SidebarEvent, Target};
 use crate::symbols::{self, Symbol};
@@ -201,13 +201,8 @@ fn command_label(name: &str) -> String {
 /// Most matches one search collects.
 const MATCH_LIMIT: usize = 100_000;
 
-/// Which match `goto_match` picks, relative to the primary selection.
-enum Step {
-    /// First at/after its start (incremental search while typing).
-    Here,
-    Next,
-    Prev,
-}
+/// From this size on, the find bar searches while typing off the UI thread.
+const BACKGROUND_FIND_BYTES: usize = 1 << 20;
 
 /// Gap between split panes, also the divider's grab area.
 const DIVIDER: f32 = 4.;
@@ -365,6 +360,8 @@ pub struct Workspace {
     find_scopes: (Vec<Range<usize>>, Option<gpui::EntityId>),
     /// Bumped per status change, so a slow background match count can't overwrite a newer one.
     find_count: u64,
+    /// The search while typing in a big buffer; replacing it drops one not started yet.
+    find_task: Option<gpui::Task<()>>,
     /// Bumped per Find in Files query; a running search stops once it is superseded.
     fif: Generation,
     /// The folder Find in Files searches: `root`, or one picked by Find in Folder.
@@ -473,6 +470,7 @@ impl Workspace {
             show_find: false,
             find_scopes: (vec![], None),
             find_count: 0,
+            find_task: None,
             sidebar,
             show_sidebar: session
                 .as_ref()
@@ -1098,38 +1096,64 @@ impl Workspace {
         all
     }
 
-    /// Select the match `step` picks relative to the primary selection.
-    /// Literal forward searches (every keystroke, Enter) jump with a scan from the caret and
-    /// count "N of M" on a background thread; regex, backward and in-selection searches take
-    /// one full pass on the spot.
+    /// Select the match `step` picks relative to the primary selection (see `search::locate`).
+    /// Literal forward searches count "N of M" on a background thread afterwards. In a big
+    /// buffer the search while typing runs there too, and its match shows once found unless a
+    /// newer search, an edit or another tab came first.
     fn goto_match(&mut self, q: &Query, step: Step, cx: &mut Context<Self>) {
         let Some(re) = self.compile(q, cx) else {
             return;
         };
         let ed = self.active_editor().clone();
-        let sel = ed.read(cx).buffer().sel.range();
-        let (pos, forward) = match step {
-            Step::Here => (sel.start, true),
-            // Past the current match, so repeated Enter advances; a bare caret keeps its spot.
-            Step::Next => (sel.start + usize::from(!sel.is_empty()), true),
-            Step::Prev => (sel.start, false),
-        };
-        let cheap = forward && !q.regex && self.find_scopes(cx).is_none();
-        let (r, wrapped, count) = if cheap {
-            let rope = ed.read(cx).buffer().rope();
-            let next = matches!(step, Step::Next);
-            let Some((r, wrapped)) = search::jump_forward(rope, &re, &sel, next) else {
-                return self.set_find_status("No results", cx);
-            };
-            (r, wrapped, None)
-        } else {
-            let matches = self.matches(&re, cx);
-            let Some(i) = search::next_from(&matches, pos, forward) else {
-                return self.set_find_status("No results", cx);
-            };
-            let r = matches[i].clone();
-            let wrapped = (r.start < pos) == forward;
-            (r, wrapped, Some((i, matches.len())))
+        let scopes = self.find_scopes(cx);
+        let b = ed.read(cx).buffer();
+        let (sel, version) = (b.sel.range(), b.version());
+        if step == Step::Here && b.rope().len_bytes() >= BACKGROUND_FIND_BYTES {
+            self.find_count += 1;
+            let request = self.find_count;
+            let (rope, literal) = (b.rope().clone(), !q.regex);
+            let found = cx.background_spawn(async move {
+                let s = scopes.as_deref();
+                let found = search::locate(&rope, &re, &sel, step, literal, s, MATCH_LIMIT);
+                (found, re)
+            });
+            self.find_task = Some(cx.spawn(async move |this, cx| {
+                let (found, re) = found.await;
+                this.update(cx, |this, cx| {
+                    let current = this.find_count == request
+                        && *this.active_editor() == ed
+                        && ed.read(cx).buffer().version() == version;
+                    if current {
+                        this.show_match(&ed, found, step, re, cx);
+                    }
+                })
+                .ok();
+            }));
+            return;
+        }
+        let found = search::locate(
+            b.rope(),
+            &re,
+            &sel,
+            step,
+            !q.regex,
+            scopes.as_deref(),
+            MATCH_LIMIT,
+        );
+        self.show_match(&ed, found, step, re, cx);
+    }
+
+    /// Select `found` (from `search::locate`) in `ed` and show its count, or "No results".
+    fn show_match(
+        &mut self,
+        ed: &Entity<Editor>,
+        found: Option<search::Found>,
+        step: Step,
+        re: Regex,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((r, wrapped, count)) = found else {
+            return self.set_find_status("No results", cx);
         };
         ed.update(cx, |ed, cx| {
             ed.act(cx, |b| {
@@ -1139,7 +1163,7 @@ impl Workspace {
                 })
             })
         });
-        if wrapped && !matches!(step, Step::Here) {
+        if wrapped && step != Step::Here {
             self.find.update(cx, |f, cx| f.flash_wrapped(cx));
         }
         match count {

@@ -87,11 +87,26 @@ pub fn next_from(matches: &[Range<usize>], pos: usize, forward: bool) -> Option<
 /// lines from `from`'s line start (so `^`/`\b` see their left context) where the rope's chunks
 /// hold them, copying only lines split across chunks. Only matches starting before `before`
 /// count, and the scan stops there (wrapping around to the caret). Exact only for queries that
-/// can't match a newline, i.e. literal ones.
+/// can't match a newline, i.e. literal ones; a literal holding one searches the whole text.
 pub fn find_forward(rope: &Rope, re: &Regex, from: usize, before: usize) -> Option<Range<usize>> {
     // In bytes from here on: chars are counted only for the match.
     let before = rope.char_to_byte(before.min(rope.len_chars()));
     let from = rope.char_to_byte(from.min(rope.len_chars()));
+    if re.as_str().contains('\n') {
+        // A match can span lines, so line-sized pieces would miss it.
+        let text = rope.to_string();
+        let mut b = from;
+        while let Some(m) = re.find_at(&text, b) {
+            if m.start() >= before {
+                return None;
+            }
+            if !m.is_empty() {
+                return Some(rope.byte_to_char(m.start())..rope.byte_to_char(m.end()));
+            }
+            b = m.end() + text[m.end()..].chars().next()?.len_utf8();
+        }
+        return None;
+    }
     let start = rope.line_to_byte(rope.byte_to_line(from));
     let (mut chunks, byte, _, _) = rope.chunks_at_byte(start);
     // The first match in whole lines `seg` starting at byte `at`: Some(answer) ends the scan.
@@ -171,6 +186,51 @@ pub fn jump_forward(
     find_forward(rope, re, pos, usize::MAX)
         .map(|r| (r, false))
         .or_else(|| find_forward(rope, re, 0, pos).map(|r| (r, true)))
+}
+
+/// Which match the find bar picks, relative to the primary selection.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Step {
+    /// First at/after its start (incremental search while typing).
+    Here,
+    Next,
+    Prev,
+}
+
+/// A find bar match, whether the search wrapped around to it, and (index, total) when every
+/// match was counted.
+pub type Found = (Range<usize>, bool, Option<(usize, usize)>);
+
+/// The match the find bar goes to from selection `sel` (see `Found`). Literal forward searches (`literal`, no
+/// `scopes`) jump with a scan from the caret and count nothing; the rest take one full pass of
+/// at most `limit` matches, kept to `scopes` when given.
+pub fn locate(
+    rope: &Rope,
+    re: &Regex,
+    sel: &Range<usize>,
+    step: Step,
+    literal: bool,
+    scopes: Option<&[Range<usize>]>,
+    limit: usize,
+) -> Option<Found> {
+    let (pos, forward) = match step {
+        Step::Here => (sel.start, true),
+        // Past the current match, so repeated Enter advances; a bare caret keeps its spot.
+        Step::Next => (sel.start + usize::from(!sel.is_empty()), true),
+        Step::Prev => (sel.start, false),
+    };
+    if forward && literal && scopes.is_none() {
+        let (r, wrapped) = jump_forward(rope, re, sel, step == Step::Next)?;
+        return Some((r, wrapped, None));
+    }
+    let mut matches = find_all(rope, re, limit);
+    if let Some(scopes) = scopes {
+        matches.retain(|m| in_scope(m, scopes));
+    }
+    let i = next_from(&matches, pos, forward)?;
+    let r = matches[i].clone();
+    let wrapped = (r.start < pos) == forward;
+    Some((r, wrapped, Some((i, matches.len()))))
 }
 
 /// Whether `m` lies entirely inside one of `scopes` (the find-in-selection ranges).
@@ -514,6 +574,74 @@ mod tests {
         assert_eq!(find_forward(&rope, &re, 0, usize::MAX), Some(5..6));
         assert_eq!(find_forward(&rope, &re, 6, usize::MAX), Some(7..8));
         assert_eq!(find_forward(&rope, &re, 8, usize::MAX), None);
+    }
+
+    #[test]
+    fn locate_jumps_for_literals_and_counts_otherwise() {
+        let rope = Rope::from_str("ab ab ab");
+        let lit = compile(&q("ab")).unwrap();
+        let re = compile(&rx("a.")).unwrap();
+        let (zz, zs) = (compile(&q("zz")).unwrap(), compile(&rx("z+")).unwrap());
+        let loc = |re, sel: Range<usize>, step, literal, scopes: Option<&[Range<usize>]>| {
+            locate(&rope, re, &sel, step, literal, scopes, usize::MAX)
+        };
+        assert_eq!(
+            loc(&lit, 1..1, Step::Here, true, None),
+            Some((3..5, false, None))
+        );
+        assert_eq!(
+            loc(&lit, 6..8, Step::Next, true, None),
+            Some((0..2, true, None))
+        );
+        assert_eq!(
+            loc(&re, 1..1, Step::Here, false, None),
+            Some((3..5, false, Some((1, 3))))
+        );
+        assert_eq!(
+            loc(&re, 3..5, Step::Next, false, None),
+            Some((6..8, false, Some((2, 3))))
+        );
+        assert_eq!(
+            loc(&re, 0..2, Step::Prev, false, None),
+            Some((6..8, true, Some((2, 3))))
+        );
+        // Literal backward searches and scoped ones count.
+        assert_eq!(
+            loc(&lit, 3..5, Step::Prev, true, None),
+            Some((0..2, false, Some((0, 3))))
+        );
+        let scopes = [0..1, 3..8];
+        let scoped = loc(&lit, 6..8, Step::Next, true, Some(&scopes));
+        assert_eq!(scoped, Some((3..5, true, Some((0, 2)))));
+        assert_eq!(loc(&zz, 0..0, Step::Here, true, None), None);
+        assert_eq!(loc(&zs, 0..0, Step::Here, false, None), None);
+    }
+
+    #[test]
+    fn find_forward_finds_literals_spanning_lines_across_chunks() {
+        let text: String = (0..3000).map(|i| format!("line {i} end\n")).collect();
+        let rope = Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        for i in (0..3000).step_by(7) {
+            let needle = format!("{i} end\nline {}", i + 1);
+            let re = compile(&q(&needle)).unwrap();
+            let all = find_all(&rope, &re, usize::MAX);
+            if i == 2999 {
+                assert!(all.is_empty());
+                continue;
+            }
+            assert_eq!(
+                find_forward(&rope, &re, 0, usize::MAX),
+                all.first().cloned(),
+                "{i}"
+            );
+            let past = all[0].start + 1;
+            assert_eq!(
+                find_forward(&rope, &re, past, usize::MAX),
+                all.get(1).cloned()
+            );
+            assert_eq!(find_forward(&rope, &re, 0, all[0].start), None);
+        }
     }
 
     #[test]

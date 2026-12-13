@@ -56,6 +56,8 @@ struct Open {
     windows: Vec<(WindowId, WeakEntity<Workspace>)>,
     /// None when hot exit doesn't own `Session.json` this run.
     saver: Option<Arc<Saver>>,
+    /// A quit or last-window close is writing the session: further ones wait for it.
+    closing: bool,
 }
 impl Global for Open {}
 
@@ -87,8 +89,11 @@ fn main() {
             if let Some(saver) = open.saver.clone()
                 && settings::get(cx).hot_exit
             {
-                let s = session::Windows::from_snapshots(snapshots(cx));
-                let _ = saver.save(saver.ticket(), &s);
+                let (ticket, snaps) = (saver.ticket(), snapshots(cx));
+                cx.background_spawn(async move {
+                    let _ = saver.save(ticket, &session::Windows::from_snapshots(snaps));
+                })
+                .detach();
             }
         })
         .detach();
@@ -216,10 +221,32 @@ fn close_step(hot_exit: bool, last: bool) -> CloseStep {
 pub fn should_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) -> bool {
     let id = window.window_handle().window_id();
     let open = cx.global::<Open>();
-    let last = open.windows.iter().all(|(w, _)| *w == id);
-    if close_step(settings::get(cx).hot_exit, last) == CloseStep::SaveSession && save_all(ws, cx) {
-        return true;
+    if open.closing {
+        return false;
     }
+    let last = open.windows.iter().all(|(w, _)| *w == id);
+    if close_step(settings::get(cx).hot_exit, last) == CloseStep::SaveSession {
+        let w = ws.downgrade();
+        let saving = save_all(ws, window, cx, move |ok, window, cx| match ok {
+            true => window.remove_window(),
+            false => {
+                if let Some(ws) = w.upgrade()
+                    && ask_close(&ws, window, cx)
+                {
+                    window.remove_window();
+                }
+            }
+        });
+        if saving {
+            return false;
+        }
+    }
+    ask_close(ws, window, cx)
+}
+
+/// Ask before discarding `ws`'s unsaved changes: true to close now, else the dialog closes the
+/// window on Discard.
+fn ask_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) -> bool {
     let Some(rx) = ws.update(cx, |w, cx| w.ask_close(window, cx)) else {
         return true;
     };
@@ -236,9 +263,21 @@ pub fn should_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut 
 /// Exit: quit with every window. With hot exit, all of them go into the session unasked;
 /// without (or if that write fails), ask once about the unsaved changes of every window.
 pub fn exit(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) {
-    if settings::get(cx).hot_exit && save_all(ws, cx) {
-        return cx.quit();
+    if cx.global::<Open>().closing {
+        return;
     }
+    let saving = settings::get(cx).hot_exit
+        && save_all(ws, window, cx, |ok, window, cx| match ok {
+            true => cx.quit(),
+            false => ask_exit(window, cx),
+        });
+    if !saving {
+        ask_exit(window, cx);
+    }
+}
+
+/// Quit, after asking about the unsaved changes of every window if there are any.
+fn ask_exit(window: &mut Window, cx: &mut App) {
     let open = cx.global::<Open>();
     let live: Vec<_> = open
         .windows
@@ -258,22 +297,57 @@ pub fn exit(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// Write every window's session now. False if hot exit doesn't own the session this run, or
-/// the write failed (said in `ws`'s status bar).
-fn save_all(ws: &gpui::Entity<Workspace>, cx: &mut App) -> bool {
-    let Some(saver) = cx.global::<Open>().saver.clone() else {
+/// Write every window's session off the UI thread, then `done(true)` from `window`. Edits made
+/// while it writes are written again before that. A failed write is said in `ws`'s status bar
+/// and gives `done(false)`. False (and no `done`) if hot exit doesn't own the session this run.
+fn save_all(
+    ws: &gpui::Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+    done: impl FnOnce(bool, &mut Window, &mut App) + 'static,
+) -> bool {
+    let open = cx.global_mut::<Open>();
+    let Some(saver) = open.saver.clone() else {
         return false;
     };
-    let s = session::Windows::from_snapshots(snapshots(cx));
-    match saver.save(saver.ticket(), &s) {
-        Ok(_) => true,
-        Err(e) => {
-            ws.update(cx, |w, cx| {
-                w.set_status(format!("Could not save the session: {e}"), cx)
-            });
-            false
-        }
-    }
+    open.closing = true;
+    let ws = ws.downgrade();
+    window
+        .spawn(cx, async move |cx| {
+            let mut last: Option<Vec<session::Key>> = None;
+            let saved = loop {
+                let next = cx.update(|_, cx| {
+                    let snaps = snapshots(cx);
+                    let keys: Vec<session::Key> = snaps.iter().map(|s| s.key.clone()).collect();
+                    (last.as_ref() != Some(&keys)).then(|| (saver.ticket(), snaps, keys))
+                });
+                let Some((ticket, snaps, keys)) = next.ok().flatten() else {
+                    break Ok(());
+                };
+                let s = saver.clone();
+                let write = cx.background_spawn(async move {
+                    s.save(ticket, &session::Windows::from_snapshots(snaps))
+                });
+                match write.await {
+                    Ok(_) => last = Some(keys),
+                    Err(e) => break Err(e),
+                }
+            };
+            cx.update(|window, cx| {
+                cx.global_mut::<Open>().closing = false;
+                if let Err(e) = &saved
+                    && let Some(ws) = ws.upgrade()
+                {
+                    ws.update(cx, |w, cx| {
+                        w.set_status(format!("Could not save the session: {e}"), cx)
+                    });
+                }
+                done(saved.is_ok() && last.is_some(), window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    true
 }
 
 /// Every open window's session, without copying text, in the order the windows were opened.
