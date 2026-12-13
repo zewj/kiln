@@ -4,6 +4,7 @@
 use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, actions};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -38,6 +39,51 @@ pub struct Settings {
     pub mini_diff: MiniDiff,
     /// User build systems; each replaces the built-ins for its extensions.
     pub build_systems: Vec<crate::build::UserBuildSystem>,
+    /// Language servers by syntax name; a user entry is merged over the default one.
+    #[serde(deserialize_with = "lsp_servers")]
+    pub lsp: BTreeMap<String, LspServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LspServer {
+    pub command: Vec<String>,
+    pub enabled: bool,
+}
+
+fn default_lsp() -> BTreeMap<String, LspServer> {
+    let s = |name: &str, command: &[&str], enabled| {
+        let command = command.iter().map(|a| a.to_string()).collect();
+        (name.to_string(), LspServer { command, enabled })
+    };
+    let ts = ["typescript-language-server", "--stdio"];
+    BTreeMap::from([
+        s("Rust", &["rust-analyzer"], true),
+        s("Python", &["pyright-langserver", "--stdio"], false),
+        s("TypeScript", &ts, false),
+        s("JavaScript", &ts, false),
+        s("C", &["clangd"], false),
+        s("C++", &["clangd"], false),
+    ])
+}
+
+fn lsp_servers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, LspServer>, D::Error> {
+    #[derive(Deserialize)]
+    struct Partial {
+        command: Option<Vec<String>>,
+        enabled: Option<bool>,
+    }
+    let mut all = default_lsp();
+    for (name, p) in BTreeMap::<String, Partial>::deserialize(d)? {
+        let e = all.entry(name).or_insert(LspServer {
+            command: vec![],
+            enabled: true,
+        });
+        e.command = p.command.unwrap_or(std::mem::take(&mut e.command));
+        e.enabled = p.enabled.unwrap_or(e.enabled);
+    }
+    Ok(all)
 }
 
 impl Default for Settings {
@@ -60,6 +106,7 @@ impl Default for Settings {
             hot_exit: true,
             mini_diff: MiniDiff::Saved,
             build_systems: vec![],
+            lsp: default_lsp(),
         }
     }
 }
@@ -227,6 +274,10 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Gutter marks for changed lines, against the file as last saved. "auto": against the
     // git HEAD version when the file is in a git repository. false: off.
     "mini_diff": true,
+    // Language servers by syntax name, started on the first file of that syntax. An entry here
+    // is merged over the built-in one: "Rust" (rust-analyzer) is on; "Python" (pyright),
+    // "TypeScript"/"JavaScript" (typescript-language-server), "C"/"C++" (clangd) are off.
+    // "lsp": { "Python": { "enabled": true }, "Go": { "command": ["gopls"] } },
 }
 "#;
 
@@ -654,6 +705,25 @@ mod tests {
         assert!(!s.minimap);
         assert_eq!(s.font_family, "Consolas");
         assert_eq!(s.line_height, 22.);
+    }
+
+    #[test]
+    fn lsp_entries_merge_over_the_defaults() {
+        let d = Settings::default().lsp;
+        assert_eq!(d["Rust"].command, ["rust-analyzer"]);
+        assert!(d["Rust"].enabled);
+        assert!(!d["Python"].enabled && !d["TypeScript"].enabled && !d["C++"].enabled);
+        let s = parse_settings(
+            r#"{"lsp": {"Rust": {"enabled": false}, "Python": {"enabled": true},
+                "Go": {"command": ["gopls"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.lsp["Rust"].command, ["rust-analyzer"]); // kept
+        assert!(!s.lsp["Rust"].enabled);
+        assert!(s.lsp["Python"].enabled);
+        assert_eq!(s.lsp["Go"].command, ["gopls"]);
+        assert!(s.lsp["Go"].enabled); // a new entry is on unless it says otherwise
+        assert_eq!(s.lsp["C"], d["C"]);
     }
 
     #[test]

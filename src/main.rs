@@ -20,6 +20,7 @@ mod fuzzy;
 mod highlight;
 mod index;
 mod jumps;
+mod lsp;
 mod minimap;
 mod minimap_view;
 mod palette;
