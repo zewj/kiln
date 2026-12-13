@@ -4602,9 +4602,9 @@ impl Workspace {
     /// The definition of the word at the caret, in this file first, then in the project.
     fn goto_symbol_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_index(cx);
-        let word = match self.caret_word(cx) {
+        let word = match self.caret_word("Goto Definition", cx) {
             Ok(word) => word,
-            Err(e) => return self.set_status(format!("{e} for Goto Definition"), cx),
+            Err(e) => return self.set_status(e, cx),
         };
         let mut local = self.buffer_symbols(cx);
         local.retain(|s| symbols::ident(&s.name) == Some(&*word));
@@ -4644,8 +4644,8 @@ impl Workspace {
     }
 
     /// A single-line selection, else the identifier at the caret; at most `hover::MAX_WORD`
-    /// chars. The error reads "No word at the caret" or "Selection too long".
-    fn caret_word(&self, cx: &Context<Self>) -> Result<String, &'static str> {
+    /// chars. The error is the status for command `what`.
+    fn caret_word(&self, what: &str, cx: &Context<Self>) -> Result<String, String> {
         let b = self.active_editor().read(cx).buffer();
         let sel = b.selected_text();
         let word = if sel.is_empty() || sel.contains('\n') {
@@ -4654,9 +4654,10 @@ impl Workspace {
         } else {
             Some(sel.trim().to_string())
         };
+        let too_long = || format!("Selection too long for {what}");
         match word.filter(|w| !w.is_empty()) {
-            None => Err("No word at the caret"),
-            Some(w) if w.chars().count() > crate::hover::MAX_WORD => Err("Selection too long"),
+            None => Err("No word at the caret".into()),
+            Some(w) if w.chars().count() > crate::hover::MAX_WORD => Err(too_long()),
             Some(w) => Ok(w),
         }
     }
@@ -4669,13 +4670,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // A long one-line selection (minified code) would be over the regex size limit.
-        let re = self.caret_word(cx).and_then(|w| {
-            let re = crate::hover::word_regex(&w).map_err(|_| "Selection too long")?;
+        let what = "Goto Reference";
+        let re = self.caret_word(what, cx).and_then(|w| {
+            let re = crate::hover::word_regex(&w)
+                .map_err(|_| format!("Selection too long for {what}"))?;
             Ok((w, re))
         });
         let (word, re) = match re {
             Ok(found) => found,
-            Err(e) => return self.set_status(format!("{e} for Goto Reference"), cx),
+            Err(e) => return self.set_status(e, cx),
         };
         let roots = self.roots(cx);
         let palette = Palette {
