@@ -5,9 +5,11 @@
 use ropey::Rope;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 // ---- Framing ----
@@ -127,7 +129,7 @@ pub fn from_lsp(rope: &Rope, pos: (u32, u32)) -> usize {
 /// count runs once, and only a text that has some lists its line starts.
 pub struct LspLines<'a> {
     rope: &'a Rope,
-    starts: Option<Vec<usize>>,
+    starts: Option<Arc<Vec<usize>>>,
 }
 
 impl<'a> LspLines<'a> {
@@ -139,7 +141,7 @@ impl<'a> LspLines<'a> {
                     starts.push(i + 1);
                 }
             }
-            starts
+            Arc::new(starts)
         });
         Self { rope, starts }
     }
@@ -304,15 +306,11 @@ pub fn parse_diagnostics(params: &Value) -> Option<(String, Option<i64>, Vec<Dia
 }
 
 /// The diagnostic under char `at` (errors first), for the status bar.
-pub fn diag_at<'a>(diags: &'a [Diag], rope: &Rope, at: usize) -> Option<&'a Diag> {
-    if diags.is_empty() {
-        return None;
-    }
-    let lines = LspLines::new(rope);
+pub fn diag_at<'a>(diags: &'a [Diag], lines: &LspLines, at: usize) -> Option<&'a Diag> {
     diags
         .iter()
         .filter(|d| {
-            let r = d.range_in(&lines);
+            let r = d.range_in(lines);
             r.contains(&at) || r.start == at
         })
         .min_by_key(|d| d.severity)
@@ -641,6 +639,36 @@ pub struct View {
     pub diags: Vec<Diag>,
     /// Hover text with the caret and buffer version it was asked at; it shows while they hold.
     pub hover: Option<(String, usize, u64)>,
+    /// The last `lines` scan: (buffer version, first chunk's address, chars) of its text, the
+    /// text (held, so no other text can reuse that address), and its line starts.
+    lines: RefCell<Option<((u64, usize, usize), Rope, Option<Arc<Vec<usize>>>)>>,
+}
+
+impl View {
+    /// `LspLines::new(rope)` for the buffer's text at `version`; the whole-text scan reruns only
+    /// once the text changes, not every frame.
+    pub fn lines<'a>(&self, rope: &'a Rope, version: u64) -> LspLines<'a> {
+        let first = rope.chunks().next().map_or(0, |c| c.as_ptr() as usize);
+        let key = (version, first, rope.len_chars());
+        let mut cache = self.lines.borrow_mut();
+        let starts = match &*cache {
+            Some((k, _, starts)) if *k == key => starts.clone(),
+            _ => {
+                let starts = LspLines::new(rope).starts;
+                *cache = Some((key, rope.clone(), starts.clone()));
+                starts
+            }
+        };
+        LspLines { rope, starts }
+    }
+
+    /// The diagnostic under the caret, for the status bar.
+    pub fn caret_diag(&self, b: &crate::buffer::Buffer) -> Option<&Diag> {
+        if self.diags.is_empty() {
+            return None;
+        }
+        diag_at(&self.diags, &self.lines(b.rope(), b.version()), b.sel.head)
+    }
 }
 
 /// (command, root folder): one server for each.
@@ -1149,7 +1177,7 @@ pub fn shown_hover(ed: &Editor) -> Option<&str> {
 /// The status-bar message of the diagnostic under the caret.
 pub fn caret_message(ed: &Editor) -> Option<String> {
     let b = ed.buffer();
-    let d = diag_at(&ed.lsp.diags, b.rope(), b.sel.head)?;
+    let d = ed.lsp.caret_diag(b)?;
     let first = d.message.lines().next().unwrap_or("");
     Some(format!("{}: {first}", severity_name(d.severity)))
 }
@@ -1300,10 +1328,10 @@ mod tests {
             diag((0, 4), (0, 6), 1),
             diag((1, 1), (1, 1), 2),
         ];
-        assert_eq!(diag_at(&d, &r, 4).unwrap().severity, 1); // errors win
-        assert_eq!(diag_at(&d, &r, 2).unwrap().severity, 2);
-        assert!(diag_at(&d, &r, 7).is_none());
-        assert_eq!(diag_at(&d, &r, 12).unwrap().start, (1, 1)); // zero-width: at its start
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 4).unwrap().severity, 1); // errors win
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 2).unwrap().severity, 2);
+        assert!(diag_at(&d, &LspLines::new(&r), 7).is_none());
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 12).unwrap().start, (1, 1)); // zero-width: at its start
         assert_eq!(step(&d, &r, 0, true), Some(2));
         assert_eq!(step(&d, &r, 2, true), Some(4));
         assert_eq!(step(&d, &r, 4, true), Some(12));

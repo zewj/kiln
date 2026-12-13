@@ -1000,7 +1000,7 @@ fn bench_big_marks() {
     let marked = |b: Buffer, every: usize| {
         let lines = b.len_lines();
         let mut s = FrameSim::new(b);
-        s.diags = (0..lines)
+        s.lsp.diags = (0..lines)
             .step_by(every)
             .map(|l| crate::lsp::Diag {
                 start: (l as u32, 4),
