@@ -234,6 +234,7 @@ impl FindBar {
     pub fn set_query_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.find = text.to_string();
         self.selected = None;
+        self.find_history.reset();
         self.query_changed(cx);
     }
 

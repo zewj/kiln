@@ -132,6 +132,32 @@ fn find_forward_in(
     None
 }
 
+/// Whether `r` is exactly a match (one that `find_forward` from its start would find).
+pub fn is_match(rope: &Rope, re: &Regex, r: &Range<usize>) -> bool {
+    !r.is_empty() && find_forward(rope, re, r.start, r.start + 1).as_ref() == Some(r)
+}
+
+/// The literal-query jump: the first match at/after the selection's start, or for find-next
+/// (`next`) past the selection (a whole match when it is one, else one char), wrapping to the
+/// top. Returns the match and whether it wrapped.
+pub fn jump_forward(
+    rope: &Rope,
+    re: &Regex,
+    sel: &Range<usize>,
+    next: bool,
+) -> Option<(Range<usize>, bool)> {
+    let pos = if !next || sel.is_empty() {
+        sel.start
+    } else if is_match(rope, re, sel) {
+        sel.end
+    } else {
+        sel.start + 1
+    };
+    find_forward(rope, re, pos, usize::MAX)
+        .map(|r| (r, false))
+        .or_else(|| find_forward(rope, re, 0, pos).map(|r| (r, true)))
+}
+
 /// Whether `m` lies entirely inside one of `scopes` (the find-in-selection ranges).
 pub fn in_scope(m: &Range<usize>, scopes: &[Range<usize>]) -> bool {
     scopes.iter().any(|s| s.start <= m.start && m.end <= s.end)
@@ -432,6 +458,29 @@ mod tests {
         assert_eq!(find_forward_in(&rope, &re, 0, usize::MAX, 1), Some(5..6));
         assert_eq!(find_forward_in(&rope, &re, 6, usize::MAX, 1), Some(7..8));
         assert_eq!(find_forward_in(&rope, &re, 8, usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn jump_forward_steps_over_self_overlapping_matches() {
+        let rope = Rope::from_str("aaaa\nx aa");
+        let re = compile(&q("aa")).unwrap();
+        assert_eq!(
+            jump_forward(&rope, &re, &(0..0), false),
+            Some((0..2, false))
+        );
+        assert_eq!(
+            jump_forward(&rope, &re, &(0..2), false),
+            Some((0..2, false))
+        );
+        assert_eq!(jump_forward(&rope, &re, &(0..2), true), Some((2..4, false)));
+        assert_eq!(jump_forward(&rope, &re, &(2..4), true), Some((7..9, false)));
+        assert_eq!(jump_forward(&rope, &re, &(7..9), true), Some((0..2, true)));
+        // A selection that isn't a match moves on by one char.
+        assert_eq!(jump_forward(&rope, &re, &(0..3), true), Some((1..3, false)));
+        assert!(is_match(&rope, &re, &(1..3)));
+        assert!(!is_match(&rope, &re, &(0..3)));
+        let none = compile(&q("zz")).unwrap();
+        assert_eq!(jump_forward(&rope, &none, &(3..3), true), None);
     }
 
     #[test]

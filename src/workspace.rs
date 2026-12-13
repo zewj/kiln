@@ -668,10 +668,14 @@ impl Workspace {
         if multiline {
             self.take_find_scopes(cx);
         }
+        // Reopening (say find -> replace) keeps the toggle: the selection is a match by now.
+        let reset_scope = multiline || !self.show_find;
         self.show_find = true;
         self.find.update(cx, |f, cx| {
             f.show_replace(replace, cx);
-            f.set_in_selection(multiline, cx);
+            if reset_scope {
+                f.set_in_selection(multiline, cx);
+            }
             match prefill {
                 Some(t) => f.set_query_text(&t, cx),
                 None => f.set_status(SharedString::default(), cx),
@@ -786,10 +790,8 @@ impl Workspace {
         let cheap = forward && !q.regex && self.find_scopes(cx).is_none();
         let (r, wrapped, count) = if cheap {
             let rope = ed.read(cx).buffer().rope();
-            let hit = search::find_forward(rope, &re, pos, usize::MAX).map(|r| (r, false));
-            let Some((r, wrapped)) =
-                hit.or_else(|| search::find_forward(rope, &re, 0, pos).map(|r| (r, true)))
-            else {
+            let next = matches!(step, Step::Next);
+            let Some((r, wrapped)) = search::jump_forward(rope, &re, &sel, next) else {
                 return self.set_find_status("No results", cx);
             };
             (r, wrapped, None)
@@ -826,7 +828,13 @@ impl Workspace {
         let rope = self.active_editor().read(cx).buffer().rope().clone();
         let count = cx.background_spawn(async move {
             let all = search::find_all(&rope, &re, MATCH_LIMIT);
-            (all.partition_point(|m| m.start < start), all.len())
+            // A self-overlapping literal can land between full-scan matches; stay within M.
+            let n = all.len();
+            (
+                all.partition_point(|m| m.start < start)
+                    .min(n.saturating_sub(1)),
+                n,
+            )
         });
         cx.spawn(async move |this, cx| {
             let (i, n) = count.await;
@@ -880,7 +888,12 @@ impl Workspace {
         if self.find_scopes.1 == Some(ed.entity_id()) {
             self.find_scopes.0 = search::map_ranges(&self.find_scopes.0, &edits);
         }
-        ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace_many(edits)));
+        ed.update(cx, |ed, cx| {
+            ed.act(cx, |b| match <[_; 1]>::try_from(edits) {
+                Ok([(range, text)]) => b.replace(range, &text),
+                Err(edits) => b.replace_many(edits),
+            })
+        });
     }
 
     /// Replace the selected match (if the selection is one), then go to the next match.
@@ -893,11 +906,18 @@ impl Workspace {
         let b = self.active_editor().read(cx).buffer();
         let sel = b.sel.range();
         let in_scope = scopes.is_none_or(|s| search::in_scope(&sel, &s));
-        // Numbered over every match, as `replace_one` counts them.
-        let edit = search::find_all(b.rope(), &re, MATCH_LIMIT)
-            .iter()
-            .position(|m| *m == sel && in_scope)
-            .and_then(|i| search::replace_one(b.rope(), &re, with, q.regex, i));
+        let edit = if !in_scope {
+            None
+        } else if !q.regex {
+            // Literal: the text goes in verbatim, so no full scan to number the match.
+            search::is_match(b.rope(), &re, &sel).then(|| (sel.clone(), with.to_string()))
+        } else {
+            // Numbered over every match, as `replace_one` counts them.
+            search::find_all(b.rope(), &re, MATCH_LIMIT)
+                .iter()
+                .position(|m| *m == sel)
+                .and_then(|i| search::replace_one(b.rope(), &re, with, q.regex, i))
+        };
         if let Some(edit) = edit {
             let edits = self.cased(vec![edit], cx);
             self.apply_replacements(edits, cx);
