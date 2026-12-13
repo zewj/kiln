@@ -3082,9 +3082,11 @@ impl Element for TextArea {
         let hunks = ed.hunks.clone();
         // LSP diagnostics as (chars, colour); an empty range still marks one char.
         // Built only with diagnostics: it scans the text, which a 100 MB file can't afford per frame.
-        let lsp_lines = (!ed.lsp.diags.is_empty()).then(|| ed.lsp.lines(b.rope(), b.version()));
+        let lsp_lines = (!ed.lsp.diags.is_empty()).then(|| ed.lsp.lines(b));
+        let near = shown.first().map_or(0, |&l| l)..=shown.last().map_or(0, |&l| l);
         let diag_marks: Vec<(Range<usize>, u32)> = (lsp_lines.iter())
             .flat_map(|l| ed.lsp.diags.iter().map(move |d| (l, d)))
+            .filter(|(l, d)| l.may_touch(d, &near))
             .map(|(lsp_lines, d)| {
                 let r = d.range_in(lsp_lines);
                 let c = crate::lsp::severity_color(d.severity);
@@ -3683,9 +3685,11 @@ impl FrameSim {
         // prepaint(), second half
         black_box(self.rulers.iter().map(|&c| c as f32 * cw).sum::<f32>());
         let hunks = self.hunks.clone();
-        let lsp_lines = (!self.lsp.diags.is_empty()).then(|| self.lsp.lines(b.rope(), b.version()));
+        let lsp_lines = (!self.lsp.diags.is_empty()).then(|| self.lsp.lines(b));
+        let near = shown.first().map_or(0, |&l| l)..=shown.last().map_or(0, |&l| l);
         let diag_marks: Vec<(Range<usize>, u32)> = (lsp_lines.iter())
             .flat_map(|l| self.lsp.diags.iter().map(move |d| (l, d)))
+            .filter(|(l, d)| l.may_touch(d, &near))
             .map(|(lsp_lines, d)| {
                 let r = d.range_in(lsp_lines);
                 let c = crate::lsp::severity_color(d.severity);

@@ -3,7 +3,7 @@
 
 use ropey::{Rope, RopeSlice};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -149,6 +149,9 @@ impl<'a> Shift<'a> {
 #[derive(Default)]
 pub struct Buffer {
     rope: Rope,
+    /// Whether the text holds a line break LSP doesn't count (`lsp::odd_breaks`); None until
+    /// scanned, and again after an edit removes text from one that has some.
+    odd_breaks: Cell<Option<bool>>,
     /// Primary selection.
     pub sel: Selection,
     /// Other cursors; kept disjoint from `sel` and each other.
@@ -658,6 +661,11 @@ impl Buffer {
     fn splice(&mut self, at: usize, n: usize, text: &str) {
         self.rope.remove(at..at + n);
         self.rope.insert(at, text);
+        match self.odd_breaks.get() {
+            Some(false) if crate::lsp::has_odd_break(text) => self.odd_breaks.set(Some(true)),
+            Some(true) if n > 0 => self.odd_breaks.set(None),
+            _ => {}
+        }
         if let Some(log) = &mut self.edit_log {
             log.push((at, n, text.chars().count()));
         }
@@ -1085,6 +1093,18 @@ impl Buffer {
     /// Bumped on every text change (restarts at 0 on reload).
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whether the text holds a line break LSP doesn't count; the whole text is scanned only
+    /// the first time, and after removing text from one that has some.
+    pub fn odd_breaks(&self) -> bool {
+        let odd = self.odd_breaks.get().unwrap_or_else(|| {
+            let odd = crate::lsp::odd_breaks(self.rope.slice(..));
+            self.odd_breaks.set(Some(odd));
+            odd
+        });
+        debug_assert_eq!(odd, crate::lsp::odd_breaks(self.rope.slice(..)));
+        odd
     }
 
     fn mark_edited(&mut self, char_idx: usize) {
@@ -2644,6 +2664,24 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_breaks_follow_edits() {
+        let mut b = Buffer::from_str("ab\ncd");
+        assert!(!b.odd_breaks());
+        b.type_text("\u{2028}");
+        assert!(b.odd_breaks());
+        b.type_text("x");
+        assert!(b.odd_breaks());
+        b.undo();
+        b.undo();
+        assert!(!b.odd_breaks());
+        b.redo();
+        assert!(b.odd_breaks());
+        b.select_all();
+        b.type_text("\u{c}");
+        assert!(b.odd_breaks());
+    }
 
     #[test]
     fn common_ends_match_a_char_by_char_scan() {

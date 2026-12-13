@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -89,11 +89,14 @@ impl Framer {
 
 /// Whether `s` holds a line break ropey counts but LSP doesn't (VT, FF, NEL, U+2028,
 /// U+2029). A byte scan first: only chunks with a possible lead byte decode their chars.
-fn odd_breaks(s: ropey::RopeSlice) -> bool {
-    s.chunks().any(|c| {
-        c.bytes().any(|b| matches!(b, 0x0b | 0x0c | 0xc2 | 0xe2))
-            && c.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
-    })
+pub fn odd_breaks(s: ropey::RopeSlice) -> bool {
+    s.chunks().any(has_odd_break)
+}
+
+/// `odd_breaks` for one piece of text.
+pub fn has_odd_break(c: &str) -> bool {
+    c.bytes().any(|b| matches!(b, 0x0b | 0x0c | 0xc2 | 0xe2))
+        && c.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
 /// Whether the char at `i` ends an LSP line: `\n`, or `\r` not followed by `\n`.
@@ -144,6 +147,17 @@ impl<'a> LspLines<'a> {
             Arc::new(starts)
         });
         Self { rope, starts }
+    }
+
+    /// Whether `d` may mark any of buffer lines `lines` (it may if unsure): without odd breaks
+    /// LSP lines are the buffer's, and positions past the text clamp onto its last line.
+    pub fn may_touch(&self, d: &Diag, lines: &RangeInclusive<usize>) -> bool {
+        if self.starts.is_some() {
+            return true;
+        }
+        let last = self.rope.len_lines().saturating_sub(1);
+        let (s, e) = (d.start.0 as usize, d.end.0 as usize);
+        s.min(last) <= *lines.end() && (s.max(e) + 1).min(last) >= *lines.start()
     }
 
     /// Char offset of an LSP position, clamped into the text.
@@ -307,9 +321,13 @@ pub fn parse_diagnostics(params: &Value) -> Option<(String, Option<i64>, Vec<Dia
 }
 
 /// The diagnostic under char `at` (errors first), for the status bar.
-pub fn diag_at<'a>(diags: &'a [Diag], lines: &LspLines, at: usize) -> Option<&'a Diag> {
+pub fn diag_at<'a>(
+    diags: impl IntoIterator<Item = &'a Diag>,
+    lines: &LspLines,
+    at: usize,
+) -> Option<&'a Diag> {
     diags
-        .iter()
+        .into_iter()
         .filter(|d| {
             let r = d.range_in(lines);
             r.contains(&at) || r.start == at
@@ -661,9 +679,14 @@ impl View {
         self.diags = diags;
     }
 
-    /// `LspLines::new(rope)` for the buffer's text at `version`; the whole-text scan reruns only
-    /// once the text changes, not every frame.
-    pub fn lines<'a>(&self, rope: &'a Rope, version: u64) -> LspLines<'a> {
+    /// `LspLines::new` for the buffer's text, without its whole-text scan: the buffer knows
+    /// whether it has odd breaks, and the line starts of a text that has are kept until it
+    /// changes.
+    pub fn lines<'a>(&self, b: &'a crate::buffer::Buffer) -> LspLines<'a> {
+        let (rope, version) = (b.rope(), b.version());
+        if !b.odd_breaks() {
+            return LspLines { rope, starts: None };
+        }
         let first = rope.chunks().next().map_or(0, |c| c.as_ptr() as usize);
         let key = (version, first, rope.len_chars());
         let mut cache = self.lines.borrow_mut();
@@ -687,7 +710,10 @@ impl View {
         if self.diags.is_empty() {
             return None;
         }
-        diag_at(&self.diags, &self.lines(b.rope(), b.version()), b.sel.head)
+        let (lines, at) = (self.lines(b), b.sel.head);
+        let line = b.line_of(at);
+        let near = (self.diags.iter()).filter(|d| lines.may_touch(d, &(line..=line)));
+        diag_at(near, &lines, at)
     }
 }
 
@@ -1338,6 +1364,27 @@ mod tests {
         // Stale ranges past the text clamp; a reversed range becomes empty.
         assert_eq!(diag((9, 0), (9, 5), 1).range(&r), 7..7);
         assert_eq!(diag((1, 2), (1, 0), 1).range(&r), 6..6);
+    }
+
+    #[test]
+    fn may_touch_keeps_every_diagnostic_drawn_on_the_lines() {
+        let r = Rope::from_str("ab\ncd\n\nef");
+        let lines = LspLines::new(&r);
+        let n = r.len_lines();
+        for d in (0..6).flat_map(|s| (0..6).map(move |e| diag((s, 1), (e, 0), 1))) {
+            let m = d.range_in(&lines);
+            let m = m.start..m.end.max(m.start + 1);
+            for l in 0..n {
+                // A row draws the mark's chars inside the line, as prepaint does.
+                let (ls, le) = (r.line_to_char(l), r.line_to_char(l) + r.line(l).len_chars());
+                let le = if l + 1 < n { le - 1 } else { le };
+                let drawn = m.start.max(ls) < m.end.min(le);
+                let caret = (ls..=le).any(|at| m.contains(&at) || m.start == at);
+                if drawn || caret {
+                    assert!(lines.may_touch(&d, &(l..=l)), "{d:?} on line {l}");
+                }
+            }
+        }
     }
 
     #[test]
