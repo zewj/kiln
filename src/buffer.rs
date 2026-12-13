@@ -143,8 +143,14 @@ fn is_word(c: char) -> bool {
 impl Buffer {
     pub fn from_str(text: &str) -> Self {
         let crlf = text.contains("\r\n");
+        // Copying the whole text to normalise it was ~1 ms of a 4 MB open; skip it for LF files.
+        let rope = if crlf {
+            Rope::from_str(&text.replace("\r\n", "\n"))
+        } else {
+            Rope::from_str(text)
+        };
         Self {
-            rope: Rope::from_str(&text.replace("\r\n", "\n")),
+            rope,
             crlf,
             ..Default::default()
         }

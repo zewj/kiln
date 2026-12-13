@@ -120,11 +120,31 @@ pub fn score(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
 /// Matches of `query` in `items` as (item index, score, matched indices), best first;
 /// ties go to the shorter item, then the original order.
 pub fn filter(query: &str, items: &[String]) -> Vec<(usize, i64, Vec<usize>)> {
-    let mut out: Vec<_> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| score(query, s).map(|(sc, idx)| (i, sc, idx)))
-        .collect();
+    let scan = |from: usize, part: &[String]| -> Vec<_> {
+        part.iter()
+            .enumerate()
+            .filter_map(|(i, s)| score(query, s).map(|(sc, idx)| (from + i, sc, idx)))
+            .collect()
+    };
+    // Big lists (a project's files) are scored on every core: one-letter queries match nearly
+    // everything and took ~25 ms on 50k paths on one thread.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut out: Vec<_> = if items.len() < 4096 || threads < 2 {
+        scan(0, items)
+    } else {
+        let size = items.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = items
+                .chunks(size)
+                .enumerate()
+                .map(|(k, part)| s.spawn(move || scan(k * size, part)))
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|h| h.join().expect("fuzzy scorer panicked"))
+                .collect()
+        })
+    };
     // Cached: counting chars per comparison dominated large lists. The index keeps ties stable.
     out.sort_by_cached_key(|&(i, sc, _)| (Reverse(sc), items[i].chars().count(), i));
     out
@@ -136,6 +156,22 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn test_filter_big_list_matches_single_pass() {
+        let items: Vec<String> = (0..10_000)
+            .map(|i| format!("src/dir{}/file_{i}.rs", i % 37))
+            .collect();
+        let got = filter("f1r", &items);
+        let mut want: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| score("f1r", s).map(|(sc, idx)| (i, sc, idx)))
+            .collect();
+        want.sort_by_key(|&(i, sc, _)| (Reverse(sc), items[i].chars().count(), i));
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
     }
 
     #[test]
