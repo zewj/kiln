@@ -71,7 +71,13 @@ fn apply(ed: &mut Editor, result: Result<Outcome, String>, cx: &mut Context<Edit
         Ok(out) => {
             if !out.edits.is_empty() {
                 // One undo step for the whole command or hook.
-                ed.act(cx, |b| b.replace_keeping_selections(out.edits));
+                // The buffer holds '\n' only (CRLF is added back on save), as paste ensures.
+                let edits = out
+                    .edits
+                    .into_iter()
+                    .map(|(r, t)| (r, t.replace("\r\n", "\n").replace('\r', "\n")))
+                    .collect();
+                ed.act(cx, |b| b.replace_keeping_selections(edits));
             }
             if let Some(msg) = out.status {
                 ed.set_status(msg, cx);

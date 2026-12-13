@@ -644,19 +644,8 @@ impl Editor {
         if edits.is_empty() {
             return;
         }
-        let primary = self.buffer.sel;
-        let mut sels = vec![primary];
-        sels.extend(
-            self.buffer
-                .selections()
-                .into_iter()
-                .filter(|s| *s != primary),
-        );
-        let map = |p| crate::settings::map_offset(&edits, p);
-        // anchor..head (possibly reversed) keeps each selection's direction.
-        let ranges: Vec<Range<usize>> = sels.iter().map(|s| map(s.anchor)..map(s.head)).collect();
-        self.buffer.replace_many(edits);
-        self.buffer.select_ranges(&ranges);
+        // Also records the carried selections in the undo step, so redo keeps every cursor.
+        self.buffer.replace_keeping_selections(edits);
     }
 
     fn report_save(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) {

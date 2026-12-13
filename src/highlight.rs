@@ -999,13 +999,17 @@ mod tests {
         let mut b = rust_buffer(include_str!("editor.rs"));
         let mut h = Highlighter::for_buffer(&b);
         wait_for_worker(&h, &b);
+        // A non-blank line (a blank one has no spans to keep), wherever editor.rs puts it.
+        let later = (700..b.len_lines())
+            .find(|&l| !b.line_text(l).trim().is_empty())
+            .unwrap();
         h.line(&b, 599);
-        h.line(&b, 700);
+        h.line(&b, later);
         b.move_to(b.line_start(600), false);
         b.insert("/*");
         h.invalidate(b.take_edited_line().unwrap(), &b);
-        // Line 700 is kept as stale spans until the re-parse replaces them.
-        assert!(h.cached(599).is_some() && h.cached(700).is_some());
+        // The later line is kept as stale spans until the re-parse replaces them.
+        assert!(h.cached(599).is_some() && h.cached(later).is_some());
         wait_for_worker(&h, &b);
         assert_matches_sequential(&mut h, &b);
         assert_store_matches_sequential(&h, &b);

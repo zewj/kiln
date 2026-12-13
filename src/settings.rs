@@ -115,21 +115,6 @@ pub fn save_edits(text: &str, trim: bool, final_newline: bool) -> Vec<(Range<usi
     edits
 }
 
-/// Where char position `pos` ends up after `edits` (as from `save_edits`). Positions inside a
-/// replaced range move to its start; text inserted at `pos` lands after it.
-pub fn map_offset(edits: &[(Range<usize>, String)], pos: usize) -> usize {
-    let mut out = pos;
-    for (r, ins) in edits {
-        if r.start < pos {
-            out -= pos.min(r.end) - r.start;
-            if r.end < pos {
-                out += ins.chars().count();
-            }
-        }
-    }
-    out
-}
-
 actions!(settings, [ZoomIn, ZoomOut, ZoomReset]);
 
 /// Zoom keys. Windows may report ctrl-+ as `ctrl-+`, `ctrl-=`, `ctrl-shift-=` or `ctrl-shift-+`.
@@ -925,18 +910,5 @@ mod tests {
             b.undo();
             assert_eq!(b.text(), text, "{text:?}");
         }
-    }
-
-    #[test]
-    fn map_offset_moves_positions_through_edits() {
-        let text = "ab  \ncd  \n";
-        let edits = save_edits(text, true, false); // removes 2..4 and 7..9
-        let m = |p| map_offset(&edits, p);
-        assert_eq!(
-            [m(0), m(2), m(3), m(4), m(5), m(7), m(8), m(9), m(10)],
-            [0, 2, 2, 2, 3, 5, 5, 5, 6]
-        );
-        let edits = save_edits("ab", false, true); // appends at 2
-        assert_eq!(map_offset(&edits, 2), 2);
     }
 }
