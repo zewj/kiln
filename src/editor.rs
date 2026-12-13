@@ -360,7 +360,17 @@ impl Editor {
     }
 
     fn reset_highlighter(&mut self) {
-        self.highlighter = Highlighter::for_buffer(&self.buffer);
+        self.highlighter = self.highlighter.rebuild(&self.buffer);
+    }
+
+    /// Highlight as the syntax called `name` until the path changes; false if there is none.
+    pub fn set_syntax(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let Some(h) = Highlighter::forced(&self.buffer, name) else {
+            return false;
+        };
+        self.highlighter = h;
+        cx.notify();
+        true
     }
 
     pub fn is_dirty(&self) -> bool {

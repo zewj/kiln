@@ -53,19 +53,39 @@ fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
     )
 }
 
+/// The folder's name, or the whole path for a drive root.
+fn title(root: &Path) -> SharedString {
+    root.file_name()
+        .map_or_else(
+            || root.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+        .into()
+}
+
 impl Sidebar {
     pub fn new(root: impl Into<PathBuf>, cx: &mut Context<Self>) -> Self {
         let root = root.into();
-        let title = root.file_name().map_or_else(
-            || root.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
         Self {
+            title: title(&root),
             tree: FileTree::new(root),
-            title: title.into(),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    /// Shows the folder `root` instead, all closed.
+    pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.title = title(&root);
+        self.tree.set_root(root);
+        self.scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    /// Closes every folder.
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.tree.collapse_all();
+        self.scroll_to_selected(cx);
     }
 
     /// Selects `path` and scrolls to it. `expand`: open collapsed ancestors (a newly opened
