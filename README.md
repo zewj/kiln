@@ -18,7 +18,9 @@ on a background thread (smooth on 100k-line files), code folding, word wrap, wor
 build systems with an output panel, bookmarks, macros, themes, Lua plugins, snippets
 (Tab triggers with fields, plus your own `.sublime-snippet` files in `%APPDATA%\kiln\Snippets`),
 marks for lines changed since the last save (or since the last git commit, with
-`"mini_diff": "auto"`), spell check using the Windows spell checker, file encodings (UTF-8,
+`"mini_diff": "auto"`), git status (the branch in the status bar, and modified, new,
+staged and ignored files marked in the sidebar; `"show_git_status": false` turns it off),
+spell check using the Windows spell checker, file encodings (UTF-8,
 UTF-16, Windows-1252, BOM), sidebar New File / Rename / Delete (to the Recycle Bin),
 multiple windows, `.sublime-project` projects (several folders, Switch Project, exclude
 patterns), a language server client (diagnostics, hover, Goto Definition; rust-analyzer by

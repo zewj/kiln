@@ -137,6 +137,8 @@ impl Sidebar {
         }
         self.git = git;
         cx.notify();
+        // The status bar is in the editors, which a hidden sidebar's notify doesn't redraw.
+        cx.refresh_windows();
     }
 
     /// The git mark for a row's path: no allocation, a few hash lookups.
@@ -273,7 +275,9 @@ impl Render for Sidebar {
                 self.git_refresh(cx);
             } else {
                 self.git_sync.reset();
-                self.git.clear();
+                for (root, _) in self.git.drain(..) {
+                    git::publish(&root, None, cx);
+                }
             }
         }
 

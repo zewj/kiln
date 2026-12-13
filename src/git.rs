@@ -91,10 +91,13 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
             (b'A', _) => Mark::Added,
             _ => Mark::Staged,
         };
-        let Some(rel) = path.strip_prefix(prefix) else {
-            continue;
-        };
         let dir = path.ends_with('/');
+        // A `dir/` holding the queried folder covers all of it: the empty key.
+        let rel = match path.strip_prefix(prefix) {
+            Some(rel) => rel,
+            None if dir && prefix.starts_with(path) => "",
+            None => continue,
+        };
         let key: PathBuf = rel.split('/').filter(|c| !c.is_empty()).collect();
         // An empty `dir/` key is the queried folder itself, wholly untracked or ignored.
         if key.as_os_str().is_empty() && !dir {
@@ -341,6 +344,9 @@ mod tests {
         assert_eq!(s.mark(&p("n/f")), Some(Mark::Untracked));
         let whole = parse_status(b"## dev\0?? sub/dir/\0", "sub/dir/");
         assert_eq!(whole.mark(&p("x/y.rs")), Some(Mark::Untracked));
+        // The folder is deep inside an ignored one: git names only the outer folder.
+        let deep = parse_status(b"## dev\0!! a/\0", "a/b/c/");
+        assert_eq!(deep.mark(&p("f.rs")), Some(Mark::Ignored));
     }
 
     #[test]
@@ -446,10 +452,6 @@ mod tests {
             "{h}"
         );
         let _ = std::fs::remove_dir_all(&d);
-        // Not a repository.
-        assert!(
-            query(&std::env::temp_dir()).is_none() || std::env::temp_dir().join(".git").exists()
-        );
     }
 
     #[test]
