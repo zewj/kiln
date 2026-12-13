@@ -109,6 +109,43 @@ fn shift(parts: &[(Range<usize>, String)], p: usize, after: bool) -> usize {
     (p as isize + delta) as usize
 }
 
+/// `shift` for many positions over the same parts, in O(log parts) each.
+struct Shift<'a> {
+    parts: &'a [(Range<usize>, String)],
+    /// Chars each part inserts.
+    ins: Vec<usize>,
+    /// Net chars the parts before each one add; one more entry for all of them.
+    delta: Vec<isize>,
+}
+
+impl<'a> Shift<'a> {
+    fn new(parts: &'a [(Range<usize>, String)]) -> Self {
+        debug_assert!(parts.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        let ins: Vec<usize> = parts.iter().map(|(_, t)| t.chars().count()).collect();
+        let mut delta = Vec::with_capacity(parts.len() + 1);
+        let mut d = 0isize;
+        delta.push(d);
+        for ((r, _), n) in parts.iter().zip(&ins) {
+            d += *n as isize - r.len() as isize;
+            delta.push(d);
+        }
+        Self { parts, ins, delta }
+    }
+
+    fn at(&self, p: usize, after: bool) -> usize {
+        let past = |r: &Range<usize>| r.start > p || (r.start == p && r.is_empty() && !after);
+        // The part `shift`'s scan stops at: the first past `p` or holding it.
+        let k = self.parts.partition_point(|(r, _)| !past(r) && p >= r.end);
+        let delta = self.delta[k];
+        match self.parts.get(k) {
+            Some((r, _)) if !past(r) => {
+                (r.start as isize + delta + if after { self.ins[k] as isize } else { 0 }) as usize
+            }
+            _ => (p as isize + delta) as usize,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Buffer {
     rope: Rope,
@@ -651,11 +688,12 @@ impl Buffer {
     pub fn replace_keeping_selections(&mut self, edits: Vec<(Range<usize>, String)>) {
         let all = self.all();
         let primary = all.iter().position(|s| *s == self.sel).unwrap_or(0);
+        let sh = Shift::new(&edits);
         let mapped: Vec<_> = all
             .iter()
             .map(|s| Selection {
-                anchor: shift(&edits, s.anchor, s.anchor >= s.head),
-                head: shift(&edits, s.head, s.head >= s.anchor),
+                anchor: sh.at(s.anchor, s.anchor >= s.head),
+                head: sh.at(s.head, s.head >= s.anchor),
             })
             .collect();
         let n = self.undo.len();
@@ -751,10 +789,11 @@ impl Buffer {
             .zip(&breaks)
             .map(|(s, (t, _))| (s.range(), t.clone()))
             .collect();
+        let sh = Shift::new(&parts);
         let sels = all
             .iter()
             .zip(&breaks)
-            .map(|(s, (_, off))| Selection::caret(shift(&parts, s.range().start, false) + off))
+            .map(|(s, (_, off))| Selection::caret(sh.at(s.range().start, false) + off))
             .collect();
         let pi = self.primary_index(&all);
         self.commit(parts, sels, pi);
@@ -1523,13 +1562,14 @@ impl Buffer {
             }
             same
         });
+        let sh = Shift::new(&parts);
         let sels = all
             .iter()
             .map(|s| {
                 if s.is_empty() {
-                    return Selection::caret(shift(&parts, s.head, true));
+                    return Selection::caret(sh.at(s.head, true));
                 }
-                let start = shift(&parts, s.range().end, false);
+                let start = sh.at(s.range().end, false);
                 let end = start + s.range().len();
                 if s.reversed() {
                     Selection {
@@ -1568,6 +1608,7 @@ impl Buffer {
             })
             .collect();
         let width = |line: usize| self.line_end(line) - self.line_start(line);
+        let sh = Shift::new(&parts);
         let sels = all
             .iter()
             .zip(&of)
@@ -1582,7 +1623,7 @@ impl Buffer {
                     (0, 0)
                 };
                 let col = s.head - self.line_start(self.line_of(s.head));
-                Selection::caret(shift(&parts, start, false) + col.min(w))
+                Selection::caret(sh.at(start, false) + col.min(w))
             })
             .collect();
         let pi = self.primary_index(&all);
@@ -1618,11 +1659,12 @@ impl Buffer {
                 moves.push(None);
             }
         }
+        let sh = Shift::new(&parts);
         let map = |p: usize, b: usize| match moves[b] {
             Some((k, off)) => {
-                shift(&parts, parts[k].0.start, false) + off + p - self.line_start(blocks[b].0)
+                sh.at(parts[k].0.start, false) + off + p - self.line_start(blocks[b].0)
             }
-            None => shift(&parts, p, false),
+            None => sh.at(p, false),
         };
         let sels = all
             .iter()
@@ -1705,9 +1747,10 @@ impl Buffer {
     /// Commit line-start edits, moving every selection with its text.
     fn commit_mapped(&mut self, all: Vec<Selection>, parts: Vec<(Range<usize>, String)>) {
         // A selection edge at column 0 stays there, so whole-line selections stay whole.
+        let sh = Shift::new(&parts);
         let map = |s: &Selection, p: usize| {
             let col0 = p == self.line_start(self.line_of(p));
-            shift(&parts, p, s.is_empty() || !col0)
+            sh.at(p, s.is_empty() || !col0)
         };
         let sels = all
             .iter()
@@ -1756,6 +1799,7 @@ impl Buffer {
                 _ => unreachable!(),
             })
             .collect();
+        let sh = Shift::new(&parts);
         let sels = all
             .iter()
             .zip(&acts)
@@ -1765,7 +1809,7 @@ impl Buffer {
                 } else {
                     0
                 };
-                Selection::caret(shift(&parts, s.head, false) + off)
+                Selection::caret(sh.at(s.head, false) + off)
             })
             .collect();
         let pi = self.primary_index(&all);
@@ -1824,11 +1868,12 @@ impl Buffer {
                 (self.line_end(k)..next + ws, " ".to_string())
             })
             .collect();
+        let sh = Shift::new(&parts);
         let sels = all
             .iter()
             .map(|s| Selection {
-                anchor: shift(&parts, s.anchor, false),
-                head: shift(&parts, s.head, false),
+                anchor: sh.at(s.anchor, false),
+                head: sh.at(s.head, false),
             })
             .collect();
         let pi = self.primary_index(&all);
@@ -2602,6 +2647,31 @@ mod tests {
         let mut b = buf("    fn x();", 11);
         b.newline();
         assert_eq!(b.text(), "    fn x();\n    ");
+    }
+
+    #[test]
+    fn shift_many_matches_shift() {
+        let parts: Vec<(Range<usize>, String)> = vec![
+            (2..2, "ab".into()),
+            (4..6, "".into()),
+            (6..6, "x".into()),
+            (6..9, "\u{e9}\u{e9}".into()),
+            (12..12, "".into()),
+            (12..12, "yz".into()),
+            (15..20, "q".into()),
+        ];
+        for k in 0..=parts.len() {
+            let sh = Shift::new(&parts[..k]);
+            for p in 0..25 {
+                for after in [false, true] {
+                    assert_eq!(
+                        sh.at(p, after),
+                        shift(&parts[..k], p, after),
+                        "{k} {p} {after}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
