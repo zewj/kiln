@@ -1629,35 +1629,31 @@ impl Buffer {
         self.prefs.words.is_word(c)
     }
 
-    fn word_left_of(&self, mut i: usize) -> usize {
-        while i > 0 && self.char_at(i - 1).is_whitespace() {
-            i -= 1;
+    /// Chars a word move from `i` passes: white space, then a run of one class.
+    fn word_run(&self, chars: ropey::iter::Chars<'_>) -> usize {
+        let mut it = chars.peekable();
+        let mut n = 0;
+        while it.next_if(|c| c.is_whitespace()).is_some() {
+            n += 1;
         }
-        if i > 0 {
-            let w = self.is_word(self.char_at(i - 1));
-            while i > 0
-                && !self.char_at(i - 1).is_whitespace()
-                && self.is_word(self.char_at(i - 1)) == w
+        if let Some(&c) = it.peek() {
+            let w = self.is_word(c);
+            while it
+                .next_if(|&c| !c.is_whitespace() && self.is_word(c) == w)
+                .is_some()
             {
-                i -= 1;
+                n += 1;
             }
         }
-        i
+        n
     }
 
-    fn word_right_of(&self, mut i: usize) -> usize {
-        let len = self.len_chars();
-        while i < len && self.char_at(i).is_whitespace() {
-            i += 1;
-        }
-        if i < len {
-            let w = self.is_word(self.char_at(i));
-            while i < len && !self.char_at(i).is_whitespace() && self.is_word(self.char_at(i)) == w
-            {
-                i += 1;
-            }
-        }
-        i
+    fn word_left_of(&self, i: usize) -> usize {
+        i - self.word_run(self.rope.chars_at(i).reversed())
+    }
+
+    fn word_right_of(&self, i: usize) -> usize {
+        i + self.word_run(self.rope.chars_at(i))
     }
 
     pub fn word_left(&mut self, extend: bool) {
@@ -1680,15 +1676,10 @@ impl Buffer {
             return 0..0;
         };
         let w = self.is_word(self.char_at(probe));
-        let same = |c: char| self.is_word(c) == w && (w || !c.is_whitespace()) && c != '\n';
-        let mut s = probe;
-        while s > 0 && same(self.char_at(s - 1)) {
-            s -= 1;
-        }
-        let mut e = probe;
-        while e < len && same(self.char_at(e)) {
-            e += 1;
-        }
+        let same = |c: &char| self.is_word(*c) == w && (w || !c.is_whitespace()) && *c != '\n';
+        let chars = || self.rope.chars_at(probe);
+        let s = probe - chars().reversed().take_while(same).count();
+        let e = probe + chars().take_while(same).count();
         s..e.max(s)
     }
 

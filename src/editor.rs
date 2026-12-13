@@ -518,25 +518,38 @@ fn row_white_space(
     mode: crate::settings::DrawWhiteSpace,
 ) -> Vec<(usize, bool)> {
     let (ls, le) = (b.line_start(line), b.line_end(line));
+    let rope = b.rope();
     let blank = |c: &char| *c == ' ' || *c == '\t';
-    let lead_end = match mode.leading {
-        true => b
-            .rope()
-            .chars_at(ls)
-            .take(le - ls)
-            .take_while(blank)
-            .count(),
+    let drawn = dl.drawn();
+    let (lo, hi) = (drawn.start.max(row.start - ls), drawn.end.min(row.end - ls));
+    let hi = hi.max(lo);
+    // Whether the `n` chars before (`back`) or from line char `at` are all blank. shortcut: a
+    // run longer than `RUN` counts as blank throughout, so a huge blank line costs a window.
+    const RUN: usize = 1 << 16;
+    let blank_run = |at: usize, n: usize, back: bool| {
+        let it = rope.chars_at(ls + at);
+        let it = if back { it.reversed() } else { it };
+        it.take(n.min(RUN)).all(|c| blank(&c))
+    };
+    // Only where they fall on this row matters: scan out from the row to the first non-blank.
+    let lead_end = match mode.leading && blank_run(lo, lo, true) {
+        true => {
+            lo + rope
+                .chars_at(ls + lo)
+                .take(hi - lo)
+                .take_while(blank)
+                .count()
+        }
         false => 0,
     };
-    let trail_start = match mode.trailing {
+    // A row all leading needs no trailing scan.
+    let trail_start = match mode.trailing
+        && lead_end < hi
+        && blank_run(hi, (le - ls).saturating_sub(hi), false)
+    {
         true => {
-            le - ls
-                - b.rope()
-                    .chars_at(le)
-                    .reversed()
-                    .take(le - ls)
-                    .take_while(blank)
-                    .count()
+            let back = rope.chars_at(ls + hi).reversed().take(hi - lo);
+            hi - back.take_while(blank).count()
         }
         false => usize::MAX,
     };
@@ -544,14 +557,7 @@ fn row_white_space(
         .filter(|r| mode.selection && r.start < le && r.end > ls)
         .map(|r| r.start.max(ls) - ls..r.end.min(le) - ls)
         .collect();
-    let drawn = dl.drawn();
-    let (lo, hi) = (drawn.start.max(row.start - ls), drawn.end.min(row.end - ls));
-    let chars = (b
-        .rope()
-        .chars_at(ls + lo)
-        .take(hi.saturating_sub(lo))
-        .enumerate())
-    .map(|(i, c)| (lo + i, c));
+    let chars = (rope.chars_at(ls + lo).take(hi - lo).enumerate()).map(|(i, c)| (lo + i, c));
     crate::display::white_space_marks(chars, lead_end, trail_start, &sels, mode)
 }
 

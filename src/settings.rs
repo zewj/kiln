@@ -806,10 +806,17 @@ pub fn load_syntaxes(dir: &Path, overrides: &Overrides) -> (Vec<(String, Setting
     (all, errs)
 }
 
+/// `c`, or `_` if a file name can't hold it.
+fn file_safe(c: char) -> char {
+    match c {
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        c => c,
+    }
+}
+
 /// The syntax file for syntax `name`: chars a file name can't hold become `_`.
 pub fn syntax_file(name: &str) -> String {
-    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
-    name.replace(bad, "_") + SYNTAX_EXT
+    name.chars().map(file_safe).collect::<String>() + SYNTAX_EXT
 }
 
 /// `name`'s entry in `all`, else `global`.
@@ -821,10 +828,10 @@ fn pick_syntax<'a>(
     if all.is_empty() {
         return global;
     }
-    let file = syntax_file(name);
-    let stem = &file[..file.len() - SYNTAX_EXT.len()];
+    // `syntax_file(name)`'s stem, compared without building it: this runs every frame.
+    let stem = || name.chars().map(|c| file_safe(c).to_ascii_lowercase());
     all.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(stem))
+        .find(|(n, _)| n.chars().map(|c| c.to_ascii_lowercase()).eq(stem()))
         .map_or(global, |(_, s)| s)
 }
 
