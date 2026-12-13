@@ -116,6 +116,28 @@ fn bench_open() {
         big().len_lines(),
         TEXT.len() as f64 / 1e6
     );
+    // Run alone in a fresh process: the first line includes loading the Rust syntax and
+    // compiling its regexes; `first` of the next includes reading a just-written file.
+    let head: String = TEXT.lines().take(SCREEN).collect::<Vec<_>>().join("\n");
+    report("first Rust screen in process (syntax load)", 1, || {
+        timed(|| {
+            let mut b = Buffer::from_str(&head);
+            b.path = Some("a.rs".into());
+            let mut h = Highlighter::for_path(b.path.as_deref(), &b.line_text(0));
+            screen(&mut h, &b, 0);
+        })
+        .1
+    });
+    report("open total: Buffer::open + for_buffer + screen", 7, || {
+        let (_, d) = timed(|| {
+            let b = Buffer::open(path).unwrap();
+            let mut h = Highlighter::for_buffer(&b);
+            screen(&mut h, &b, 0);
+            (b, h)
+        });
+        settle();
+        d
+    });
     report("syntect SyntaxSet::load_defaults_newlines", 3, || {
         timed(|| black_box(syntect::parsing::SyntaxSet::load_defaults_newlines())).1
     });
@@ -134,16 +156,6 @@ fn bench_open() {
         let b = Buffer::open(path).unwrap();
         let (h, d) = timed(|| Highlighter::for_buffer(&b));
         drop(h);
-        settle();
-        d
-    });
-    report("open total: Buffer::open + for_buffer + screen", 7, || {
-        let (_, d) = timed(|| {
-            let b = Buffer::open(path).unwrap();
-            let mut h = Highlighter::for_buffer(&b);
-            screen(&mut h, &b, 0);
-            (b, h)
-        });
         settle();
         d
     });
@@ -407,7 +419,10 @@ fn bench_fuzzy() {
         });
         // Fingerprint of the result, to check optimisations keep it identical.
         let sum = out.iter().enumerate().fold(0u64, |acc, (k, (i, sc, idx))| {
-            let v = (*i as u64) ^ (*sc as u64).rotate_left(17) ^ ((idx.len() as u64) << 40);
+            let idx = idx
+                .iter()
+                .fold(0u64, |h, &j| h.wrapping_mul(131) ^ j as u64);
+            let v = (*i as u64) ^ (*sc as u64).rotate_left(17) ^ idx.rotate_left(40);
             acc.wrapping_mul(31).wrapping_add(v ^ k as u64)
         });
         println!("    {} matches, fingerprint {sum:016x}", out.len());
