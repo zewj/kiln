@@ -171,6 +171,11 @@ pub struct Workspace {
     /// Find/replace panel; it searches the active editor's buffer.
     find: Entity<FindBar>,
     show_find: bool,
+    /// Find-in-selection ranges and the editor they belong to; mapped through the bar's own
+    /// replacements, re-taken when the toggle turns on or the bar opens on a multi-line selection.
+    find_scopes: (Vec<Range<usize>>, Option<gpui::EntityId>),
+    /// Bumped per status change, so a slow background match count can't overwrite a newer one.
+    find_count: u64,
     /// Bumped per Find in Files query; a running search stops once it is superseded.
     fif: Generation,
     /// Closed files with their caret/scroll, most recent last, for ctrl-shift-t.
@@ -233,6 +238,8 @@ impl Workspace {
         let mut ws = Self {
             find,
             show_find: false,
+            find_scopes: (vec![], None),
+            find_count: 0,
             sidebar,
             show_sidebar: session
                 .as_ref()
@@ -647,13 +654,24 @@ impl Workspace {
 
     // ---- find / replace ----
 
-    /// Show the find panel, prefilled from a non-empty single-line primary selection.
+    /// Show the find panel, prefilled from a non-empty single-line primary selection. A
+    /// multi-line selection turns find-in-selection on (scoped to the selections), as Sublime
+    /// does; any other opening turns it off, so stale ranges never linger.
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.active_editor().read(cx).buffer().selected_text();
-        let prefill = (!text.is_empty() && !text.contains('\n')).then_some(text);
+        let b = self.active_editor().read(cx).buffer();
+        let multiline = b
+            .selections()
+            .iter()
+            .any(|s| b.line_of(s.range().start) != b.line_of(s.range().end));
+        let text = b.selected_text();
+        let prefill = (!multiline && !text.is_empty() && !text.contains('\n')).then_some(text);
+        if multiline {
+            self.take_find_scopes(cx);
+        }
         self.show_find = true;
         self.find.update(cx, |f, cx| {
             f.show_replace(replace, cx);
+            f.set_in_selection(multiline, cx);
             match prefill {
                 Some(t) => f.set_query_text(&t, cx),
                 None => f.set_status(SharedString::default(), cx),
@@ -681,36 +699,82 @@ impl Workspace {
                 self.goto_match(&q, Step::Prev, cx)
             }
             FindEvent::FindAll => self.select_all_matches(window, cx),
+            FindEvent::InSelection(on) => {
+                if *on {
+                    self.take_find_scopes(cx)
+                }
+            }
             FindEvent::Replace(with) => self.replace_next(with, cx),
             FindEvent::ReplaceAll(with) => self.replace_all(with, cx),
             FindEvent::Close => self.close_find(window, cx),
         }
     }
 
-    fn set_find_status(&self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// The active editor's non-empty selections become the find-in-selection ranges.
+    fn take_find_scopes(&mut self, cx: &Context<Self>) {
+        let ed = self.active_editor();
+        let scopes = ed
+            .read(cx)
+            .buffer()
+            .selections()
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.range())
+            .collect();
+        self.find_scopes = (scopes, Some(ed.entity_id()));
+    }
+
+    /// The find-in-selection ranges for the active buffer, or `None` when the toggle is off.
+    /// Ranges taken in another editor give an empty scope (nothing matches).
+    fn find_scopes(&self, cx: &Context<Self>) -> Option<Vec<Range<usize>>> {
+        if !self.find.read(cx).in_selection() {
+            return None;
+        }
+        let ed = self.active_editor();
+        if self.find_scopes.1 != Some(ed.entity_id()) {
+            return Some(vec![]);
+        }
+        let len = ed.read(cx).buffer().len_chars();
+        let clamp = |r: &Range<usize>| r.start.min(len)..r.end.min(len);
+        Some(self.find_scopes.0.iter().map(clamp).collect())
+    }
+
+    fn set_find_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.find_count += 1;
         let text = text.into();
         self.find.update(cx, |f, cx| f.set_status(text, cx));
     }
 
     /// The compiled query, or `None` after showing why not (nothing for an empty query).
-    fn compile(&self, q: &Query, cx: &mut Context<Self>) -> Option<Regex> {
-        search::compile(q)
-            .map_err(|e| self.set_find_status(if q.text.is_empty() { "" } else { &e }, cx))
-            .ok()
+    fn compile(&mut self, q: &Query, cx: &mut Context<Self>) -> Option<Regex> {
+        match search::compile(q) {
+            Ok(re) => Some(re),
+            Err(e) => {
+                self.set_find_status(if q.text.is_empty() { "" } else { &e }, cx);
+                None
+            }
+        }
     }
 
-    /// Matches in the active buffer; recomputed each time since the buffer may have changed.
+    /// Matches in the active buffer (inside the find-in-selection ranges when that is on);
+    /// recomputed each time since the buffer may have changed.
     fn matches(&self, re: &Regex, cx: &Context<Self>) -> Vec<Range<usize>> {
         let buffer = self.active_editor().read(cx).buffer();
-        search::find_all(buffer.rope(), re, MATCH_LIMIT)
+        let mut all = search::find_all(buffer.rope(), re, MATCH_LIMIT);
+        if let Some(scopes) = self.find_scopes(cx) {
+            all.retain(|m| search::in_scope(m, &scopes));
+        }
+        all
     }
 
     /// Select the match `step` picks relative to the primary selection.
+    /// Literal forward searches (every keystroke, Enter) jump with a scan from the caret and
+    /// count "N of M" on a background thread; regex, backward and in-selection searches take
+    /// one full pass on the spot.
     fn goto_match(&mut self, q: &Query, step: Step, cx: &mut Context<Self>) {
         let Some(re) = self.compile(q, cx) else {
             return;
         };
-        let matches = self.matches(&re, cx);
         let ed = self.active_editor().clone();
         let sel = ed.read(cx).buffer().sel.range();
         let (pos, forward) = match step {
@@ -719,10 +783,25 @@ impl Workspace {
             Step::Next => (sel.start + usize::from(!sel.is_empty()), true),
             Step::Prev => (sel.start, false),
         };
-        let Some(i) = search::next_from(&matches, pos, forward) else {
-            return self.set_find_status("No results", cx);
+        let cheap = forward && !q.regex && self.find_scopes(cx).is_none();
+        let (r, wrapped, count) = if cheap {
+            let rope = ed.read(cx).buffer().rope();
+            let hit = search::find_forward(rope, &re, pos, usize::MAX).map(|r| (r, false));
+            let Some((r, wrapped)) =
+                hit.or_else(|| search::find_forward(rope, &re, 0, pos).map(|r| (r, true)))
+            else {
+                return self.set_find_status("No results", cx);
+            };
+            (r, wrapped, None)
+        } else {
+            let matches = self.matches(&re, cx);
+            let Some(i) = search::next_from(&matches, pos, forward) else {
+                return self.set_find_status("No results", cx);
+            };
+            let r = matches[i].clone();
+            let wrapped = (r.start < pos) == forward;
+            (r, wrapped, Some((i, matches.len())))
         };
-        let r = matches[i].clone();
         ed.update(cx, |ed, cx| {
             ed.act(cx, |b| {
                 b.set_selection(Selection {
@@ -731,7 +810,35 @@ impl Workspace {
                 })
             })
         });
-        self.set_find_status(format!("{} of {}", i + 1, matches.len()), cx);
+        if wrapped && !matches!(step, Step::Here) {
+            self.find.update(cx, |f, cx| f.flash_wrapped(cx));
+        }
+        match count {
+            Some((i, n)) => self.set_find_status(format!("{} of {n}", i + 1), cx),
+            None => self.count_matches_later(re, r.start, cx),
+        }
+    }
+
+    /// Show "N of M" for the match at `start` once a full count finishes off the UI thread.
+    fn count_matches_later(&mut self, re: Regex, start: usize, cx: &mut Context<Self>) {
+        self.find_count += 1;
+        let request = self.find_count;
+        let rope = self.active_editor().read(cx).buffer().rope().clone();
+        let count = cx.background_spawn(async move {
+            let all = search::find_all(&rope, &re, MATCH_LIMIT);
+            (all.partition_point(|m| m.start < start), all.len())
+        });
+        cx.spawn(async move |this, cx| {
+            let (i, n) = count.await;
+            this.update(cx, |this, cx| {
+                if this.find_count == request {
+                    let text = format!("{} of {n}", i + 1);
+                    this.find.update(cx, |f, cx| f.set_status(text.into(), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -748,22 +855,52 @@ impl Workspace {
         self.close_find(window, cx);
     }
 
+    /// The bar's replacement edits, in each match's case when preserve-case is on.
+    fn cased(
+        &self,
+        edits: Vec<(Range<usize>, String)>,
+        cx: &Context<Self>,
+    ) -> Vec<(Range<usize>, String)> {
+        if !self.find.read(cx).preserve_case() {
+            return edits;
+        }
+        let b = self.active_editor().read(cx).buffer();
+        edits
+            .into_iter()
+            .map(|(r, t)| {
+                let t = search::preserve_case(&b.slice(r.clone()), &t);
+                (r, t)
+            })
+            .collect()
+    }
+
+    /// Apply the bar's replacements, carrying the find-in-selection ranges along.
+    fn apply_replacements(&mut self, edits: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
+        let ed = self.active_editor().clone();
+        if self.find_scopes.1 == Some(ed.entity_id()) {
+            self.find_scopes.0 = search::map_ranges(&self.find_scopes.0, &edits);
+        }
+        ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace_many(edits)));
+    }
+
     /// Replace the selected match (if the selection is one), then go to the next match.
     fn replace_next(&mut self, with: &str, cx: &mut Context<Self>) {
         let q = self.find.read(cx).query();
         let Some(re) = self.compile(&q, cx) else {
             return;
         };
-        let matches = self.matches(&re, cx);
-        let ed = self.active_editor().clone();
-        let b = ed.read(cx).buffer();
+        let scopes = self.find_scopes(cx);
+        let b = self.active_editor().read(cx).buffer();
         let sel = b.sel.range();
-        let edit = matches
+        let in_scope = scopes.is_none_or(|s| search::in_scope(&sel, &s));
+        // Numbered over every match, as `replace_one` counts them.
+        let edit = search::find_all(b.rope(), &re, MATCH_LIMIT)
             .iter()
-            .position(|m| *m == sel)
+            .position(|m| *m == sel && in_scope)
             .and_then(|i| search::replace_one(b.rope(), &re, with, q.regex, i));
-        if let Some((range, text)) = edit {
-            ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace(range, &text)));
+        if let Some(edit) = edit {
+            let edits = self.cased(vec![edit], cx);
+            self.apply_replacements(edits, cx);
         }
         self.goto_match(&q, Step::Next, cx);
     }
@@ -773,13 +910,18 @@ impl Workspace {
         let Some(re) = self.compile(&q, cx) else {
             return;
         };
-        let ed = self.active_editor().clone();
-        let edits = search::replace_all(ed.read(cx).buffer().rope(), &re, with, q.regex);
+        let scopes = self.find_scopes(cx);
+        let rope = self.active_editor().read(cx).buffer().rope();
+        let mut edits = search::replace_all(rope, &re, with, q.regex);
+        if let Some(scopes) = scopes {
+            edits.retain(|(m, _)| search::in_scope(m, &scopes));
+        }
         let n = edits.len();
         if n == 0 {
             return self.set_find_status("No results", cx);
         }
-        ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace_many(edits)));
+        let edits = self.cased(edits, cx);
+        self.apply_replacements(edits, cx);
         self.set_find_status(format!("Replaced {n}"), cx);
     }
 
@@ -1355,11 +1497,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Find, w, cx| this.open_find(false, w, cx)))
             .on_action(cx.listener(|this, _: &Replace, w, cx| this.open_find(true, w, cx)))
             .on_action(cx.listener(|this, _: &FindNextMatch, _, cx| {
-                let q = this.find.read(cx).query();
+                let q = this.find.update(cx, |f, _| {
+                    f.record(false);
+                    f.query()
+                });
                 this.goto_match(&q, Step::Next, cx)
             }))
             .on_action(cx.listener(|this, _: &FindPrevMatch, _, cx| {
-                let q = this.find.read(cx).query();
+                let q = this.find.update(cx, |f, _| {
+                    f.record(false);
+                    f.query()
+                });
                 this.goto_match(&q, Step::Prev, cx)
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {

@@ -23,6 +23,10 @@ actions!(
         ToggleRegex,
         ToggleCase,
         ToggleWord,
+        ToggleInSelection,
+        TogglePreserveCase,
+        HistoryOlder,
+        HistoryNewer,
         FieldBackspace,
         FieldPaste,
         FieldSelectAll,
@@ -44,6 +48,10 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("alt-r", ToggleRegex, c),
         K::new("alt-c", ToggleCase, c),
         K::new("alt-w", ToggleWord, c),
+        K::new("alt-s", ToggleInSelection, c),
+        K::new("alt-a", TogglePreserveCase, c),
+        K::new("up", HistoryOlder, c),
+        K::new("down", HistoryNewer, c),
         K::new("backspace", FieldBackspace, c),
         K::new("ctrl-v", FieldPaste, c),
         K::new("ctrl-a", FieldSelectAll, c),
@@ -63,6 +71,8 @@ pub enum FindEvent {
     Prev,
     /// Select every match as a cursor (alt-enter).
     FindAll,
+    /// The in-selection toggle changed; on means "scope to the current selections".
+    InSelection(bool),
     Replace(String),
     ReplaceAll(String),
     Close,
@@ -74,8 +84,17 @@ pub struct FindBar {
     regex: bool,
     case_sensitive: bool,
     whole_word: bool,
+    /// Find, find-all and replace-all only look inside the owner's stored selection ranges.
+    in_selection: bool,
+    /// Replacements take the case pattern (ALL CAPS, Capitalized, lowercase) of each match.
+    preserve_case: bool,
     show_replace: bool,
     status: SharedString,
+    /// "Wrapped" shows beside the counter while set; `wrap_flash` tells timers apart.
+    wrapped: bool,
+    wrap_flash: u64,
+    find_history: History,
+    replace_history: History,
     find_focus: FocusHandle,
     replace_focus: FocusHandle,
     /// Field whose whole text is selected (ctrl-a); the next edit replaces or clears it.
@@ -92,8 +111,14 @@ impl FindBar {
             regex: false,
             case_sensitive: false,
             whole_word: false,
+            in_selection: false,
+            preserve_case: false,
             show_replace: true,
             status: SharedString::default(),
+            wrapped: false,
+            wrap_flash: 0,
+            find_history: History::default(),
+            replace_history: History::default(),
             find_focus: cx.focus_handle(),
             replace_focus: cx.focus_handle(),
             selected: None,
@@ -114,6 +139,85 @@ impl FindBar {
     pub fn set_status(&mut self, text: SharedString, cx: &mut Context<Self>) {
         self.status = status_line(&text).to_string().into();
         cx.notify();
+    }
+
+    pub fn in_selection(&self) -> bool {
+        self.in_selection
+    }
+
+    /// Set by the owner when the bar opens; emits nothing.
+    pub fn set_in_selection(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.in_selection = on;
+        cx.notify();
+    }
+
+    pub fn preserve_case(&self) -> bool {
+        self.preserve_case
+    }
+
+    /// Show "Wrapped" beside the counter for a moment.
+    pub fn flash_wrapped(&mut self, cx: &mut Context<Self>) {
+        self.wrapped = true;
+        self.wrap_flash += 1;
+        let flash = self.wrap_flash;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.wrap_flash == flash {
+                    this.wrapped = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Remember the find text (and the replacement, when replacing) in the up/down history.
+    pub fn record(&mut self, replacing: bool) {
+        self.find_history.push(&self.find);
+        if replacing {
+            self.replace_history.push(&self.replace);
+        }
+    }
+
+    /// Up/down in a field: step through that field's history.
+    fn walk_history(&mut self, older: bool, window: &Window, cx: &mut Context<Self>) {
+        let field = self.focused_field(window);
+        let (history, text) = match field {
+            Field::Find => (&mut self.find_history, &mut self.find),
+            Field::Replace => (&mut self.replace_history, &mut self.replace),
+        };
+        let Some(next) = (if older {
+            history.older(text)
+        } else {
+            history.newer()
+        }) else {
+            return;
+        };
+        *text = next;
+        self.selected = None;
+        match field {
+            Field::Replace => cx.notify(),
+            Field::Find => self.query_changed(cx),
+        }
+    }
+
+    fn emit_recorded(&mut self, ev: FindEvent, cx: &mut Context<Self>) {
+        self.record(matches!(
+            ev,
+            FindEvent::Replace(_) | FindEvent::ReplaceAll(_)
+        ));
+        cx.emit(ev);
+    }
+
+    fn toggle_in_selection(&mut self, cx: &mut Context<Self>) {
+        self.in_selection = !self.in_selection;
+        cx.emit(FindEvent::InSelection(self.in_selection));
+        self.query_changed(cx);
     }
 
     /// Hiding the replace row while it has focus: the find field takes focus on next render.
@@ -149,10 +253,11 @@ impl FindBar {
     fn edit_field(&mut self, window: &Window, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
         let field = self.focused_field(window);
         let replacing = self.selected.take() == Some(field);
-        let s = match field {
-            Field::Replace => &mut self.replace,
-            Field::Find => &mut self.find,
+        let (s, history) = match field {
+            Field::Replace => (&mut self.replace, &mut self.replace_history),
+            Field::Find => (&mut self.find, &mut self.find_history),
         };
+        history.reset();
         if replacing {
             s.clear();
         }
@@ -230,6 +335,62 @@ fn button(
         .child(label)
 }
 
+/// Entries a field's history keeps.
+const HISTORY_LEN: usize = 20;
+
+/// Previous searches (or replacements), most recent first, walked with up/down.
+#[derive(Default)]
+struct History {
+    items: Vec<String>,
+    /// Index of the entry shown while walking; `None` when not walking.
+    pos: Option<usize>,
+    /// What the field held before the walk began; down past the newest entry restores it.
+    draft: String,
+}
+
+impl History {
+    /// Record `s` as the newest entry (empty ones are skipped); ends any walk.
+    fn push(&mut self, s: &str) {
+        self.reset();
+        if s.is_empty() {
+            return;
+        }
+        self.items.retain(|x| x != s);
+        self.items.insert(0, s.to_string());
+        self.items.truncate(HISTORY_LEN);
+    }
+
+    /// The next older entry, or `None` at the oldest; `current` is kept as the draft.
+    fn older(&mut self, current: &str) -> Option<String> {
+        let next = self.pos.map_or(0, |i| i + 1);
+        let item = self.items.get(next)?.clone();
+        if self.pos.is_none() {
+            self.draft = current.to_string();
+        }
+        self.pos = Some(next);
+        Some(item)
+    }
+
+    /// The next newer entry, the draft after the newest, or `None` when not walking.
+    fn newer(&mut self) -> Option<String> {
+        match self.pos? {
+            0 => {
+                self.pos = None;
+                Some(std::mem::take(&mut self.draft))
+            }
+            i => {
+                self.pos = Some(i - 1);
+                Some(self.items[i - 1].clone())
+            }
+        }
+    }
+
+    /// The field was edited by hand: the next walk starts from the newest entry.
+    fn reset(&mut self) {
+        self.pos = None;
+    }
+}
+
 /// Regex errors span several lines (pattern, caret, message); the bar has room for the message.
 fn status_line(text: &str) -> &str {
     text.lines()
@@ -280,7 +441,14 @@ impl Render for FindBar {
                 self.whole_word,
                 cx,
                 |t, cx| t.toggle(cx, |t| t.whole_word = !t.whole_word),
-            ));
+            ))
+            .child(button("fb-sel", "Sel", self.in_selection, cx, |t, cx| {
+                t.toggle_in_selection(cx)
+            }))
+            .child(button("fb-pcase", "AB", self.preserve_case, cx, |t, cx| {
+                t.preserve_case = !t.preserve_case;
+                cx.notify()
+            }));
         let find_row = div()
             .flex()
             .items_center()
@@ -293,17 +461,22 @@ impl Render for FindBar {
                     .flex_none()
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .flex()
+                    .gap_2()
                     .text_color(rgb(GUTTER_FG))
+                    .when(self.wrapped, |d| {
+                        d.child(div().text_color(rgb(ACCENT)).child("Wrapped"))
+                    })
                     .child(self.status.clone()),
             )
-            .child(button("fb-find-btn", "Find", false, cx, |_, cx| {
-                cx.emit(FindEvent::Next)
+            .child(button("fb-find-btn", "Find", false, cx, |t, cx| {
+                t.emit_recorded(FindEvent::Next, cx)
             }))
-            .child(button("fb-prev-btn", "Prev", false, cx, |_, cx| {
-                cx.emit(FindEvent::Prev)
+            .child(button("fb-prev-btn", "Prev", false, cx, |t, cx| {
+                t.emit_recorded(FindEvent::Prev, cx)
             }))
-            .child(button("fb-all-btn", "Find All", false, cx, |_, cx| {
-                cx.emit(FindEvent::FindAll)
+            .child(button("fb-all-btn", "Find All", false, cx, |t, cx| {
+                t.emit_recorded(FindEvent::FindAll, cx)
             }));
         let replace_row = self.show_replace.then(|| {
             div()
@@ -313,27 +486,29 @@ impl Render for FindBar {
                 .child(div().w(px(118.)).flex_none().child("Replace"))
                 .child(self.field(Field::Replace, window, cx))
                 .child(button("fb-replace-btn", "Replace", false, cx, |t, cx| {
-                    cx.emit(FindEvent::Replace(t.replace.clone()))
+                    t.emit_recorded(FindEvent::Replace(t.replace.clone()), cx)
                 }))
                 .child(button(
                     "fb-replace-all-btn",
                     "Replace All",
                     false,
                     cx,
-                    |t, cx| cx.emit(FindEvent::ReplaceAll(t.replace.clone())),
+                    |t, cx| t.emit_recorded(FindEvent::ReplaceAll(t.replace.clone()), cx),
                 ))
         });
         div()
             .key_context("FindBar")
-            .on_action(cx.listener(|_, _: &FindNext, _, cx| cx.emit(FindEvent::Next)))
-            .on_action(cx.listener(|_, _: &FindPrev, _, cx| cx.emit(FindEvent::Prev)))
-            .on_action(cx.listener(|_, _: &FindAllMatches, _, cx| cx.emit(FindEvent::FindAll)))
+            .on_action(cx.listener(|t, _: &FindNext, _, cx| t.emit_recorded(FindEvent::Next, cx)))
+            .on_action(cx.listener(|t, _: &FindPrev, _, cx| t.emit_recorded(FindEvent::Prev, cx)))
+            .on_action(
+                cx.listener(|t, _: &FindAllMatches, _, cx| t.emit_recorded(FindEvent::FindAll, cx)),
+            )
             .on_action(cx.listener(|_, _: &CloseFind, _, cx| cx.emit(FindEvent::Close)))
             .on_action(cx.listener(|this, _: &ReplaceNext, _, cx| {
-                cx.emit(FindEvent::Replace(this.replace.clone()))
+                this.emit_recorded(FindEvent::Replace(this.replace.clone()), cx)
             }))
             .on_action(cx.listener(|this, _: &ReplaceAllMatches, _, cx| {
-                cx.emit(FindEvent::ReplaceAll(this.replace.clone()))
+                this.emit_recorded(FindEvent::ReplaceAll(this.replace.clone()), cx)
             }))
             .on_action(cx.listener(|this, _: &SwitchField, window, cx| {
                 let to = if this.show_replace && this.find_focus.is_focused(window) {
@@ -353,6 +528,21 @@ impl Render for FindBar {
             }))
             .on_action(cx.listener(|this, _: &ToggleWord, _, cx| {
                 this.toggle(cx, |t| t.whole_word = !t.whole_word)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleInSelection, _, cx| this.toggle_in_selection(cx)),
+            )
+            .on_action(cx.listener(|this, _: &TogglePreserveCase, _, cx| {
+                this.preserve_case = !this.preserve_case;
+                cx.notify()
+            }))
+            .on_action(
+                cx.listener(|this, _: &HistoryOlder, window, cx| {
+                    this.walk_history(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &HistoryNewer, window, cx| {
+                this.walk_history(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FieldBackspace, window, cx| {
                 this.edit_field(window, cx, |s| {
@@ -490,5 +680,39 @@ mod tests {
         assert_eq!(first_line("foo\r\nbar"), "foo");
         assert_eq!(first_line("foo"), "foo");
         assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn history_dedupes_most_recent_first_and_caps() {
+        let mut h = History::default();
+        for s in ["a", "b", "", "a"] {
+            h.push(s);
+        }
+        assert_eq!(h.items, vec!["a", "b"]);
+        for i in 0..30 {
+            h.push(&i.to_string());
+        }
+        assert_eq!(h.items.len(), HISTORY_LEN);
+        assert_eq!(h.items[0], "29");
+    }
+
+    #[test]
+    fn history_cycles_and_restores_draft() {
+        let mut h = History::default();
+        h.push("one");
+        h.push("two");
+        assert_eq!(h.newer(), None);
+        assert_eq!(h.older("dra").as_deref(), Some("two"));
+        assert_eq!(h.older("two").as_deref(), Some("one"));
+        assert_eq!(h.older("one"), None);
+        assert_eq!(h.newer().as_deref(), Some("two"));
+        assert_eq!(h.newer().as_deref(), Some("dra"));
+        assert_eq!(h.newer(), None);
+        // Typing ends the walk: the next Up starts from the newest again.
+        h.older("x");
+        h.reset();
+        assert_eq!(h.older("y").as_deref(), Some("two"));
+        h.push("one");
+        assert_eq!(h.older("").as_deref(), Some("one"));
     }
 }
