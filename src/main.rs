@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brackets;
 mod buffer;
+mod comment;
 mod display;
 mod editor;
 mod files;
