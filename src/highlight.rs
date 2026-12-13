@@ -329,6 +329,15 @@ impl Drop for Highlighter {
     }
 }
 
+/// For `bench.rs`: whether the background parse is complete, and lines it has parsed so far.
+#[cfg(test)]
+impl Highlighter {
+    pub(crate) fn bench_progress(&self) -> (bool, usize) {
+        let c = lock(&self.shared);
+        (c.done(), c.parsed)
+    }
+}
+
 /// `Buffer::line_text` on a rope, so both threads parse exactly the same text.
 fn line_text(rope: &Rope, line: usize) -> String {
     let start = rope.line_to_char(line);
