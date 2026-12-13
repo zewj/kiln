@@ -248,6 +248,8 @@ pub struct Workspace {
     index_gen: Generation,
     /// Files saved while the walk ran, re-read once it lands.
     index_stale: Vec<String>,
+    /// A walk of `root` was started: the index is built on first use, not at every launch.
+    index_started: bool,
     /// Positions left by Goto jumps, for Jump Back / Jump Forward.
     jumps: Jumps<Spot>,
 }
@@ -347,9 +349,9 @@ impl Workspace {
             index: None,
             index_gen: Generation::default(),
             index_stale: Vec::new(),
+            index_started: false,
             jumps: Jumps::default(),
         };
-        ws.reindex(cx);
         if let Some(s) = session {
             ws.restore(s, window, cx);
         }
@@ -1213,7 +1215,10 @@ impl Workspace {
         self.files_request += 1;
         self.fif.next();
         self.root = dir.clone();
-        self.reindex(cx);
+        // Drop the old folder's index (and any walk of it); the next use builds a new one.
+        self.index_gen.next();
+        self.index = None;
+        self.index_started = false;
         self.sidebar.update(cx, |s, cx| s.set_root(dir, cx));
         self.reveal_active(false, cx);
         let msg = format!("Folder: {}", self.root.display());
@@ -2177,7 +2182,15 @@ impl Workspace {
 // ---- project symbols, goto definition, jump history ----
 impl Workspace {
     /// Index the root's files in the background, dropping any walk of an older root.
+    /// Start indexing the root if nothing has yet: Goto Symbol in Project and Goto Definition.
+    fn ensure_index(&mut self, cx: &mut Context<Self>) {
+        if !self.index_started {
+            self.reindex(cx);
+        }
+    }
+
     fn reindex(&mut self, cx: &mut Context<Self>) {
+        self.index_started = true;
         let n = self.index_gen.next();
         self.index = None;
         self.index_stale.clear();
@@ -2213,6 +2226,9 @@ impl Workspace {
 
     /// `ed`'s file was written (or renamed, or reloaded): index its text if it is under the root.
     fn index_saved(&mut self, ed: &Entity<Editor>, cx: &mut Context<Self>) {
+        if !self.index_started {
+            return; // the first use reads the file anyway
+        }
         let ed = ed.read(cx);
         let Some(path) = ed.path() else { return };
         let Ok(rel) = canonical(path)
@@ -2261,6 +2277,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_index(cx);
         let entries = self.index.as_ref().map_or(vec![], |ix| ix.entries.clone());
         self.show_project_symbols(entries, window, cx);
     }
@@ -2282,6 +2299,7 @@ impl Workspace {
 
     /// F12: the definition of the word at the caret, in this file first, then in the project.
     fn goto_definition(&mut self, _: &GotoDefinition, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_index(cx);
         let b = self.active_editor().read(cx).buffer();
         let sel = b.selected_text();
         let word = if sel.is_empty() || sel.contains('\n') {
