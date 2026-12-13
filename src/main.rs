@@ -35,6 +35,7 @@ mod plugin_glue;
 mod plugins;
 mod project;
 mod recent;
+mod reindent;
 mod scroll;
 mod search;
 mod session;

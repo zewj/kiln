@@ -219,6 +219,7 @@ fn command_label(name: &str) -> String {
         "editor::PermuteSelectionsReverse" => "Permute Selections: Reverse".into(),
         "editor::PermuteSelectionsUnique" => "Permute Selections: Unique".into(),
         "editor::PermuteSelectionsShuffle" => "Permute Selections: Shuffle".into(),
+        "editor::ReindentLines" => "Indentation: Reindent Lines".into(),
         "tag::CloseTag" => "Tag: Close Tag".into(),
         "tag::ExpandSelectionToTag" => "Tag: Expand Selection to Tag".into(),
         "tag::WrapSelectionWithTag" => "Tag: Wrap Selection With Tag".into(),

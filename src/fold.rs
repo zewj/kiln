@@ -389,7 +389,7 @@ pub fn syntax_for(ext: Option<&str>) -> Syntax {
 
 /// Where the lexer is at a line break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum St {
+pub(crate) enum St {
     Code,
     /// In a block comment, nested this deep.
     Block(u32),
@@ -400,7 +400,7 @@ enum St {
 /// Lex one line's bytes from state `st`, calling `on(open, first)` for each bracket in code,
 /// `first` if nothing but whitespace comes before it on the line. Returns whether the line's
 /// last code byte (comments and whitespace aside) is an opening bracket.
-fn lex(syn: &Syntax, s: &[u8], st: &mut St, mut on: impl FnMut(bool, bool)) -> bool {
+pub(crate) fn lex(syn: &Syntax, s: &[u8], st: &mut St, mut on: impl FnMut(bool, bool)) -> bool {
     let (mut last_open, mut seen, mut i) = (false, false, 0);
     while i < s.len() {
         let b = s[i];

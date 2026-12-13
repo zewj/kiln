@@ -2325,6 +2325,11 @@ impl Render for Editor {
                     this.set_status("No comment syntax for this file type".into(), cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::reindent::ReindentLines, _, cx| {
+                    crate::reindent::run(this, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &crate::tags::CloseTag, _, cx| {
                 this.act(cx, crate::tags::close_tag)
             }))

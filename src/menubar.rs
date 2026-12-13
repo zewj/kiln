@@ -217,6 +217,7 @@ pub fn menus(d: &Data) -> Vec<Menu> {
             vec![
                 run("Indent", Indent),
                 run("Unindent", Outdent),
+                run("Reindent", crate::reindent::ReindentLines),
                 sep(),
                 run("Swap Line Up", MoveLineUp),
                 run("Swap Line Down", MoveLineDown),
