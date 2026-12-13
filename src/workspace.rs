@@ -11,7 +11,7 @@ use crate::findbar::{FindBar, FindEvent};
 use crate::findinfiles::{self, Generation, Hit};
 use crate::index::{self, Entry, Index};
 use crate::jumps::Jumps;
-use crate::palette::{Picker, humanize, parse_goto};
+use crate::palette::{GotoHistory, Picker, humanize, parse_goto, split_anything};
 use crate::panes::Panes;
 use crate::project::{Excludes, Project, Roots};
 use crate::search::{self, Query, Step};
@@ -256,7 +256,7 @@ fn placement(window: &Window) -> session::Placement {
 
 pub fn key_bindings() -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding as K;
-    let (c, p) = (Some("Workspace"), Some("Picker"));
+    let (c, p, k) = (Some("Workspace"), Some("Picker"), Some("Console"));
     vec![
         K::new("ctrl-o", Open, c),
         K::new("ctrl-k ctrl-o", OpenFolder, c),
@@ -308,6 +308,12 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         // Windows may report shift+minus as the shifted symbol, like alt-@ above.
         K::new("alt-_", JumpForward, c),
         K::new("alt-shift-_", JumpForward, c),
+        K::new("ctrl-`", crate::console::ToggleConsole, c),
+        K::new("enter", crate::console::ConsoleRun, k),
+        K::new("up", crate::console::ConsoleUp, k),
+        K::new("down", crate::console::ConsoleDown, k),
+        K::new("backspace", crate::console::ConsoleBackspace, k),
+        K::new("escape", crate::console::ConsoleClose, k),
         K::new("f11", ToggleFullScreen, c),
         K::new("shift-f11", ToggleDistractionFree, c),
     ]
@@ -339,19 +345,31 @@ struct Palette {
     kind: PickerKind,
     /// The editor a Line/Symbols picker previews in, and its view from before the picker opened.
     origin: Option<(Entity<Editor>, ViewState)>,
-    /// Opened as Goto Anything, where a leading '@' or ':' switches to symbols or line.
+    /// Opened as Goto Anything, where ':', '@' or '#' (after a file, or alone for this file)
+    /// switch to line, symbols or text.
     anything: bool,
+    /// Goto Anything: the query in front of the picker's own, up to and including the
+    /// operator ("main@", ":"); empty while listing files.
+    head: String,
 }
 
 impl Palette {
     /// What the query shows in front of the picker's own query.
-    fn prefix(&self) -> &'static str {
-        match (self.anything, &self.kind) {
-            (true, PickerKind::Symbols(_)) => "@",
-            (true, PickerKind::Line(_)) => ":",
-            _ => "",
-        }
+    fn prefix(&self) -> &str {
+        &self.head
     }
+}
+
+/// A file Goto Anything shows while its picker is open, as Sublime's preview: dropped again
+/// unless it is picked.
+struct Transient {
+    /// The tab that was showing before the first preview, shown again on cancel.
+    back: Entity<Editor>,
+    path: PathBuf,
+    /// Its picker label, for the history.
+    label: String,
+    /// The tab the preview opened, if the file was not open; not watched until it is kept.
+    opened: Option<Entity<Editor>>,
 }
 
 pub struct Workspace {
@@ -370,6 +388,16 @@ pub struct Workspace {
     title: String,
     /// Bumped per Goto Anything, so a slow file listing can't fill a newer picker.
     files_request: u64,
+    /// This Goto Anything's file listing, once it landed.
+    goto_files: Option<(Roots, Vec<String>)>,
+    /// What Goto Anything picked for which query.
+    goto_history: GotoHistory,
+    /// The file Goto Anything is previewing.
+    transient: Option<Transient>,
+    /// Bumped per preview, so a slow file read can't show an older pick.
+    preview_gen: u64,
+    console: Entity<crate::console::Console>,
+    show_console: bool,
     /// Find/replace panel; it searches the active editor's buffer.
     find: Entity<FindBar>,
     show_find: bool,
@@ -491,6 +519,19 @@ impl Workspace {
             },
         )
         .detach();
+        let console = cx.new(crate::console::Console::new);
+        cx.subscribe_in(&console, window, |this, _, ev, window, cx| match ev {
+            crate::console::ConsoleEvent::Run(src) => {
+                let ed = this.active_editor().clone();
+                ed.update(cx, |ed, cx| crate::plugin_glue::eval(ed, src, cx));
+            }
+            crate::console::ConsoleEvent::Close => {
+                this.show_console = false;
+                window.focus(&this.active_editor().focus_handle(cx), cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let find = cx.new(FindBar::new);
         cx.subscribe_in(&find, window, |this, _, ev: &FindEvent, window, cx| {
             this.on_find_event(ev, window, cx)
@@ -513,6 +554,12 @@ impl Workspace {
             palette_focus,
             title: String::new(),
             files_request: 0,
+            goto_files: None,
+            goto_history: GotoHistory::default(),
+            transient: None,
+            preview_gen: 0,
+            console,
+            show_console: false,
             fif: Generation::default(),
             fif_root: PathBuf::new(),
             fif_roots: Roots::default(),
@@ -1710,38 +1757,203 @@ impl Workspace {
     }
 
     fn goto_anything(&mut self, _: &GotoAnything, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_files = None;
         let p = self.files_palette(cx);
         self.show_palette(p, window, cx);
     }
 
+    /// Ctrl+`: show the console and type into it; again (while typing there) hides it.
+    fn toggle_console(
+        &mut self,
+        _: &crate::console::ToggleConsole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_console && self.console.focus_handle(cx).is_focused(window) {
+            self.show_console = false;
+            window.focus(&self.active_editor().focus_handle(cx), cx);
+        } else {
+            self.leave_palette(window, cx);
+            self.show_console = true;
+            window.focus(&self.console.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
     /// Goto Anything's file list, filled in once the folder has been listed.
     fn files_palette(&mut self, cx: &mut Context<Self>) -> Palette {
+        let palette = |files, roots| Palette {
+            picker: Picker::new(files),
+            kind: PickerKind::Files(roots),
+            origin: None,
+            anything: true,
+            head: String::new(),
+        };
+        if let Some((roots, files)) = &self.goto_files {
+            return palette(files.clone(), roots.clone());
+        }
         let roots = self.roots(cx);
         self.files_request += 1;
         let request = self.files_request;
         let dir = roots.clone();
+        let listed = roots.clone();
         let files = cx.background_spawn(async move { dir.list(50_000, true) });
         cx.spawn(async move |this, cx| {
             let files = files.await;
             this.update(cx, |this, cx| {
+                if this.files_request != request {
+                    return;
+                }
+                this.goto_files = Some((listed, files.clone()));
                 if let Some(p) = &mut this.palette
                     && matches!(p.kind, PickerKind::Files(_))
-                    && this.files_request == request
                 {
                     let query = p.picker.query().to_string();
                     p.picker = Picker::new(files);
                     p.picker.set_query(&query);
-                    cx.notify();
+                    // Again with the files: history first, the preview, or a file's operator.
+                    this.edit_query(cx, |_| {});
                 }
             })
             .ok();
         })
         .detach();
-        Palette {
-            picker: Picker::new(vec![]),
-            kind: PickerKind::Files(roots),
-            origin: None,
-            anything: true,
+        palette(vec![], roots)
+    }
+
+    /// The file a Goto Anything file part names: the highlighted row if the list shows that
+    /// query, else the last pick for it, else the best match. (path, label)
+    fn resolve_file(&self, file: &str) -> Option<(PathBuf, String)> {
+        let (roots, files) = self.goto_files.as_ref()?;
+        let shown = match &self.palette {
+            Some(Palette {
+                kind: PickerKind::Files(_),
+                picker,
+                ..
+            }) if picker.query() == file => picker.confirm().map(|i| picker.item(i).to_string()),
+            _ => None,
+        };
+        let label = shown
+            .or_else(|| {
+                let pick = self.goto_history.picks(file).into_iter().next()?;
+                files.iter().find(|f| *f == pick).cloned()
+            })
+            .or_else(|| {
+                let (i, _, _) = crate::fuzzy::filter(file, files).into_iter().next()?;
+                Some(files[i].clone())
+            })?;
+        Some((roots.resolve(&label), label))
+    }
+
+    /// Show `path` as Goto Anything's preview, without focusing it, then run `then`; a file
+    /// that is not open is read off the UI thread into a tab that is dropped unless kept.
+    fn show_transient(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        self.preview_gen += 1;
+        let generation = self.preview_gen;
+        let back = match &self.transient {
+            Some(t) => t.back.clone(),
+            None => self.active_editor().clone(),
+        };
+        let mut opened = None;
+        if let Some(t) = self.transient.take() {
+            match t.opened {
+                Some(ed) if t.path == path => opened = Some(ed),
+                Some(ed) => self.drop_tab(&ed),
+                None => {}
+            }
+        }
+        let want = canonical(&path);
+        if let Some((p, i)) = self.find(|e| e.read(cx).path().is_some_and(|q| canonical(q) == want))
+        {
+            self.panes.focus(p);
+            self.panes.focused_item_mut().set_active(i);
+            self.transient = Some(Transient {
+                back,
+                path,
+                label,
+                opened,
+            });
+            cx.notify();
+            return then(self, cx);
+        }
+        // Not open: the tab from before shows until the file has been read.
+        self.show_tab(&back);
+        self.transient = Some(Transient {
+            back: back.clone(),
+            path: path.clone(),
+            label,
+            opened: None,
+        });
+        let load = cx.background_spawn(async move { Buffer::open(&path) });
+        cx.spawn(async move |this, cx| {
+            let Ok(buffer) = load.await else { return };
+            this.update(cx, |this, cx| {
+                if this.preview_gen != generation || this.transient.is_none() {
+                    return;
+                }
+                let ed = cx.new(|cx| Editor::with_buffer(buffer, cx));
+                this.show_tab(&back);
+                let tabs = this.panes.focused_item_mut();
+                let i = tabs.open(ed.clone(), |_| false);
+                tabs.set_active(i);
+                if let Some(t) = &mut this.transient {
+                    t.opened = Some(ed);
+                }
+                then(this, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Make `ed`'s tab the shown one, without focusing it.
+    fn show_tab(&mut self, ed: &Entity<Editor>) {
+        if let Some((p, i)) = self.find(|e| e == ed) {
+            self.panes.focus(p);
+            self.panes.focused_item_mut().set_active(i);
+        }
+    }
+
+    /// Close a preview's tab: nothing to ask or remember, it was never watched.
+    fn drop_tab(&mut self, ed: &Entity<Editor>) {
+        if let Some((p, i)) = self.find(|e| e == ed) {
+            self.panes.focus(p);
+            self.panes.focused_item_mut().close(i);
+        }
+    }
+
+    /// Goto Anything was cancelled: close the preview's tab and show the one from before.
+    fn cancel_transient(&mut self, cx: &mut Context<Self>) {
+        self.preview_gen += 1;
+        let Some(t) = self.transient.take() else {
+            return;
+        };
+        if let Some(ed) = &t.opened {
+            self.drop_tab(ed);
+        }
+        self.show_tab(&t.back);
+        cx.notify();
+    }
+
+    /// The previewed file was picked: it becomes an ordinary tab.
+    fn commit_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_gen += 1;
+        let Some(t) = self.transient.take() else {
+            return;
+        };
+        if let Some(ed) = t.opened {
+            self.watch(&ed, window, cx);
+            crate::recent::update(cx, |r| r.add_file(&t.path));
+            crate::plugin_glue::opened(&ed, cx);
+            self.reveal_active(true, cx);
         }
     }
 
@@ -1772,6 +1984,7 @@ impl Workspace {
             kind: PickerKind::Line(self.active_editor().read(cx).buffer().len_lines()),
             origin: Some(self.origin(cx)),
             anything,
+            head: String::new(),
         }
     }
 
@@ -1792,12 +2005,29 @@ impl Workspace {
         self.symbols_palette(self.buffer_symbols(cx), anything, cx)
     }
 
+    /// '#' in Goto Anything: the active editor's lines, fuzzy-matched like symbols.
+    fn text_palette(&self, cx: &Context<Self>) -> Palette {
+        let rope = self.active_editor().read(cx).buffer().rope();
+        let lines = crate::palette::text_items(rope.lines().map(|l| l.to_string()));
+        self.symbols_palette(lines, true, cx)
+    }
+
+    /// Goto Anything's palette for operator `op` on the active editor.
+    fn op_palette(&self, op: char, cx: &Context<Self>) -> Palette {
+        match op {
+            ':' => self.line_palette(true, cx),
+            '@' => self.symbol_palette(true, cx),
+            _ => self.text_palette(cx),
+        }
+    }
+
     fn symbols_palette(&self, syms: Vec<Symbol>, anything: bool, cx: &Context<Self>) -> Palette {
         Palette {
             picker: Picker::new(syms.iter().map(|s| s.name.clone()).collect()),
             kind: PickerKind::Symbols(syms),
             origin: Some(self.origin(cx)),
             anything,
+            head: String::new(),
         }
     }
 
@@ -1814,22 +2044,50 @@ impl Workspace {
             .as_ref()
             .and_then(|p| p.origin.as_ref())
             .is_some_and(|(ed, _)| ed.focus_handle(cx).is_focused(window));
-        if !into_origin {
+        // Clicking into a previewed file keeps it, as in Sublime.
+        let into_preview =
+            self.transient.is_some() && self.active_editor().focus_handle(cx).is_focused(window);
+        if into_preview {
+            self.commit_transient(window, cx);
+        } else if !into_origin {
+            // Focus went to another editor (a tab click): that one stays shown.
+            let focused = self.find(|e| e.focus_handle(cx).is_focused(window));
+            let focused = focused.and_then(|(p, i)| self.panes.get(p)?.items().get(i).cloned());
             self.restore_origin(cx);
+            if let Some(ed) = focused {
+                self.show_tab(&ed);
+            }
         }
         self.palette = None;
         cx.notify();
     }
 
-    fn restore_origin(&self, cx: &mut Context<Self>) {
+    /// Cancel what the picker previewed: the editor's view, and a previewed file's tab.
+    fn restore_origin(&mut self, cx: &mut Context<Self>) {
+        self.restore_view(cx);
+        self.cancel_transient(cx);
+    }
+
+    fn restore_view(&self, cx: &mut Context<Self>) {
         if let Some((ed, view)) = self.palette.as_ref().and_then(|p| p.origin.as_ref()) {
             ed.update(cx, |ed, cx| ed.restore_view(view, cx));
         }
     }
 
-    /// Move the Line/Symbols picker's editor to the current pick, or back if there is none.
-    fn preview(&self, cx: &mut Context<Self>) {
+    /// Move the Line/Symbols picker's editor to the current pick, or back if there is none;
+    /// show Goto Anything's highlighted file.
+    fn preview(&mut self, cx: &mut Context<Self>) {
         let Some(p) = &self.palette else { return };
+        if let PickerKind::Files(roots) = &p.kind {
+            // Nothing typed or picked yet: keep showing the tab from before.
+            if p.picker.query().is_empty() && p.picker.selected() == 0 {
+                return self.cancel_transient(cx);
+            }
+            let Some(i) = p.picker.confirm() else { return };
+            let label = p.picker.item(i).to_string();
+            let path = roots.resolve(&label);
+            return self.show_transient(path, label, cx, |_, _| {});
+        }
         let Some((ed, _)) = &p.origin else { return };
         // (line, column); no column means the line's first non-blank.
         let target = match &p.kind {
@@ -1840,7 +2098,7 @@ impl Workspace {
             _ => return,
         };
         let Some((line, col)) = target else {
-            return self.restore_origin(cx);
+            return self.restore_view(cx);
         };
         ed.update(cx, |ed, cx| {
             ed.jump(cx, |b| {
@@ -1894,6 +2152,7 @@ impl Workspace {
             kind: PickerKind::Commands(cmds),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -1924,6 +2183,7 @@ impl Workspace {
             kind: PickerKind::Commands(cmds),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -1944,6 +2204,7 @@ impl Workspace {
             kind: PickerKind::Commands(cmds),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -1997,6 +2258,7 @@ impl Workspace {
                     kind: PickerKind::Commands(cmds),
                     origin: None,
                     anything: false,
+                    head: String::new(),
                 };
                 this.show_palette(palette, window, cx);
             })
@@ -2025,29 +2287,81 @@ impl Workspace {
         if matches!(p.kind, PickerKind::FindInFiles(..)) {
             return self.find_in_files_query(q, cx);
         }
-        let prefix = p.prefix();
         if p.anything {
-            let want = q.chars().next().filter(|c| matches!(c, '@' | ':'));
-            if want != prefix.chars().next() {
-                return self.switch_anything(want, &q, cx);
+            let (file, op) = split_anything(&q);
+            let head = op.map_or(0, |(c, _)| file.len() + c.len_utf8());
+            if q[..head] != p.head {
+                return self.switch_anything(q, cx);
             }
         }
-        p.picker.set_query(&q[prefix.len()..]);
+        p.picker.set_query(&q[p.head.len()..]);
+        if matches!(p.kind, PickerKind::Files(_)) {
+            p.picker.promote(&self.goto_history.picks(&q));
+        }
         self.preview(cx);
         cx.notify();
     }
 
-    /// Goto Anything's query gained or lost its '@'/':' prefix: list symbols, line or files.
-    fn switch_anything(&mut self, prefix: Option<char>, q: &str, cx: &mut Context<Self>) {
-        self.restore_origin(cx);
-        let mut p = match prefix {
-            Some('@') => self.symbol_palette(true, cx),
-            Some(_) => self.line_palette(true, cx),
-            None => self.files_palette(cx),
+    /// Goto Anything's query gained, lost or changed its operator: list files, or the line,
+    /// symbols or text of this file or of the one the file part names.
+    fn switch_anything(&mut self, q: String, cx: &mut Context<Self>) {
+        self.restore_view(cx);
+        let (file, op) = split_anything(&q);
+        let Some((op, rest)) = op else {
+            let mut p = self.files_palette(cx);
+            p.picker.set_query(&q);
+            p.picker.promote(&self.goto_history.picks(&q));
+            self.palette = Some(p);
+            self.preview(cx);
+            return cx.notify();
         };
-        p.picker.set_query(&q[prefix.map_or(0, char::len_utf8)..]);
-        self.palette = Some(p);
-        self.preview(cx);
+        let head = q[..file.len() + op.len_utf8()].to_string();
+        if file.is_empty() {
+            // This file's: the one from before any preview.
+            self.cancel_transient(cx);
+            let mut p = self.op_palette(op, cx);
+            p.head = head;
+            p.picker.set_query(rest);
+            self.palette = Some(p);
+            self.preview(cx);
+            return cx.notify();
+        }
+        let Some((path, label)) = self.resolve_file(file) else {
+            // The listing is still running; it applies the whole query again once it lands.
+            if !matches!(
+                self.palette.as_ref().map(|p| &p.kind),
+                Some(PickerKind::Files(_))
+            ) {
+                self.palette = Some(self.files_palette(cx));
+            }
+            if let Some(p) = &mut self.palette {
+                p.head.clear();
+                p.picker.set_query(&q);
+            }
+            return cx.notify();
+        };
+        // Shown empty until the file is read (at once if it is open).
+        let mut waiting = self.symbols_palette(vec![], true, cx);
+        waiting.origin = None;
+        waiting.head = head.clone();
+        waiting.picker.set_query(rest);
+        self.palette = Some(waiting);
+        self.show_transient(path, label, cx, move |this, cx| {
+            let Some(query) = this
+                .palette
+                .as_ref()
+                .filter(|p| p.head == head)
+                .map(|p| p.picker.query().to_string())
+            else {
+                return;
+            };
+            let mut p = this.op_palette(op, cx);
+            p.head = head;
+            p.picker.set_query(&query);
+            this.palette = Some(p);
+            this.preview(cx);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -2059,7 +2373,21 @@ impl Workspace {
         }
         // Line/Symbols: land on the pick even if nothing previewed it yet; then keep it.
         self.preview(cx);
+        let back = self.transient.as_ref().map(|t| t.back.clone());
         let Some(p) = self.palette.take() else { return };
+        if p.anything {
+            let q = format!("{}{}", p.head, p.picker.query());
+            let file = split_anything(&q).0;
+            let label = match &p.kind {
+                PickerKind::Files(_) => p.picker.confirm().map(|i| p.picker.item(i).to_string()),
+                _ if !file.is_empty() => self.transient.as_ref().map(|t| t.label.clone()),
+                _ => None,
+            };
+            if let Some(label) = label {
+                self.goto_history.record(file, &label);
+            }
+        }
+        self.commit_transient(window, cx);
         self.close_palette(window, cx);
         // Goto Line lists nothing: it jumps whenever the query names a line.
         let jumped = match &p.kind {
@@ -2069,9 +2397,11 @@ impl Workspace {
         };
         if jumped {
             // The preview has already moved a Line/Symbols caret: where it was is the origin.
-            let from = match &p.origin {
-                Some((ed, view)) => spot(ed, view.parts().0.as_slice()[0].head, cx),
-                None => self.here(cx),
+            let from = match (&back, &p.origin) {
+                // A previewed file: the jump started in the tab from before.
+                (Some(ed), _) => caret_spot(ed, cx),
+                (None, Some((ed, view))) => spot(ed, view.parts().0.as_slice()[0].head, cx),
+                (None, None) => self.here(cx),
             };
             self.jumps.push(from);
         }
@@ -2355,6 +2685,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::file_format))
             .on_action(cx.listener(Self::build))
             .on_action(cx.listener(Self::build_with))
+            .on_action(cx.listener(Self::toggle_console))
             .on_action(cx.listener(|this, _: &crate::build::CancelBuild, _, cx| {
                 if !this.build.update(cx, |b, cx| b.cancel(cx)) {
                     this.set_status("No build is running".into(), cx);
@@ -2381,8 +2712,10 @@ impl Render for Workspace {
             // Escape in the editor closes the build panel first, as in Sublime, unless the
             // completion popup is open: that closes first.
             .capture_action(cx.listener(|this, _: &crate::editor::SingleCursor, _, cx| {
-                if this.show_build && !this.active_editor().read(cx).completion_open() {
+                let shown = this.show_build || this.show_console;
+                if shown && !this.active_editor().read(cx).completion_open() {
                     this.show_build = false;
+                    this.show_console = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2499,6 +2832,7 @@ impl Render for Workspace {
                             .children(self.render_panes(window, cx)),
                     )
                     .when(self.show_build, |d| d.child(self.build.clone()))
+                    .when(self.show_console, |d| d.child(self.console.clone()))
                     .when(self.show_find, |d| d.child(self.find.clone())),
             )
             .children(self.render_palette(cx))
@@ -2778,6 +3112,7 @@ impl Workspace {
             kind: PickerKind::Commands(cmds),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -2847,6 +3182,7 @@ impl Workspace {
             kind: PickerKind::FindInFiles(vec![], false),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
         let text = if text.contains('\n') { "" } else { &text };
@@ -3076,6 +3412,7 @@ impl Workspace {
             kind: PickerKind::Menu(t, at, items),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -3129,6 +3466,7 @@ impl Workspace {
             kind: PickerKind::Name(op, t),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -3380,6 +3718,7 @@ impl Workspace {
                 kind: PickerKind::Build(path, systems),
                 origin: None,
                 anything: false,
+                head: String::new(),
             };
             this.show_palette(palette, window, cx);
         });
@@ -3573,6 +3912,7 @@ impl Workspace {
             kind: PickerKind::ProjectSymbols(entries),
             origin: None,
             anything: false,
+            head: String::new(),
         };
         self.show_palette(palette, window, cx);
     }
@@ -3723,10 +4063,7 @@ impl Workspace {
 
     /// The active editor's caret.
     fn here(&self, cx: &Context<Self>) -> Spot {
-        let ed = self.active_editor();
-        let b = ed.read(cx).buffer();
-        let (line, col) = b.cursor_pos();
-        spot(ed, b.line_start(line) + col, cx)
+        caret_spot(self.active_editor(), cx)
     }
 
     /// Jump Back (`back`) or Jump Forward through the jump history.
@@ -3754,6 +4091,13 @@ impl Workspace {
             self.set_status("That tab was closed".into(), cx);
         }
     }
+}
+
+/// `ed`'s caret, as a jump history entry.
+fn caret_spot(ed: &Entity<Editor>, cx: &gpui::App) -> Spot {
+    let b = ed.read(cx).buffer();
+    let (line, col) = b.cursor_pos();
+    spot(ed, b.line_start(line) + col, cx)
 }
 
 /// Where char offset `at` of `ed` is, as a jump history entry.

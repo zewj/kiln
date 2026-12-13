@@ -5,6 +5,7 @@
 //! - `kiln.command(name, fn)` adds "Plugin: name" to the command palette; running it calls `fn()`.
 //! - `kiln.on_save(fn(path))` / `kiln.on_open(fn(path))` run after a file is saved / opened.
 //! - `kiln.status(msg)` shows `msg` in the status bar.
+//! - `print(...)` writes to the console (ctrl+`), whose input line runs Lua here too.
 //! - `kiln.buffer`, only inside a command or hook:
 //!   - `text()` the whole buffer.
 //!   - `selections()` a list of `{from = n, to = n}`.
@@ -36,6 +37,8 @@ pub trait PluginHost {
 pub struct Outcome {
     pub edits: Vec<(Range<usize>, String)>,
     pub status: Option<String>,
+    /// Lines from `print`, and a console expression's values.
+    pub printed: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +71,7 @@ struct Session {
     path: Option<String>,
     edits: Vec<(Range<usize>, String)>,
     status: Option<String>,
+    printed: Vec<String>,
 }
 
 impl Plugins {
@@ -195,6 +199,22 @@ impl Plugins {
             })?,
         )?;
         kiln.set("buffer", buffer)?;
+        let tostring: Function = lua.globals().get("tostring")?;
+        lua.globals().set(
+            "print",
+            lua.create_function(move |lua, values: mlua::MultiValue| {
+                let parts = values
+                    .into_iter()
+                    .map(|v| tostring.call::<String>(v))
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                let line = parts.join("\t");
+                match lua.app_data_mut::<Session>() {
+                    Some(mut s) => s.printed.push(line),
+                    None => crate::console::log(line),
+                }
+                Ok(())
+            })?,
+        )?;
         lua.globals().set("kiln", kiln)
     }
 
@@ -236,6 +256,38 @@ impl Plugins {
             .set_mode(mlua::chunk::ChunkMode::Text)
             .exec()
             .map_err(short)
+    }
+
+    /// Run console input: an expression whose values are printed, or else a statement.
+    pub fn eval(&self, src: &str, host: &dyn PluginHost) -> Result<Outcome, String> {
+        let chunk = |code: &str| {
+            self.lua
+                .load(code)
+                .set_name("=console")
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .into_function()
+        };
+        let f = chunk(&format!("return {src}"))
+            .or_else(|_| chunk(src))
+            .map_err(short)?;
+        self.run(host, |_| {
+            let values: mlua::MultiValue = f.call(())?;
+            if !values.is_empty() {
+                let line = self.show(values)?;
+                session(&self.lua)?.printed.push(line);
+            }
+            Ok(())
+        })
+    }
+
+    /// Values as `print` shows them: `tostring` of each, tab-separated.
+    fn show(&self, values: mlua::MultiValue) -> mlua::Result<String> {
+        let tostring: Function = self.lua.globals().get("tostring")?;
+        let parts = values
+            .into_iter()
+            .map(|v| tostring.call::<String>(v))
+            .collect::<mlua::Result<Vec<_>>>()?;
+        Ok(parts.join("\t"))
     }
 
     pub fn command_names(&self) -> Vec<String> {
@@ -285,6 +337,7 @@ impl Plugins {
             path: path.clone(),
             edits: Vec::new(),
             status: None,
+            printed: Vec::new(),
         });
         self.ticks.set(0);
         let result = f(path);
@@ -293,6 +346,7 @@ impl Plugins {
         Ok(Outcome {
             edits: normalize(s.edits, len)?,
             status: s.status,
+            printed: s.printed,
         })
     }
 }
@@ -376,6 +430,45 @@ mod tests {
         let p = Plugins::new();
         p.load_source("test.lua", src).unwrap();
         p
+    }
+
+    #[test]
+    fn eval_prints_an_expression_value() {
+        let p = Plugins::new();
+        let out = p.eval("1 + 2", &fake("", &[])).unwrap();
+        assert_eq!(out.printed, ["3"]);
+        let out = p.eval("'a', nil, true", &fake("", &[])).unwrap();
+        assert_eq!(out.printed, ["a\tnil\ttrue"]);
+    }
+
+    #[test]
+    fn eval_runs_statements_that_keep_state() {
+        let p = Plugins::new();
+        assert!(p.eval("x = 5", &fake("", &[])).unwrap().printed.is_empty());
+        assert_eq!(p.eval("x * 2", &fake("", &[])).unwrap().printed, ["10"]);
+        let out = p.eval("for i = 1, 2 do print('n', i) end", &fake("", &[]));
+        assert_eq!(out.unwrap().printed, ["n\t1", "n\t2"]);
+    }
+
+    #[test]
+    fn eval_reaches_the_buffer() {
+        let p = Plugins::new();
+        let host = fake("hello", &[(5, 5)]);
+        assert_eq!(p.eval("#kiln.buffer.text()", &host).unwrap().printed, ["5"]);
+        let out = p.eval("kiln.buffer.insert('!')", &host).unwrap();
+        assert_eq!(out.edits, [(5..5, "!".to_string())]);
+    }
+
+    #[test]
+    fn eval_reports_errors() {
+        let p = Plugins::new();
+        let e = p.eval("error('boom')", &fake("", &[])).unwrap_err();
+        assert!(e.contains("boom"), "{e}");
+        assert!(p.eval("this is not lua", &fake("", &[])).is_err());
+        let e = p.eval("while true do end", &fake("", &[])).unwrap_err();
+        assert!(e.contains("too long"), "{e}");
+        // Still usable afterwards.
+        assert_eq!(p.eval("1", &fake("", &[])).unwrap().printed, ["1"]);
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub fn load(cx: &mut App) -> Option<String> {
     let dir = crate::settings::config_dir()?.join("plugins");
     let (plugins, errors) = Plugins::load(&dir);
     cx.set_global(Loaded(plugins));
+    for e in &errors {
+        crate::console::log(format!("Plugin error: {e}"));
+    }
     (!errors.is_empty()).then(|| format!("Plugin errors: {}", errors.join("; ")))
 }
 
@@ -49,6 +52,16 @@ pub fn run_command(ed: &mut Editor, name: &str, cx: &mut Context<Editor>) {
     apply(ed, result, cx);
 }
 
+/// Run console Lua against `ed`; the outcome goes to the log and the buffer.
+pub fn eval(ed: &mut Editor, src: &str, cx: &mut Context<Editor>) {
+    if cx.try_global::<Loaded>().is_none() {
+        // No config folder: plugins never loaded, but the console still gets an engine.
+        cx.set_global(Loaded(Plugins::new()));
+    }
+    let result = cx.global::<Loaded>().0.eval(src, ed.buffer());
+    apply(ed, result, cx);
+}
+
 pub fn fire(ed: &mut Editor, event: Event, cx: &mut Context<Editor>) {
     let Some(p) = cx.try_global::<Loaded>() else {
         return;
@@ -69,6 +82,9 @@ pub fn opened(editor: &Entity<Editor>, cx: &mut App) {
 fn apply(ed: &mut Editor, result: Result<Outcome, String>, cx: &mut Context<Editor>) {
     match result {
         Ok(out) => {
+            for line in &out.printed {
+                crate::console::log(line);
+            }
             if !out.edits.is_empty() {
                 // One undo step for the whole command or hook.
                 // The buffer holds '\n' only (CRLF is added back on save), as paste ensures.
@@ -83,6 +99,9 @@ fn apply(ed: &mut Editor, result: Result<Outcome, String>, cx: &mut Context<Edit
                 ed.set_status(msg, cx);
             }
         }
-        Err(e) => ed.set_status(format!("Plugin error: {e}"), cx),
+        Err(e) => {
+            crate::console::log(format!("Plugin error: {e}"));
+            ed.set_status(format!("Plugin error: {e}"), cx)
+        }
     }
 }

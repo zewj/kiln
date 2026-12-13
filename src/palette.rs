@@ -1,4 +1,5 @@
 use crate::fuzzy;
+use crate::symbols::Symbol;
 
 /// Fuzzy-filtered list with a selection, shared by the command palette and Goto Anything.
 pub struct Picker {
@@ -86,6 +87,77 @@ impl Picker {
 
     pub fn confirm(&self) -> Option<usize> {
         self.matches.get(self.selected).map(|(i, _)| *i)
+    }
+
+    /// Move the matches whose item is in `first` to the top, in `first`'s order, and select the
+    /// top one.
+    pub fn promote(&mut self, first: &[&str]) {
+        let rank = |i: usize| first.iter().position(|f| *f == self.items[i]);
+        // Stable: the rest keep their order.
+        let mut ranked: Vec<_> = std::mem::take(&mut self.matches)
+            .into_iter()
+            .map(|m| (rank(m.0).unwrap_or(usize::MAX), m))
+            .collect();
+        ranked.sort_by_key(|(r, _)| *r);
+        self.matches = ranked.into_iter().map(|(_, m)| m).collect();
+        self.selected = 0;
+    }
+}
+
+/// A Goto Anything query split at its operator: the file part, and the operator (':' line,
+/// '@' symbol, '#' text) with what follows it. A drive colon ("C:\", "C:/", or a bare "C:") is
+/// part of the file.
+pub fn split_anything(q: &str) -> (&str, Option<(char, &str)>) {
+    let b = q.as_bytes();
+    let drive = |i: usize| {
+        i == 1 && b[0].is_ascii_alphabetic() && matches!(b.get(2), None | Some(b'\\' | b'/'))
+    };
+    q.char_indices()
+        .find(|&(i, c)| matches!(c, '@' | '#') || (c == ':' && !drive(i)))
+        .map_or((q, None), |(i, c)| (&q[..i], Some((c, &q[i + 1..]))))
+}
+
+/// Lines a '#' search lists at most, and the chars shown of each.
+const TEXT_LINES: usize = 20_000;
+const TEXT_CHARS: usize = 200;
+
+/// '#' in Goto Anything: the non-blank lines of a file, trimmed, as items to fuzzy-match.
+pub fn text_items(lines: impl Iterator<Item = String>) -> Vec<Symbol> {
+    lines
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let text = text.trim();
+            let name = text.chars().take(TEXT_CHARS).collect();
+            (!text.is_empty()).then_some(Symbol { line, name })
+        })
+        .take(TEXT_LINES)
+        .collect()
+}
+
+/// Queries the Goto Anything history keeps.
+const HISTORY: usize = 100;
+
+/// Goto Anything picks, most recent first: (query, picked item), one per query.
+#[derive(Default)]
+pub struct GotoHistory(Vec<(String, String)>);
+
+impl GotoHistory {
+    pub fn record(&mut self, query: &str, pick: &str) {
+        self.0.retain(|(q, _)| q != query);
+        self.0.insert(0, (query.to_string(), pick.to_string()));
+        self.0.truncate(HISTORY);
+    }
+
+    /// For an empty query every pick (most recent first, each once); otherwise the pick made
+    /// for this very query.
+    pub fn picks(&self, query: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for (q, pick) in &self.0 {
+            if (query.is_empty() || q == query) && !out.contains(&pick.as_str()) {
+                out.push(pick);
+            }
+        }
+        out
     }
 }
 
@@ -273,6 +345,90 @@ mod tests {
     fn goto_ignores_non_digits() {
         assert_eq!(parse_goto("1a2", 100), Some((11, 0)));
         assert_eq!(parse_goto(" 4 : 2x", 100), Some((3, 1)));
+    }
+
+    #[test]
+    fn split_file_line_and_column() {
+        assert_eq!(
+            split_anything("main.rs:12:3"),
+            ("main.rs", Some((':', "12:3")))
+        );
+        assert_eq!(split_anything("main.rs:"), ("main.rs", Some((':', ""))));
+        assert_eq!(split_anything(":12"), ("", Some((':', "12"))));
+    }
+
+    #[test]
+    fn split_file_symbol_and_text() {
+        assert_eq!(split_anything("mai@fn ma"), ("mai", Some(('@', "fn ma"))));
+        assert_eq!(split_anything("wk#todo"), ("wk", Some(('#', "todo"))));
+        assert_eq!(split_anything("@sym"), ("", Some(('@', "sym"))));
+        assert_eq!(split_anything("#x"), ("", Some(('#', "x"))));
+        // The first operator wins; the rest is its argument.
+        assert_eq!(split_anything("a#b@c:1"), ("a", Some(('#', "b@c:1"))));
+    }
+
+    #[test]
+    fn split_plain_file() {
+        assert_eq!(split_anything(""), ("", None));
+        assert_eq!(split_anything("src/main"), ("src/main", None));
+    }
+
+    #[test]
+    fn split_keeps_a_drive_colon() {
+        assert_eq!(split_anything("C:"), ("C:", None));
+        assert_eq!(
+            split_anything("C:\\src\\main.rs"),
+            ("C:\\src\\main.rs", None)
+        );
+        assert_eq!(
+            split_anything("c:/src/main.rs:7:2"),
+            ("c:/src/main.rs", Some((':', "7:2")))
+        );
+        assert_eq!(
+            split_anything("C:\\x\\a.rs@main"),
+            ("C:\\x\\a.rs", Some(('@', "main")))
+        );
+        // Not a drive: a one-letter file and a line.
+        assert_eq!(split_anything("c:12"), ("c", Some((':', "12"))));
+        assert_eq!(split_anything("ab:1"), ("ab", Some((':', "1"))));
+    }
+
+    #[test]
+    fn text_items_skip_blank_lines_and_keep_line_numbers() {
+        let lines = ["fn main() {\n", "\n", "    // TODO: x\n", "}"].map(String::from);
+        let items = text_items(lines.into_iter());
+        let got: Vec<_> = items.iter().map(|s| (s.line, s.name.as_str())).collect();
+        assert_eq!(got, [(0, "fn main() {"), (2, "// TODO: x"), (3, "}")]);
+        let long = text_items(std::iter::once("x".repeat(500)));
+        assert_eq!(long[0].name.len(), TEXT_CHARS);
+    }
+
+    #[test]
+    fn history_remembers_the_pick_per_query() {
+        let mut h = GotoHistory::default();
+        assert!(h.picks("").is_empty());
+        h.record("ma", "src/main.rs");
+        h.record("wk", "src/workspace.rs");
+        h.record("ma", "src/math.rs");
+        assert_eq!(h.picks("ma"), ["src/math.rs"]);
+        assert_eq!(h.picks("wk"), ["src/workspace.rs"]);
+        assert!(h.picks("zz").is_empty());
+        // Empty query: every pick, most recent first, each once.
+        h.record("w", "src/workspace.rs");
+        assert_eq!(h.picks(""), ["src/workspace.rs", "src/math.rs"]);
+    }
+
+    #[test]
+    fn promote_moves_items_to_the_top() {
+        let mut p = Picker::new(items(&["a.rs", "b.rs", "c.rs", "d.rs"]));
+        p.select(2);
+        p.promote(&["c.rs", "zz.rs", "b.rs"]);
+        assert_eq!(shown(&p), ["c.rs", "b.rs", "a.rs", "d.rs"]);
+        assert_eq!(p.selected(), 0);
+        p.set_query("rs");
+        p.promote(&["d.rs"]);
+        assert_eq!(shown(&p)[0], "d.rs");
+        assert_eq!(p.matches()[0].0, 3);
     }
 
     #[test]
