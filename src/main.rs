@@ -6,6 +6,7 @@ mod editor;
 mod files;
 mod fuzzy;
 mod highlight;
+mod minimap;
 mod palette;
 mod panes;
 mod scroll;

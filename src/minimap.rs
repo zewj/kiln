@@ -1,0 +1,342 @@
+#![allow(dead_code)] // shortcut: wired into the editor in the next step
+//! Minimap geometry: which lines to draw, where the viewport thumb sits, and how clicks and
+//! drags map back to editor scroll. Pixels as f32, minimap y starts at 0 at its top. No UI code.
+
+use std::ops::Range;
+
+/// Minimap pixels per text line.
+pub const MINI_LH: f32 = 2.0;
+/// Minimap pixels per text column.
+pub const MINI_CHAR_W: f32 = 1.0;
+
+const TAB: usize = 4;
+
+pub struct Minimap {
+    pub total_lines: usize,
+    pub lh: f32,
+    pub view_h: f32,
+    pub mini_h: f32,
+}
+
+impl Minimap {
+    /// Editor max scroll: the last line can reach the top of the viewport.
+    fn max_scroll(&self) -> f32 {
+        (self.lh * self.total_lines.saturating_sub(1) as f32).max(0.)
+    }
+
+    /// Scroll position as 0..=1 of max scroll.
+    fn frac(&self, scroll_y: f32) -> f32 {
+        let max = self.max_scroll();
+        if max > 0. {
+            (scroll_y / max).clamp(0., 1.)
+        } else {
+            0.
+        }
+    }
+
+    fn thumb_h(&self) -> f32 {
+        let h = if self.lh > 0. {
+            self.view_h / self.lh * MINI_LH
+        } else {
+            0.
+        };
+        h.clamp(0., self.mini_h.max(0.))
+    }
+
+    /// How far the thumb top travels from scroll 0 to max scroll.
+    fn travel(&self) -> f32 {
+        let lines = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
+        lines.min(self.mini_h - self.thumb_h()).max(0.)
+    }
+
+    /// How far the minimap content is scrolled up when it is taller than the minimap.
+    pub fn offset(&self, scroll_y: f32) -> f32 {
+        let content_h = self.total_lines as f32 * MINI_LH;
+        if content_h <= self.mini_h {
+            return 0.;
+        }
+        (content_h - self.mini_h) * self.frac(scroll_y)
+    }
+
+    pub fn visible_lines(&self, scroll_y: f32) -> Range<usize> {
+        let off = self.offset(scroll_y);
+        let end = (((off + self.mini_h.max(0.)) / MINI_LH).ceil() as usize).min(self.total_lines);
+        let start = ((off / MINI_LH).floor() as usize).min(end);
+        start..end
+    }
+
+    /// (top, height) of the viewport highlight in minimap coordinates.
+    pub fn thumb(&self, scroll_y: f32) -> (f32, f32) {
+        (self.frac(scroll_y) * self.travel(), self.thumb_h())
+    }
+
+    /// Scroll that centers the viewport on the line under minimap y.
+    pub fn scroll_for_click(&self, y: f32, scroll_y: f32) -> f32 {
+        let line = (y + self.offset(scroll_y)) / MINI_LH;
+        (line * self.lh - self.view_h / 2.).clamp(0., self.max_scroll())
+    }
+
+    /// Scroll after dragging the thumb by dy minimap pixels from where it was at start_scroll.
+    pub fn scroll_for_drag(&self, start_scroll: f32, dy: f32) -> f32 {
+        let max = self.max_scroll();
+        let travel = self.travel();
+        let s = if travel > 0. {
+            start_scroll + dy * max / travel
+        } else {
+            start_scroll
+        };
+        s.clamp(0., max)
+    }
+}
+
+/// (start_col, len) runs of non-whitespace chars; tabs advance to the next multiple of 4.
+/// Columns at or past max_chars are dropped, and scanning stops there.
+pub fn blocks(line: &str, max_chars: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut run: Option<usize> = None;
+    let mut col = 0;
+    for c in line.chars() {
+        if col >= max_chars {
+            break;
+        }
+        if c.is_whitespace() {
+            if let Some(start) = run.take() {
+                out.push((start, col - start));
+            }
+            col = if c == '\t' {
+                (col / TAB + 1) * TAB
+            } else {
+                col + 1
+            };
+        } else {
+            run.get_or_insert(col);
+            col += 1;
+        }
+    }
+    if let Some(start) = run {
+        out.push((start, col.min(max_chars) - start));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LH: f32 = 20.;
+
+    fn map(total_lines: usize) -> Minimap {
+        // viewport shows 30 lines -> thumb 60 minimap px; minimap 400 px tall (200 lines)
+        Minimap {
+            total_lines,
+            lh: LH,
+            view_h: 600.,
+            mini_h: 400.,
+        }
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn tiny_file_fits_without_offset() {
+        let m = map(10);
+        assert_eq!(m.offset(0.), 0.);
+        assert_eq!(m.offset(m.max_scroll()), 0.);
+        assert_eq!(m.visible_lines(0.), 0..10);
+        assert_eq!(m.visible_lines(m.max_scroll()), 0..10);
+    }
+
+    #[test]
+    fn tiny_file_thumb_tracks_lines_exactly() {
+        let m = map(10);
+        let (top, h) = m.thumb(5. * LH);
+        assert!(close(top, 5. * MINI_LH), "top {top}");
+        assert!(close(h, 60.));
+    }
+
+    #[test]
+    fn huge_file_offset_scrolls_proportionally() {
+        let m = map(100_000);
+        assert_eq!(m.offset(0.), 0.);
+        let content = 100_000. * MINI_LH;
+        assert!(close(m.offset(m.max_scroll()), content - 400.));
+        let half = m.offset(m.max_scroll() / 2.);
+        assert!(close(half, (content - 400.) / 2.), "half {half}");
+    }
+
+    #[test]
+    fn huge_file_visible_lines_fill_minimap() {
+        let m = map(100_000);
+        assert_eq!(m.visible_lines(0.), 0..200);
+        assert_eq!(m.visible_lines(m.max_scroll()), 99_800..100_000);
+        let mid = m.visible_lines(m.max_scroll() / 2.);
+        assert!(
+            mid.end - mid.start >= 200 && mid.end - mid.start <= 201,
+            "{mid:?}"
+        );
+    }
+
+    #[test]
+    fn huge_file_thumb_stays_inside() {
+        let m = map(100_000);
+        for i in 0..=100 {
+            let s = m.max_scroll() * i as f32 / 100.;
+            let (top, h) = m.thumb(s);
+            assert!(
+                top >= 0. && top + h <= m.mini_h + 1e-3,
+                "scroll {s}: top {top} h {h}"
+            );
+        }
+        let (top, h) = m.thumb(m.max_scroll());
+        assert!(close(top + h, m.mini_h), "bottom at max scroll: {top} {h}");
+    }
+
+    #[test]
+    fn thumb_height_clamped_to_minimap() {
+        let m = Minimap {
+            total_lines: 1000,
+            lh: LH,
+            view_h: 10_000.,
+            mini_h: 400.,
+        };
+        let (top, h) = m.thumb(0.);
+        assert_eq!(h, 400.);
+        assert_eq!(top, 0.);
+    }
+
+    #[test]
+    fn click_centers_viewport_on_line() {
+        let m = map(1000);
+        // y=200 at scroll 0 -> line 100; centered: 100*20 - 300
+        assert!(close(m.scroll_for_click(200., 0.), 100. * LH - 300.));
+    }
+
+    #[test]
+    fn click_at_top_and_bottom_clamps() {
+        let m = map(100_000);
+        assert_eq!(m.scroll_for_click(0., 0.), 0.);
+        assert_eq!(m.scroll_for_click(-50., 0.), 0.);
+        let t = map(10);
+        assert_eq!(t.scroll_for_click(t.mini_h, 0.), t.max_scroll());
+        let max = m.max_scroll();
+        // bottom edge centers the end of the file, which is short of max scroll (overscroll)
+        assert!(close(
+            m.scroll_for_click(m.mini_h, max),
+            100_000. * LH - 300.
+        ));
+        assert_eq!(m.scroll_for_click(1e9, max), max);
+    }
+
+    #[test]
+    fn drag_thumb_to_bottom_reaches_max_scroll() {
+        for n in [10, 1000, 100_000] {
+            let m = map(n);
+            let (top, h) = m.thumb(0.);
+            let s = m.scroll_for_drag(0., m.mini_h - h - top);
+            assert!(
+                close(s, m.max_scroll()),
+                "{n} lines: {s} vs {}",
+                m.max_scroll()
+            );
+            assert_eq!(m.scroll_for_drag(0., 1e9), m.max_scroll());
+            assert_eq!(m.scroll_for_drag(m.max_scroll(), -1e9), 0.);
+        }
+    }
+
+    #[test]
+    fn drag_round_trip_follows_pointer() {
+        let m = map(100_000);
+        let start = m.max_scroll() / 4.;
+        let (top0, _) = m.thumb(start);
+        let s = m.scroll_for_drag(start, 37.);
+        let (top1, _) = m.thumb(s);
+        assert!((top1 - top0 - 37.).abs() < 0.05, "{top0} -> {top1}");
+    }
+
+    #[test]
+    fn zero_and_one_line_are_safe() {
+        for n in [0, 1] {
+            let m = map(n);
+            assert_eq!(m.max_scroll(), 0.);
+            assert_eq!(m.offset(0.), 0.);
+            assert_eq!(m.visible_lines(0.), 0..n);
+            let (top, h) = m.thumb(0.);
+            assert_eq!(top, 0.);
+            assert!(h.is_finite());
+            assert_eq!(m.scroll_for_click(100., 0.), 0.);
+            assert_eq!(m.scroll_for_drag(0., 50.), 0.);
+        }
+    }
+
+    #[test]
+    fn degenerate_sizes_do_not_panic_or_nan() {
+        let cases = [
+            Minimap {
+                total_lines: 50,
+                lh: 0.,
+                view_h: 600.,
+                mini_h: 400.,
+            },
+            Minimap {
+                total_lines: 50,
+                lh: LH,
+                view_h: 600.,
+                mini_h: 0.,
+            },
+            Minimap {
+                total_lines: 50,
+                lh: LH,
+                view_h: 0.,
+                mini_h: 400.,
+            },
+        ];
+        for m in cases {
+            let (top, h) = m.thumb(100.);
+            assert!(top.is_finite() && h.is_finite());
+            assert!(m.offset(100.).is_finite());
+            assert!(m.scroll_for_click(10., 100.).is_finite());
+            assert!(m.scroll_for_drag(100., 10.).is_finite());
+            let r = m.visible_lines(100.);
+            assert!(r.start <= r.end && r.end <= 50);
+        }
+    }
+
+    #[test]
+    fn blocks_splits_words() {
+        assert_eq!(
+            blocks("let x = 1;", 100),
+            vec![(0, 3), (4, 1), (6, 1), (8, 2)]
+        );
+        assert_eq!(blocks("", 100), vec![]);
+        assert_eq!(blocks("    ", 100), vec![]);
+    }
+
+    #[test]
+    fn blocks_leading_indent_and_tabs() {
+        assert_eq!(blocks("    fn", 100), vec![(4, 2)]);
+        assert_eq!(blocks("\tfn", 100), vec![(4, 2)]);
+        assert_eq!(blocks("ab\tc", 100), vec![(0, 2), (4, 1)]);
+        assert_eq!(blocks("abcd\tc", 100), vec![(0, 4), (8, 1)]);
+        assert_eq!(blocks("\t\tx", 100), vec![(8, 1)]);
+    }
+
+    #[test]
+    fn blocks_count_chars_not_bytes() {
+        // "\u{e9}t\u{e9} \u{4e16}\u{754c}" = 3 chars, space, 2 chars
+        assert_eq!(
+            blocks("\u{e9}t\u{e9} \u{4e16}\u{754c}", 100),
+            vec![(0, 3), (4, 2)]
+        );
+    }
+
+    #[test]
+    fn blocks_capped_at_max_chars() {
+        assert_eq!(blocks("abcdef ghi", 4), vec![(0, 4)]);
+        assert_eq!(blocks("ab cdef", 5), vec![(0, 2), (3, 2)]);
+        assert_eq!(blocks("ab    cd", 4), vec![(0, 2)]);
+        assert_eq!(blocks("\t\tx", 6), vec![]);
+        assert_eq!(blocks("abc", 0), vec![]);
+    }
+}
