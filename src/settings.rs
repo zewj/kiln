@@ -70,6 +70,10 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Underline the bracket pair around a lone caret.
+    pub match_brackets: bool,
+    /// Outline other copies of the word at the caret or of the selection.
+    pub match_selection: bool,
     /// Line numbers in the gutter.
     pub line_numbers: bool,
     /// The gutter: line numbers, fold arrows, bookmarks and change marks.
@@ -183,6 +187,8 @@ impl Default for Settings {
             menu_visible: true,
             show_git_status: true,
             show_definitions: true,
+            match_brackets: true,
+            match_selection: true,
             line_numbers: true,
             gutter: true,
             caret_extra_width: 1.,
@@ -417,6 +423,10 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "draw_white_space": "none",
     // Scroll until the last line is at the top of the view. false: only until it is at the bottom.
     "scroll_past_end": true,
+    // Underline the bracket pair around the caret.
+    "match_brackets": true,
+    // Outline other copies of the word at the caret, or of the selected text.
+    "match_selection": true,
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,

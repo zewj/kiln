@@ -3058,6 +3058,7 @@ impl Element for TextArea {
         // Line padding: text sits `text_dy` below the middle of its taller row.
         let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
         let caret_w = px(1. + prefs.caret_extra_width);
+        let (match_brackets, match_selection) = (prefs.match_brackets, prefs.match_selection);
         let white_space = prefs.draw_white_space;
         let past_end = prefs.scroll_past_end;
         let space_w = digit_w / digits as f32;
@@ -3220,7 +3221,7 @@ impl Element for TextArea {
         let sels = b.selections();
         // The bracket at a lone caret and its partner get underlined.
         let pair: Vec<usize> = match sels.as_slice() {
-            [s] if s.is_empty() => crate::brackets::matching(b.rope(), s.head)
+            [s] if s.is_empty() && match_brackets => crate::brackets::matching(b.rope(), s.head)
                 .map(|(a, z)| vec![a, z])
                 .unwrap_or_default(),
             _ => vec![],
@@ -3235,7 +3236,7 @@ impl Element for TextArea {
             })
             .collect();
         // Outline other occurrences of the word at the caret or selection, in view only.
-        let word = b.highlight_word();
+        let word = match_selection.then(|| b.highlight_word()).flatten();
         let primary = b.sel.range();
         let occurrence = themed(|s| s.selection_border.or(s.selection), SELECTION);
         // Indent guides; blank lines look a bounded distance for their neighbours' indents,
