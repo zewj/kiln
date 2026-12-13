@@ -14,6 +14,8 @@ mod findbar;
 mod findinfiles;
 mod fuzzy;
 mod highlight;
+mod index;
+mod jumps;
 mod minimap;
 mod minimap_view;
 mod palette;

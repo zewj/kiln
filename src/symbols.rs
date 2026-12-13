@@ -42,6 +42,21 @@ pub fn symbols(text_lines: impl Iterator<Item = (usize, String)>, ext: &str) -> 
     out
 }
 
+/// Whether files with extension `ext` can yield symbols.
+pub fn supported(ext: &str) -> bool {
+    Lang::from_ext(ext).is_some()
+}
+
+/// The identifier a symbol's `name` defines ("fn open" -> "open", "int *main" -> "main"), for
+/// Goto Definition. `impl` blocks and markdown headings define none.
+pub fn ident(name: &str) -> Option<&str> {
+    if name.starts_with("impl ") || name.starts_with('#') {
+        return None;
+    }
+    let last = name.rsplit([' ', '*', '&']).next()?;
+    last.rsplit("::").next().filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Copy)]
 enum Lang {
     Rust,
@@ -420,5 +435,26 @@ text
     fn capped_at_limit() {
         let lines = (0..LIMIT + 50).map(|i| (i, format!("fn f{i}() {{}}")));
         assert_eq!(symbols(lines, "rs").len(), LIMIT);
+    }
+
+    #[test]
+    fn ident_is_the_defined_name() {
+        assert_eq!(ident("fn open"), Some("open"));
+        assert_eq!(ident("struct Tabs"), Some("Tabs"));
+        assert_eq!(ident("macro_rules! hello"), Some("hello"));
+        assert_eq!(ident("func (*Server) Serve"), Some("Serve"));
+        assert_eq!(ident("int *main"), Some("main"));
+        assert_eq!(ident("const char &name"), Some("name"));
+        assert_eq!(ident("void Foo::bar"), Some("bar"));
+        assert_eq!(ident("Foo::~Foo"), Some("~Foo"));
+        assert_eq!(ident("impl Display for Tabs"), None);
+        assert_eq!(ident("impl Tabs"), None);
+        assert_eq!(ident("## Install"), None);
+    }
+
+    #[test]
+    fn supported_matches_from_ext() {
+        assert!(supported("rs") && supported("TSX") && supported("md"));
+        assert!(!supported("txt") && !supported(""));
     }
 }
