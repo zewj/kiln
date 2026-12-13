@@ -6,6 +6,7 @@ use crate::editor::{
 };
 use crate::files::list_files;
 use crate::findbar::{FindBar, FindEvent};
+use crate::findinfiles::{self, Generation, Hit};
 use crate::palette::{Picker, humanize, parse_goto};
 use crate::panes::Panes;
 use crate::search::{self, Query};
@@ -55,6 +56,7 @@ actions!(
         FindPrevMatch,
         OpenSettings,
         OpenKeyBindings,
+        FindInFiles,
     ]
 );
 
@@ -107,6 +109,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("enter", PickerConfirm, p),
         K::new("escape", PickerClose, p),
         K::new("backspace", PickerBackspace, p),
+        K::new("ctrl-shift-f", FindInFiles, c),
     ]
 }
 
@@ -119,6 +122,8 @@ enum PickerKind {
     Line(usize),
     /// Goto Symbol: the symbols of the previewed editor.
     Symbols(Vec<Symbol>),
+    /// Find in Files: the query's hits under the workspace root, and whether more were cut.
+    FindInFiles(Vec<Hit>, bool),
 }
 
 struct Palette {
@@ -160,6 +165,8 @@ pub struct Workspace {
     /// Find/replace panel; it searches the active editor's buffer.
     find: Entity<FindBar>,
     show_find: bool,
+    /// Bumped per Find in Files query; a running search stops once it is superseded.
+    fif: Generation,
 }
 
 impl Workspace {
@@ -211,6 +218,7 @@ impl Workspace {
             palette_focus,
             title: String::new(),
             files_request: 0,
+            fif: Generation::default(),
         };
         let editor = cx.new(|cx| Editor::new(path, cx));
         ws.add(editor, window, cx);
@@ -863,6 +871,9 @@ impl Workspace {
         let Some(p) = &mut self.palette else { return };
         let mut q = format!("{}{}", p.prefix(), p.picker.query());
         f(&mut q);
+        if matches!(p.kind, PickerKind::FindInFiles(..)) {
+            return self.find_in_files_query(q, cx);
+        }
         let prefix = p.prefix();
         if p.anything {
             let want = q.chars().next().filter(|c| matches!(c, '@' | ':'));
@@ -900,6 +911,7 @@ impl Workspace {
             // Deferred, and sent to the editor that close_palette just focused.
             PickerKind::Commands(cmds) => window.dispatch_action(cmds[i].0.boxed_clone(), cx),
             PickerKind::Line(_) | PickerKind::Symbols(_) => {}
+            PickerKind::FindInFiles(hits, _) => self.open_hit(&hits[i], window, cx),
         }
     }
 
@@ -931,7 +943,7 @@ impl Workspace {
                 let key = match &p.kind {
                     PickerKind::Commands(c) => c[*i].1.clone(),
                     PickerKind::Symbols(s) => (s[*i].line + 1).to_string(),
-                    PickerKind::Files(_) | PickerKind::Line(_) => String::new(),
+                    _ => String::new(),
                 };
                 div()
                     .flex()
@@ -947,7 +959,9 @@ impl Workspace {
             PickerKind::Commands(_) => "Run a command",
             PickerKind::Line(_) => "Go to line",
             PickerKind::Symbols(_) => "Go to symbol",
+            PickerKind::FindInFiles(..) => "Find in files",
         };
+        let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
         let empty = match &p.kind {
             PickerKind::Line(n) => format!("Line 1-{n}"),
             PickerKind::Symbols(s) if s.is_empty() => "No symbols".into(),
@@ -1024,6 +1038,10 @@ impl Workspace {
                         .children(rows)
                         .when(p.picker.matches().is_empty(), |d| {
                             d.child(div().px_2().text_color(rgb(GUTTER_FG)).child(empty))
+                        })
+                        .when(capped, |d| {
+                            let note = format!("{}+ matches", findinfiles::MAX_HITS);
+                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child(note))
                         }),
                 ),
         )
@@ -1063,6 +1081,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
+            .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.show_sidebar = !this.show_sidebar;
                 // Don't leave focus on a sidebar that is no longer drawn.
@@ -1222,6 +1241,81 @@ impl EntityInputHandler for Workspace {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+// ---- find in files ----
+impl Workspace {
+    /// Open the Find in Files picker, searching for a single-line selection right away.
+    fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.active_editor().read(cx).buffer().selected_text();
+        let palette = Palette {
+            picker: Picker::fixed(vec![]),
+            kind: PickerKind::FindInFiles(vec![], false),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+        self.find_in_files_query(if text.contains('\n') { "" } else { &text }.into(), cx);
+    }
+
+    /// Set the query and search for it off the UI thread, superseding any running search.
+    fn find_in_files_query(&mut self, text: String, cx: &mut Context<Self>) {
+        let n = self.fif.next();
+        let Some(p) = &mut self.palette else { return };
+        p.picker.set_query(&text);
+        cx.notify();
+        let q = Query {
+            text,
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+        };
+        let Ok(re) = search::compile(&q) else {
+            p.picker = Picker::fixed(vec![]);
+            p.kind = PickerKind::FindInFiles(vec![], false);
+            return;
+        };
+        let (root, generation) = (self.root.clone(), self.fif.clone());
+        let found =
+            cx.background_spawn(async move { findinfiles::search(&root, &re, &generation, n) });
+        cx.spawn(async move |this, cx| {
+            let Some((hits, capped)) = found.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(p) = &mut this.palette
+                    && matches!(p.kind, PickerKind::FindInFiles(..))
+                    && this.fif.is_current(n)
+                {
+                    p.picker = Picker::fixed(hits.iter().map(Hit::label).collect());
+                    p.picker.set_query(&q.text);
+                    p.kind = PickerKind::FindInFiles(hits, capped);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the hit's file and select the match, unless the file could not be opened.
+    fn open_hit(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.root.join(&hit.path);
+        self.open_path(path.clone(), window, cx);
+        let ed = self.active_editor().clone();
+        let want = canonical(&path);
+        if ed.read(cx).path().is_none_or(|p| canonical(p) != want) {
+            return;
+        }
+        ed.update(cx, |ed, cx| {
+            ed.jump(cx, |b| {
+                b.set_selection(Selection {
+                    anchor: b.goto_target(hit.line, Some(hit.col)),
+                    head: b.goto_target(hit.line, Some(hit.col + hit.len)),
+                })
+            })
+        });
     }
 }
 

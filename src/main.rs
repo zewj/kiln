@@ -7,6 +7,7 @@ mod display;
 mod editor;
 mod files;
 mod findbar;
+mod findinfiles;
 mod fuzzy;
 mod highlight;
 mod minimap;

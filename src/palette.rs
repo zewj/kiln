@@ -6,6 +6,8 @@ pub struct Picker {
     query: String,
     matches: Vec<(usize, Vec<usize>)>,
     selected: usize,
+    /// Every item stays listed whatever the query (the query made the items, e.g. a search).
+    fixed: bool,
 }
 
 impl Picker {
@@ -15,15 +17,24 @@ impl Picker {
             query: String::new(),
             matches: vec![],
             selected: 0,
+            fixed: false,
         };
         p.set_query("");
         p
     }
 
+    /// A picker whose query doesn't filter `items`.
+    pub fn fixed(items: Vec<String>) -> Self {
+        Picker {
+            fixed: true,
+            ..Picker::new(items)
+        }
+    }
+
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_string();
         // fuzzy::filter sorts an empty query by length; keep the original order instead.
-        self.matches = if q.is_empty() {
+        self.matches = if q.is_empty() || self.fixed {
             (0..self.items.len()).map(|i| (i, vec![])).collect()
         } else {
             fuzzy::filter(q, &self.items)
@@ -150,6 +161,14 @@ mod tests {
             shown(&p),
             ["go to line", "save file", "open file", "Save As"]
         );
+    }
+
+    #[test]
+    fn fixed_picker_keeps_every_item_whatever_the_query() {
+        let mut p = Picker::fixed(items(&["b.rs:1: x", "a.rs:9: y"]));
+        p.set_query("zzz");
+        assert_eq!(p.query(), "zzz");
+        assert_eq!(shown(&p), ["b.rs:1: x", "a.rs:9: y"]);
     }
 
     #[test]
