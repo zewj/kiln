@@ -1,7 +1,7 @@
 //! Sublime-style find/replace panel. Owns only its text fields and toggles; the owner
 //! listens for `FindEvent`s and runs `search.rs` against the active buffer.
 
-use crate::editor::{ACCENT, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, themed};
+use crate::editor::{ACCENT, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG};
 use crate::search::Query;
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
@@ -188,11 +188,9 @@ impl FindBar {
         let shown = if text.is_empty() && !focused {
             div().text_color(rgb(GUTTER_FG)).child(placeholder)
         } else if selected {
-            div().flex().child(
-                div()
-                    .bg(themed(|s| s.selection, SELECTION))
-                    .child(text.to_string()),
-            )
+            div()
+                .flex()
+                .child(div().bg(rgb(SELECTION)).child(text.to_string()))
         } else {
             // shortcut: caret is always at the end; add caret movement when the field needs editing.
             div().child(format!("{text}{}", if focused { "|" } else { "" }))
@@ -225,7 +223,7 @@ fn button(
         .px_2()
         .border_1()
         .border_color(rgb(GUTTER_FG))
-        .when(on, |d| d.bg(themed(|s| s.selection, SELECTION)))
+        .when(on, |d| d.bg(rgb(SELECTION)))
         // Keep focus in the field instead of a focus-tracking ancestor.
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
@@ -384,7 +382,8 @@ impl Render for FindBar {
             .border_color(rgb(GUTTER_FG))
             .font_family("Consolas")
             .text_size(px(14.))
-            .text_color(themed(|s| s.foreground, TEXT_FG))
+            // The bar keeps the fixed dark status colours, so its text can't follow a light theme.
+            .text_color(rgb(TEXT_FG))
             .child(find_row)
             .children(replace_row)
     }
