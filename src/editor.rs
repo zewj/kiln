@@ -1,7 +1,11 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
 use crate::buffer::{Buffer, SavedSelections, Selection, word_hits};
-use crate::display::{DisplayLine, cols, expand_cols, guide_indents, leading_cols};
+use crate::completion::{CompletionState, WordIndex, is_word_text, prefix_at, should_open};
+use crate::display::{
+    DisplayLine, RowMap, Wrap, char_at_col, cols, expand_cols, expand_row, guide_indents,
+    leading_cols, wrap_str,
+};
 use crate::highlight::{FRAME_BUDGET, Highlighter, Span, THEME};
 use crate::minimap::{Minimap, colored_blocks};
 use crate::minimap_view::MinimapView;
@@ -10,14 +14,17 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, size,
+    ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection, Window, actions, div, fill,
+    point, prelude::*, px, relative, rgb, size,
 };
 use std::{
     cell::Cell,
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
+    time::Duration,
 };
 use syntect::highlighting::{Color as SynColor, FontStyle as SynFontStyle, ThemeSettings};
 
@@ -89,6 +96,8 @@ actions!(
         SelectAllOccurrences,
         SkipOccurrence,
         SoftUndo,
+        ShowCompletions,
+        ToggleWordWrap,
     ]
 );
 
@@ -164,6 +173,8 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("alt-f3", SelectAllOccurrences, c),
         K::new("ctrl-k ctrl-d", SkipOccurrence, c),
         K::new("ctrl-u", SoftUndo, c),
+        K::new("ctrl-space", ShowCompletions, c),
+        K::new("alt-shift-w", ToggleWordWrap, c),
     ]
 }
 
@@ -182,6 +193,11 @@ const WINDOW_FROM: usize = 1000;
 const GUIDE_LOOK: usize = 50;
 /// Leading chars read per line for indent guides.
 const GUIDE_SCAN: usize = 400;
+
+/// Quiet time after an edit before the completion word index is rebuilt.
+const INDEX_DELAY: Duration = Duration::from_millis(250);
+/// Chars before the caret read to find the word fragment being completed.
+const PREFIX_SCAN: usize = 100;
 
 /// Columns of a line the minimap draws.
 const MINI_COLS: usize = 100;
@@ -235,9 +251,10 @@ fn runs_for(spans: &[Span], text_len: usize, window: &Window) -> Vec<TextRun> {
 struct Layout {
     text_origin: Point<Pixels>,
     line_height: Pixels,
-    first_line: usize,
-    /// Per drawn line: where its shaped text starts on screen, the text, its char map.
-    lines: Vec<(Pixels, ShapedLine, DisplayLine)>,
+    /// Visual row (a line, or a wrapped row) at the top of `rows`.
+    first_row: usize,
+    /// Per drawn row, top to bottom.
+    rows: Vec<DrawnRow>,
     /// Horizontal scroll limit from the lines in view, for the wheel.
     max_x: f32,
     /// Width of one display column in px.
@@ -246,6 +263,154 @@ struct Layout {
     /// Text area size in px, for the minimap.
     height: f32,
     width: f32,
+}
+
+/// One drawn row: its line, which wrapped row of it, where its shaped text starts on screen,
+/// the text, and its char map.
+struct DrawnRow {
+    line: usize,
+    row: usize,
+    x0: Pixels,
+    shaped: ShapedLine,
+    dl: DisplayLine,
+}
+
+/// Word wrap layout: rows per line, and the breaks of lines looked at recently.
+struct WrapView {
+    /// Display columns per row, and the tab size the breaks were found with.
+    cols: usize,
+    tab: usize,
+    map: RowMap,
+    lines: HashMap<usize, Rc<Wrap>>,
+    /// Buffer version the counts are for.
+    version: u64,
+}
+
+/// Lines' breaks kept in a `WrapView` before it starts over.
+const WRAP_CACHE: usize = 4096;
+
+fn line_chars(b: &Buffer, line: usize) -> impl Iterator<Item = char> + '_ {
+    let s = b.line_start(line);
+    b.rope().chars_at(s).take(b.line_end(line) - s)
+}
+
+/// Where `line` breaks into rows `cols` wide.
+fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
+    let text = b.rope().slice(b.line_start(line)..b.line_end(line));
+    match text.as_str() {
+        Some(s) => wrap_str(s, tab, cols),
+        None => wrap_str(&text.to_string(), tab, cols),
+    }
+}
+
+/// Rows each of `lines` wraps into, walking them in order (cheaper than looking up each);
+/// short lines skip finding the breaks.
+fn row_counts(b: &Buffer, lines: Range<usize>, tab: usize, cols: usize) -> Vec<u32> {
+    let n = lines.len();
+    b.rope()
+        .lines_at(lines.start)
+        .take(n)
+        .map(|l| {
+            let len = l.len_chars();
+            let l = match len > 0 && l.char(len - 1) == '\n' {
+                true => l.slice(..len - 1),
+                false => l,
+            };
+            if l.len_chars() * tab.max(1) <= cols {
+                return 1;
+            }
+            let w = match l.as_str() {
+                Some(s) => wrap_str(s, tab, cols),
+                None => wrap_str(&l.to_string(), tab, cols),
+            };
+            w.rows() as u32
+        })
+        .collect()
+}
+
+impl WrapView {
+    fn new(b: &Buffer, cols: usize, tab: usize) -> Self {
+        Self {
+            cols,
+            tab,
+            map: RowMap::new(b.len_lines()),
+            lines: HashMap::new(),
+            version: b.version(),
+        }
+    }
+
+    /// Forget what an edit from `line` on may have changed.
+    fn edited(&mut self, b: &Buffer, line: usize) {
+        self.map.invalidate_from(line, b.len_lines());
+        self.lines.clear();
+        self.version = b.version();
+    }
+
+    fn wrap(&mut self, b: &Buffer, line: usize) -> Rc<Wrap> {
+        if self.lines.len() >= WRAP_CACHE {
+            self.lines.clear();
+        }
+        let (tab, cols) = (self.tab, self.cols);
+        self.lines
+            .entry(line)
+            .or_insert_with(|| Rc::new(wrap_of(b, line, tab, cols)))
+            .clone()
+    }
+
+    /// First visual row of `line`.
+    fn row_of_line(&mut self, b: &Buffer, line: usize) -> usize {
+        let (tab, cols) = (self.tab, self.cols);
+        self.map.row_of(line, &mut |r| row_counts(b, r, tab, cols))
+    }
+
+    /// Visual row of the caret at char `at`.
+    fn row_of_char(&mut self, b: &Buffer, at: usize) -> usize {
+        let line = b.line_of(at);
+        self.row_of_line(b, line) + self.wrap(b, line).row_of(at - b.line_start(line))
+    }
+
+    /// (line, row within it) at visual row `row`.
+    fn locate(&mut self, b: &Buffer, row: usize) -> (usize, usize) {
+        let (tab, cols) = (self.tab, self.cols);
+        self.map.locate(row, &mut |r| row_counts(b, r, tab, cols))
+    }
+
+    /// Visual rows in the document; estimated for stretches not counted yet.
+    fn total(&self, b: &Buffer) -> usize {
+        let r = b.rope();
+        self.map.total(|lines| {
+            let chars = r.line_to_char(lines.end) - r.line_to_char(lines.start);
+            lines.len() + chars / self.cols
+        })
+    }
+
+    /// Display column of the caret at char `at`, counted from its row's left edge.
+    fn x_col(&mut self, b: &Buffer, at: usize) -> usize {
+        let line = b.line_of(at);
+        let ls = b.line_start(line);
+        let w = self.wrap(b, line);
+        let r = w.row_of(at - ls);
+        let col = cols(line_chars(b, line).take(at - ls), self.tab);
+        col - w.row_start(r).1 + w.row_x(r)
+    }
+
+    /// Char at display column `x` (from the left edge) of row `r` of `line`. Rows but the last
+    /// stop before their final char, which would draw at the start of the next row.
+    fn char_at_x(&mut self, b: &Buffer, line: usize, r: usize, x: usize) -> usize {
+        let w = self.wrap(b, line);
+        let (start, col) = w.row_start(r);
+        let end = match w.breaks.get(r) {
+            Some(next) => next.0 - 1,
+            None => b.line_end(line) - b.line_start(line),
+        };
+        let at = char_at_col(
+            line_chars(b, line),
+            self.tab,
+            col + x.saturating_sub(w.row_x(r)),
+        )
+        .0;
+        b.line_start(line) + at.clamp(start, end.max(start))
+    }
 }
 
 pub struct Editor {
@@ -271,6 +436,21 @@ pub struct Editor {
     mini_shown: Cell<bool>,
     /// Set by the workspace: whether another open editor already has this path.
     pub(crate) path_taken: Option<PathTaken>,
+    /// Words of the buffer for completion, rebuilt in the background after edits.
+    words: Arc<WordIndex>,
+    /// Buffer version the latest index build was started for.
+    words_version: u64,
+    /// The pending (debounced) index build; replacing it cancels the old one.
+    words_task: Option<Task<()>>,
+    /// The open completion popup.
+    completion: Option<CompletionState>,
+    /// Bumped per suggestion request, so a late answer to an older one is dropped.
+    suggest_gen: u64,
+    suggest_task: Option<Task<()>>,
+    /// Word wrap for this tab, set by Toggle Word Wrap; None follows the setting.
+    wrap_on: Option<bool>,
+    /// Row layout while wrapping, made by the first frame that knows the width.
+    wrap: Option<WrapView>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -319,7 +499,7 @@ impl Editor {
     }
 
     pub fn with_buffer(buffer: Buffer, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut ed = Self {
             highlighter: Highlighter::for_buffer(&buffer),
             buffer,
             focus_handle: cx.focus_handle(),
@@ -336,7 +516,165 @@ impl Editor {
             mini_start: 0.,
             mini_shown: Cell::new(false),
             path_taken: None,
+            words: Arc::default(),
+            words_version: 0,
+            words_task: None,
+            completion: None,
+            suggest_gen: 0,
+            suggest_task: None,
+            wrap_on: None,
+            wrap: None,
+        };
+        ed.index_words(false, cx);
+        ed
+    }
+
+    /// Rebuild the word index off the UI thread, after `INDEX_DELAY` if `debounce`.
+    fn index_words(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.words_version = self.buffer.version();
+        let rope = self.buffer.rope().clone();
+        self.words_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(INDEX_DELAY).await;
+            }
+            let words = cx
+                .background_spawn(async move { WordIndex::from_rope(&rope) })
+                .await;
+            this.update(cx, |ed, _| ed.words = Arc::new(words)).ok();
+        }));
+    }
+
+    /// Look up completions for the word fragment before a lone caret and open the popup
+    /// with them (or close it if there are none). `manual`: Ctrl+Space rather than typing.
+    fn request_completions(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.suggest_gen += 1;
+        let b = &self.buffer;
+        let head = b.sel.head;
+        let from = head
+            .saturating_sub(PREFIX_SCAN)
+            .max(b.line_start(b.line_of(head)));
+        let before = b.slice(from..head);
+        let (col, prefix) = prefix_at(&before, usize::MAX);
+        let single = b.sel.is_empty() && b.selections().len() == 1;
+        if !should_open(prefix.chars().count(), manual, single) {
+            self.completion = None;
+            return;
         }
+        let (generation, version, start) = (self.suggest_gen, b.version(), from + col);
+        let (words, prefix) = (self.words.clone(), prefix.to_string());
+        // The fuzzy pass over a big index takes tens of ms: keep it off the UI thread.
+        let found = cx.background_spawn(async move {
+            crate::completion::suggest(&words, &prefix, crate::completion::MAX_ITEMS)
+        });
+        self.suggest_task = Some(cx.spawn(async move |this, cx| {
+            let items = found.await;
+            this.update(cx, |ed, cx| {
+                let b = &ed.buffer;
+                if ed.suggest_gen == generation && b.version() == version && b.sel.head == head {
+                    ed.completion = CompletionState::new(items, start);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Put the selected suggestion in place of the fragment; false if no popup is open.
+    fn accept_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.take() else {
+            return false;
+        };
+        let (range, word) = c.accept(self.buffer.sel.head);
+        self.act(cx, |b| b.replace_many(vec![(range, word)]));
+        true
+    }
+
+    /// Up/Down: move the popup selection while it is open, else the carets.
+    fn up_down(&mut self, delta: isize, cx: &mut Context<Self>) {
+        match &mut self.completion {
+            Some(c) => {
+                c.move_by(delta);
+                cx.notify();
+            }
+            None => self.vertical(delta, false, cx),
+        }
+    }
+
+    fn wrapping(&self, cx: &App) -> bool {
+        self.wrap_on
+            .unwrap_or_else(|| crate::settings::get(cx).word_wrap)
+    }
+
+    /// Apply edits made since the last look to the highlighter and the wrap rows.
+    fn sync_edits(&mut self) {
+        let edited = self.buffer.take_edited_line();
+        if let Some(line) = edited {
+            self.highlighter.invalidate(line, &self.buffer);
+        }
+        if let Some(w) = &mut self.wrap
+            && (edited.is_some() || w.version != self.buffer.version())
+        {
+            w.edited(&self.buffer, edited.unwrap_or(0));
+        }
+    }
+
+    /// Visual rows in the document: lines, or wrapped rows.
+    fn total_rows(&mut self) -> usize {
+        self.sync_edits();
+        self.wrap
+            .as_ref()
+            .map_or(self.buffer.len_lines(), |w| w.total(&self.buffer))
+    }
+
+    /// Move the carets `delta` lines, or visual rows while wrapping, keeping their columns.
+    fn vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        self.sync_edits();
+        let Some(w) = &mut self.wrap else {
+            return self.act(cx, |b| b.vertical(delta, extend));
+        };
+        self.buffer.tracked(|b| {
+            b.vertical_with(extend, |b, head, goal| {
+                let goal = goal.unwrap_or_else(|| w.x_col(b, head));
+                let Some(row) = w.row_of_char(b, head).checked_add_signed(delta) else {
+                    return (0, goal);
+                };
+                let (line, r) = w.locate(b, row);
+                if w.row_of_line(b, line) + r != row {
+                    return (b.len_chars(), goal);
+                }
+                (w.char_at_x(b, line, r, goal), goal)
+            })
+        });
+        self.act(cx, |_| {});
+    }
+
+    /// Visual row at the top of the view and how far into it the view starts, in px.
+    fn top_row(&mut self, lh: f32) -> ((usize, usize), f32) {
+        self.sync_edits();
+        let row = (self.scroll.y / lh).floor().max(0.) as usize;
+        let at = match &mut self.wrap {
+            Some(w) => w.locate(&self.buffer, row),
+            None => (row.min(self.buffer.len_lines().saturating_sub(1)), 0),
+        };
+        (at, self.scroll.y - row as f32 * lh)
+    }
+
+    /// Scroll position that puts row `r` of `line` at the top, `into` px down into it.
+    fn y_for_row(&mut self, (line, r): (usize, usize), into: f32, lh: f32) -> f32 {
+        self.sync_edits();
+        let row = match &mut self.wrap {
+            Some(w) => {
+                w.row_of_line(&self.buffer, line) + r.min(w.wrap(&self.buffer, line).rows() - 1)
+            }
+            None => line,
+        };
+        row as f32 * lh + into
+    }
+
+    /// Close the popup and drop any suggestions still on their way.
+    fn close_completion(&mut self) {
+        self.completion = None;
+        self.suggest_gen += 1;
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -353,6 +691,8 @@ impl Editor {
     pub fn reload(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
         self.buffer.reload()?;
         self.reset_highlighter();
+        // The fresh buffer's version restarts, so version checks can't see the change.
+        self.index_words(false, cx);
         self.marked = None;
         self.status = Some(format!("Reloaded {}", self.file_name()).into());
         cx.notify();
@@ -391,6 +731,8 @@ impl Editor {
         self.buffer.indent_unit = crate::settings::get(cx).indent_unit();
         self.buffer.tracked(f);
         self.marked = None;
+        // Any edit or caret move closes the popup; typing a word char reopens it.
+        self.close_completion();
         self.autoscroll = Some(Reveal::Keyboard);
         self.status = None;
         cx.notify();
@@ -420,7 +762,14 @@ impl Editor {
     }
 
     /// The minimap beside the text, sized from the last frame's layout (none before the first).
-    fn minimap(&self, cx: &mut Context<Self>) -> Option<MinimapView> {
+    /// The scroll position as if nothing wrapped (what the minimap shows), from a visual one.
+    fn line_space_y(&mut self, lh: f32) -> f32 {
+        let ((line, _), into) = self.top_row(lh);
+        line as f32 * lh + into.min(lh)
+    }
+
+    /// The minimap draws lines unwrapped: its scroll positions are in line heights.
+    fn minimap(&mut self, cx: &mut Context<Self>) -> Option<MinimapView> {
         if !crate::settings::get(cx).minimap {
             self.mini_shown.set(false);
             return None;
@@ -445,7 +794,7 @@ impl Editor {
             view_h: l.height,
             mini_h: l.height,
         };
-        let y = self.scroll.y;
+        let y = self.line_space_y(lh);
         let lines = m.visible_lines(y);
         let fg = themed(|s| s.foreground, TEXT_FG);
         let rows = lines
@@ -464,8 +813,10 @@ impl Editor {
                 )
             })
             .collect();
-        let max = lh * total.saturating_sub(1) as f32;
         let jump = move |ed: &mut Self, to: f32, cx: &mut Context<Self>| {
+            let line = (to / lh).floor().max(0.);
+            let to = ed.y_for_row((line as usize, 0), to - line * lh, lh);
+            let max = lh * ed.total_rows().saturating_sub(1) as f32;
             ed.scroll.pixels(ed.scroll.y - to, max);
             cx.notify();
         };
@@ -478,7 +829,7 @@ impl Editor {
             on_press: Rc::new(move |py, on_thumb, _, cx| {
                 press
                     .update(cx, |ed, cx| {
-                        let y = ed.scroll.y;
+                        let y = ed.line_space_y(lh);
                         ed.mini_start = if on_thumb {
                             y
                         } else {
@@ -504,38 +855,72 @@ impl Editor {
             .map_or(20, |l| l.viewport_lines.saturating_sub(1).max(1)) as isize
     }
 
-    fn index_for_point(&self, pos: Point<Pixels>) -> usize {
+    /// Visual row under `pos` (not clamped), and its index in the last frame's rows.
+    fn row_at(&self, pos: Point<Pixels>) -> (usize, Option<usize>) {
+        let Some(l) = &self.layout else {
+            return (0, None);
+        };
+        let i = ((pos.y - l.text_origin.y) / l.line_height).floor();
+        let row = (l.first_row as f32 + i).max(0.) as usize;
+        (
+            row,
+            (i >= 0. && (i as usize) < l.rows.len()).then_some(i as usize),
+        )
+    }
+
+    fn index_for_point(&mut self, pos: Point<Pixels>) -> usize {
+        self.sync_edits();
         let Some(l) = &self.layout else { return 0 };
-        let y = pos.y - l.text_origin.y;
-        if y < px(0.) && l.first_line == 0 {
+        if pos.y < l.text_origin.y && l.first_row == 0 {
             return 0;
         }
-        let row = ((y / l.line_height).floor().max(0.) as usize).saturating_add(l.first_line);
-        if row >= self.buffer.len_lines() {
-            return self.buffer.len_chars();
+        let (row, drawn) = self.row_at(pos);
+        let b = &self.buffer;
+        // The last frame's rows may name lines an edit since then removed.
+        if let Some(d) = drawn.map(|i| &l.rows[i]).filter(|d| d.line < b.len_lines()) {
+            let byte = d.shaped.closest_index_for_x(pos.x - d.x0);
+            let at = b.line_start(d.line) + d.dl.char_for_byte(byte);
+            // Past the end of a wrapped row: stay on it rather than start the next.
+            return match self.wrap.as_mut().map(|w| w.wrap(b, d.line)) {
+                Some(w) if d.row < w.breaks.len() => {
+                    at.min(b.line_start(d.line) + w.breaks[d.row].0 - 1)
+                }
+                _ => at,
+            };
         }
-        let start = self.buffer.line_start(row);
-        let Some((x0, shaped, dl)) = l.lines.get(row - l.first_line) else {
-            return start;
-        };
-        let byte = shaped.closest_index_for_x(pos.x - *x0);
-        start + dl.char_for_byte(byte)
+        match &mut self.wrap {
+            Some(w) => {
+                let (line, r) = w.locate(b, row);
+                if w.row_of_line(b, line) + r < row {
+                    return b.len_chars(); // below the last row
+                }
+                b.line_start(line) + w.wrap(b, line).row_start(r).0
+            }
+            None if row >= b.len_lines() => b.len_chars(),
+            None => b.line_start(row),
+        }
     }
 
     /// Display (line, column) under `pos`, counting columns past a line's end (monospace).
-    fn line_col_for_point(&self, pos: Point<Pixels>) -> (usize, usize) {
+    fn line_col_for_point(&mut self, pos: Point<Pixels>) -> (usize, usize) {
+        self.sync_edits();
         let Some(l) = &self.layout else { return (0, 0) };
-        let row = l.first_line as f32 + ((pos.y - l.text_origin.y) / l.line_height).floor();
-        let col = ((pos.x - l.text_origin.x) / px(1.) + self.hscroll.y) / l.char_w;
-        let last = self.buffer.len_lines() - 1;
-        (
-            (row.max(0.) as usize).min(last),
-            col.round().max(0.) as usize,
-        )
+        let x = ((pos.x - l.text_origin.x) / px(1.) + self.hscroll.y) / l.char_w;
+        let x = x.round().max(0.) as usize;
+        let (row, _) = self.row_at(pos);
+        match &mut self.wrap {
+            Some(w) => {
+                let (line, r) = w.locate(&self.buffer, row);
+                let wr = w.wrap(&self.buffer, line);
+                (line, wr.row_start(r).1 + x.saturating_sub(wr.row_x(r)))
+            }
+            None => (row.min(self.buffer.len_lines() - 1), x),
+        }
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.close_completion();
         if ev.modifiers.alt || ev.button == MouseButton::Middle {
             let at = self.line_col_for_point(ev.position);
             let tab = crate::settings::get(cx).tab_size;
@@ -604,7 +989,8 @@ impl Editor {
         };
         // The end of the file in the line height the text is drawn with, not the window default.
         let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
-        let max = (drawn_lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
+        let max = (drawn_lh * self.total_rows().saturating_sub(1) as f32) / px(1.);
+        // max_x is 0 while wrapping: nothing to scroll sideways.
         let max_x = self.layout.as_ref().map_or(0., |l| l.max_x);
         // Fractional line deltas come from hi-res wheels and touchpads: already smooth.
         let smooth = match ev.delta {
@@ -620,6 +1006,7 @@ impl Editor {
             }
         }
         self.autoscroll = None;
+        self.close_completion();
         cx.notify();
     }
 
@@ -762,6 +1149,10 @@ impl Render for Editor {
         if !self.highlighter.theme_is_current() {
             self.reset_highlighter();
         }
+        // Checked here rather than per edit path: every edit renders.
+        if self.buffer.version() != self.words_version {
+            self.index_words(true, cx);
+        }
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
             let n = self.buffer.selections().len();
@@ -802,11 +1193,20 @@ impl Render for Editor {
             .line_height(px(lh))
             .on_action(cx.listener(|this, _: &Backspace, _, cx| this.act(cx, Buffer::backspace)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| this.act(cx, Buffer::delete_forward)))
-            .on_action(cx.listener(|this, _: &Newline, _, cx| this.act(cx, Buffer::newline)))
-            .on_action(cx.listener(|this, _: &Tab, _, cx| {
-                let unit = crate::settings::get(cx).indent_unit();
-                this.act(cx, |b| b.insert(&unit))
+            .on_action(cx.listener(|this, _: &Newline, _, cx| {
+                if !this.accept_completion(cx) {
+                    this.act(cx, Buffer::newline)
+                }
             }))
+            .on_action(cx.listener(|this, _: &Tab, _, cx| {
+                if !this.accept_completion(cx) {
+                    let unit = crate::settings::get(cx).indent_unit();
+                    this.act(cx, |b| b.insert(&unit))
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &ShowCompletions, _, cx| this.request_completions(true, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleComment, _, cx| {
                 let ext = this
                     .path()
@@ -818,7 +1218,22 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.act(cx, Buffer::select_all)))
-            .on_action(cx.listener(|this, _: &SingleCursor, _, cx| this.act(cx, Buffer::collapse)))
+            .on_action(cx.listener(|this, _: &SingleCursor, _, cx| {
+                if this.completion.is_some() {
+                    this.close_completion();
+                    cx.notify();
+                } else {
+                    this.act(cx, Buffer::collapse)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.up_down(-1, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.up_down(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(1, true, cx)))
+            .on_action(cx.listener(|this, _: &ToggleWordWrap, _, cx| {
+                this.wrap_on = Some(!this.wrapping(cx));
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| {
                 this.act(cx, Buffer::add_next_occurrence)
             }))
@@ -832,19 +1247,19 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.act(cx, Buffer::redo)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
                 let n = this.page_lines();
-                this.act(cx, |b| b.vertical(-n, false))
+                this.vertical(-n, false, cx)
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
                 let n = this.page_lines();
-                this.act(cx, |b| b.vertical(n, false))
+                this.vertical(n, false, cx)
             }))
             .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
                 let n = this.page_lines();
-                this.act(cx, |b| b.vertical(-n, true))
+                this.vertical(-n, true, cx)
             }))
             .on_action(cx.listener(|this, _: &SelectPageDown, _, cx| {
                 let n = this.page_lines();
-                this.act(cx, |b| b.vertical(n, true))
+                this.vertical(n, true, cx)
             }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -854,8 +1269,6 @@ impl Render for Editor {
         let el = movement!(el, cx,
             Left => |b| b.left(false), Right => |b| b.right(false),
             SelectLeft => |b| b.left(true), SelectRight => |b| b.right(true),
-            Up => |b| b.vertical(-1, false), Down => |b| b.vertical(1, false),
-            SelectUp => |b| b.vertical(-1, true), SelectDown => |b| b.vertical(1, true),
             WordLeft => |b| b.word_left(false), WordRight => |b| b.word_right(false),
             SelectWordLeft => |b| b.word_left(true), SelectWordRight => |b| b.word_right(true),
             Home => |b| b.home(false), End => |b| b.end(false),
@@ -998,7 +1411,16 @@ impl EntityInputHandler for Editor {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if range_utf16.is_none() && self.marked.is_none() {
             // Plain typing goes to every cursor; IME compositions stay at the primary.
-            return self.act(cx, |b| b.type_text(&text));
+            // Keep an open popup's list up until the new one arrives, so it doesn't flicker.
+            let open = self.completion.take();
+            self.act(cx, |b| b.type_text(&text));
+            // A popup opened with Ctrl+Space keeps its one-char threshold while typing.
+            let was_open = open.is_some();
+            if is_word_text(&text) && (was_open || crate::settings::get(cx).auto_complete) {
+                self.completion = open;
+                self.request_completions(was_open, cx);
+            }
+            return;
         }
         let range = self.input_range(range_utf16);
         self.act(cx, |b| b.replace(range, &text));
@@ -1036,13 +1458,19 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let l = self.layout.as_ref()?;
+        self.sync_edits();
         let at = self.buffer.utf16_to_char(range_utf16.start);
         let line = self.buffer.line_of(at);
-        let (x0, shaped, dl) = l.lines.get(line.checked_sub(l.first_line)?)?;
         let col = at - self.buffer.line_start(line);
-        let x = *x0 + shaped.x_for_index(dl.byte_for_char(col));
-        let y = l.text_origin.y + l.line_height * (line - l.first_line) as f32;
+        let row = match &mut self.wrap {
+            Some(w) => w.wrap(&self.buffer, line).row_of(col),
+            None => 0,
+        };
+        let l = self.layout.as_ref()?;
+        let i = l.rows.iter().position(|d| d.line == line && d.row == row)?;
+        let d = &l.rows[i];
+        let x = d.x0 + d.shaped.x_for_index(d.dl.byte_for_char(col));
+        let y = l.text_origin.y + l.line_height * i as f32;
         Some(Bounds::new(point(x, y), size(px(2.), l.line_height)))
     }
 
@@ -1093,16 +1521,9 @@ struct Prepaint {
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     quads: Vec<gpui::PaintQuad>,
     carets: Vec<gpui::PaintQuad>,
-}
-
-fn visible_lines(
-    scroll_y: Pixels,
-    lh: Pixels,
-    viewport_lines: usize,
-    total: usize,
-) -> (usize, usize) {
-    let first = ((scroll_y / lh).floor() as usize).min(total.saturating_sub(1));
-    (first, (first + viewport_lines + 1).min(total))
+    /// Completion popup box and its rows, over everything else.
+    popup: Vec<gpui::PaintQuad>,
+    popup_lines: Vec<(Point<Pixels>, ShapedLine)>,
 }
 
 fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
@@ -1113,6 +1534,67 @@ fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
         background_color: None,
         underline: None,
         strikethrough: None,
+    }
+}
+
+/// The completion list as a box under the caret cell at `at` (above it if there is no room
+/// below), kept inside `area`.
+fn completion_popup(
+    c: &CompletionState,
+    at: Point<Pixels>,
+    lh: Pixels,
+    area: Bounds<Pixels>,
+    window: &Window,
+    out: &mut Prepaint,
+) {
+    let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+    let fg = themed(|s| s.foreground, TEXT_FG);
+    let pad = px(6.);
+    let rows: Vec<ShapedLine> = c
+        .items
+        .iter()
+        .map(|w| {
+            let text: SharedString = w.clone().into();
+            let runs = [run(text.len(), fg, window)];
+            window
+                .text_system()
+                .shape_line(text, font_size, &runs, None)
+        })
+        .collect();
+    let widest = rows
+        .iter()
+        .map(|r| r.width)
+        .fold(px(0.), |a, b| if b > a { b } else { a });
+    let (w, h) = (widest + pad * 2., lh * rows.len() as f32);
+    let x = if at.x + w > area.right() {
+        area.right() - w
+    } else {
+        at.x
+    };
+    let x = if x < area.left() { area.left() } else { x };
+    let below = at.y + lh;
+    let y = if below + h > area.bottom() && at.y - h >= area.top() {
+        at.y - h
+    } else {
+        below
+    };
+    out.popup.push(gpui::quad(
+        Bounds::new(point(x, y), size(w, h)),
+        px(3.),
+        rgb(STATUS_BG),
+        px(1.),
+        rgb(GUTTER_FG),
+        gpui::BorderStyle::Solid,
+    ));
+    out.popup.push(fill(
+        Bounds::new(
+            point(x + px(1.), y + lh * c.selected as f32),
+            size(w - px(2.), lh),
+        ),
+        themed(|s| s.selection, SELECTION),
+    ));
+    for (i, r) in rows.into_iter().enumerate() {
+        out.popup_lines.push((point(x + pad, y + lh * i as f32), r));
     }
 }
 
@@ -1172,43 +1654,92 @@ impl Element for TextArea {
 
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
         let tab_size = crate::settings::get(cx).tab_size;
-        let (spans, mx): (Vec<Vec<Span>>, f32) = self.editor.update(cx, |ed, _| {
-            if let Some(line) = ed.buffer.take_edited_line() {
-                ed.highlighter.invalidate(line, &ed.buffer);
+        let want_wrap = self.editor.read(cx).wrapping(cx);
+        // One column spare for the caret after a full row.
+        let wrap_cols = ((text_w / cw).floor() as usize).saturating_sub(1).max(1);
+        let focused = self.editor.read(cx).focus_handle.is_focused(window);
+        let (rows, spans, mx, first_row) = self.editor.update(cx, |ed, _| {
+            ed.sync_edits();
+            // Focus went elsewhere (palette, find bar): the popup goes, or it would come back.
+            if !focused {
+                ed.close_completion();
             }
             let lh_f = lh / px(1.);
-            let max = lh_f * ed.buffer.len_lines().saturating_sub(1) as f32;
+            // Wrap turned on or off, or the width or tab size changed: keep the top line put.
+            let stale = match &ed.wrap {
+                Some(w) => !want_wrap || w.cols != wrap_cols || w.tab != tab_size,
+                None => want_wrap,
+            };
+            if stale {
+                let (top, into) = ed.top_row(lh_f);
+                ed.wrap = want_wrap.then(|| WrapView::new(&ed.buffer, wrap_cols, tab_size));
+                let y = ed.y_for_row(top, into, lh_f);
+                ed.scroll.set_y(y);
+                ed.hscroll.set_y(0.);
+            }
+            let total_rows = ed.total_rows();
+            let max = lh_f * total_rows.saturating_sub(1) as f32;
             // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
             let reveal = ed.autoscroll.take();
             if let Some(kind) = reveal {
-                let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * lh_f;
+                let head = ed.buffer.sel.head;
+                let row = match &mut ed.wrap {
+                    Some(w) => w.row_of_char(&ed.buffer, head),
+                    None => ed.buffer.line_of(head),
+                };
                 ed.scroll
-                    .reveal(caret_y, lh_f, bounds.size.height / px(1.), kind);
+                    .reveal(row as f32 * lh_f, lh_f, bounds.size.height / px(1.), kind);
             }
             let now = ed.epoch.elapsed().as_secs_f64();
             let mut more = ed.scroll.tick(now, max);
-            let (first, last) =
-                visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
-
-            // Horizontal limit from the lines in view plus the caret line, as Sublime does.
+            let first_row =
+                ((ed.scroll.y / lh_f).floor().max(0.) as usize).min(total_rows.saturating_sub(1));
+            // (line, row of it, its breaks while wrapping) for each row in view.
             let b = &ed.buffer;
-            let head_line = b.line_of(b.sel.head);
-            let line_cols = |l| {
-                let (s, e) = (b.line_start(l), b.line_end(l));
-                cols(b.rope().chars_at(s).take(e - s), tab_size)
+            let rows: Vec<(usize, usize, Option<Rc<Wrap>>)> = match &mut ed.wrap {
+                Some(w) => {
+                    let (mut line, mut r) = w.locate(b, first_row);
+                    let mut v = Vec::with_capacity(viewport_lines + 1);
+                    while v.len() <= viewport_lines && line < b.len_lines() {
+                        let lw = w.wrap(b, line);
+                        let n = lw.rows();
+                        v.push((line, r, Some(lw)));
+                        r += 1;
+                        if r >= n {
+                            (line, r) = (line + 1, 0);
+                        }
+                    }
+                    v
+                }
+                None => (first_row..(first_row + viewport_lines + 1).min(b.len_lines()))
+                    .map(|l| (l, 0, None))
+                    .collect(),
             };
-            let longest = (first..last).chain([head_line]).map(line_cols).max();
-            let mx = max_x(longest.unwrap_or(0), cw, text_w);
-            if let Some(kind) = reveal {
-                let s = b.line_start(head_line);
-                let caret_col = cols(b.rope().chars_at(s).take(b.sel.head - s), tab_size);
-                ed.hscroll.reveal_x(caret_col as f32 * cw, cw, text_w, kind);
-            }
+            let first = rows.first().map_or(0, |r| r.0);
+            let last = rows.last().map_or(0, |r| r.0 + 1);
+
+            // Horizontal limit from the lines in view plus the caret line, as Sublime does;
+            // none while wrapping.
+            let mx = if ed.wrap.is_some() {
+                0.
+            } else {
+                let head_line = b.line_of(b.sel.head);
+                let longest = (first..last)
+                    .chain([head_line])
+                    .map(|l| cols(line_chars(b, l), tab_size))
+                    .max();
+                if let Some(kind) = reveal {
+                    let s = b.line_start(head_line);
+                    let caret_col = cols(b.rope().chars_at(s).take(b.sel.head - s), tab_size);
+                    ed.hscroll.reveal_x(caret_col as f32 * cw, cw, text_w, kind);
+                }
+                max_x(longest.unwrap_or(0), cw, text_w)
+            };
             more |= ed.hscroll.tick(now, mx);
             // Parse at most a frame's worth of lines; the rest draw with stale or background
             // spans if known, else plain (an empty span list), until later frames catch up.
             let mut budget = FRAME_BUDGET;
-            let spans = (first..last)
+            let spans: Vec<Vec<Span>> = (first..last)
                 .map(
                     |l| match ed.highlighter.line_within(&ed.buffer, l, &mut budget) {
                         Some(s) => s.to_vec(),
@@ -1223,14 +1754,15 @@ impl Element for TextArea {
                 let e = self.editor.clone();
                 window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
-            (spans, mx)
+            (rows, spans, mx, first_row)
         });
 
         let ed = self.editor.read(cx);
         let b = &ed.buffer;
         let total = b.len_lines();
-        let (first, last) = visible_lines(px(ed.scroll.y), lh, viewport_lines, total);
-        let offset_y = bounds.top() - (px(ed.scroll.y) - lh * first as f32);
+        let first = rows.first().map_or(0, |r| r.0);
+        let last = rows.last().map_or(0, |r| r.0 + 1);
+        let offset_y = bounds.top() - (px(ed.scroll.y) - lh * first_row as f32);
         let scroll_x = ed.hscroll.y;
 
         let (cur_line, _) = b.cursor_pos();
@@ -1251,7 +1783,6 @@ impl Element for TextArea {
                 (l, s.head - b.line_start(l))
             })
             .collect();
-        let focused = ed.focus_handle.is_focused(window);
         // Outline other occurrences of the word at the caret or selection, in view only.
         let word = b.highlight_word();
         let primary = b.sel.range();
@@ -1282,24 +1813,46 @@ impl Element for TextArea {
             lines: vec![],
             quads: vec![],
             carets: vec![],
+            popup: vec![],
+            popup_lines: vec![],
         };
-        let mut shaped_lines = Vec::with_capacity(last - first);
+        // Top-left of the primary caret's cell, for the completion popup.
+        let mut primary_at = None;
+        let mut drawn = Vec::with_capacity(rows.len());
 
-        for (row, line) in (first..last).enumerate() {
-            let y = offset_y + lh * row as f32;
+        for (i, (line, r, wrap)) in rows.into_iter().enumerate() {
+            let y = offset_y + lh * i as f32;
             let ls = b.line_start(line);
             let le = b.line_end(line);
-            let window_cols = if le - ls > WINDOW_FROM {
-                col_window(scroll_x, cw, text_w)
-            } else {
-                0..usize::MAX
+            // This row's chars [rs, re), whether it ends the line, its text, and the screen x
+            // of its first drawn char.
+            let (rs, re, last_row, dl, ox) = match &wrap {
+                Some(w) => {
+                    let (cs, col) = w.row_start(r);
+                    let last_row = r + 1 == w.rows();
+                    let ce = if last_row { le - ls } else { w.breaks[r].0 };
+                    let byte = b.rope().char_to_byte(ls + cs) - b.rope().char_to_byte(ls);
+                    let chars = b.rope().chars_at(ls + cs).take(ce - cs);
+                    let dl = expand_row(chars, tab_size, (cs, byte, col), !last_row);
+                    let ox = text_x + px(w.row_x(r) as f32 * cw);
+                    (ls + cs, ls + ce, last_row, dl, ox)
+                }
+                None => {
+                    let window_cols = if le - ls > WINDOW_FROM {
+                        col_window(scroll_x, cw, text_w)
+                    } else {
+                        0..usize::MAX
+                    };
+                    let dl = expand_cols(line_chars(b, line), tab_size, window_cols);
+                    let ox = text_x + px(dl.start_col as f32 * cw - scroll_x);
+                    (ls, le, true, dl, ox)
+                }
             };
-            let dl = expand_cols(b.rope().chars_at(ls).take(le - ls), tab_size, window_cols);
-            // Screen x of the first drawn char.
-            let ox = text_x + px(dl.start_col as f32 * cw - scroll_x);
+            // A caret at a row's end draws at the start of the next row, unless the line ends.
+            let on_row = |c: usize| (rs..re).contains(&c) || (last_row && c == re);
             // Stale spans for an edited line would color the wrong slice of a cut line.
             let line_bytes = b.rope().char_to_byte(le) - b.rope().char_to_byte(ls);
-            let row_spans = match &spans[row] {
+            let row_spans = match &spans[line - first] {
                 s if s.iter().map(|s| s.0).sum::<usize>() == line_bytes => dl.spans(s),
                 _ => vec![],
             };
@@ -1318,22 +1871,29 @@ impl Element for TextArea {
                 ));
             }
 
-            let num: SharedString = (line + 1).to_string().into();
-            let color = if line == cur_line {
-                themed(|s| s.foreground, GUTTER_ACTIVE)
-            } else {
-                themed(|s| s.gutter_foreground, GUTTER_FG)
-            };
-            let num_shaped = ts.shape_line(
-                num.clone(),
-                font_size,
-                &[run(num.len(), color, window)],
-                None,
-            );
-            out.gutter
-                .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
+            if r == 0 {
+                let num: SharedString = (line + 1).to_string().into();
+                let color = if line == cur_line {
+                    themed(|s| s.foreground, GUTTER_ACTIVE)
+                } else {
+                    themed(|s| s.gutter_foreground, GUTTER_FG)
+                };
+                let num_shaped = ts.shape_line(
+                    num.clone(),
+                    font_size,
+                    &[run(num.len(), color, window)],
+                    None,
+                );
+                out.gutter
+                    .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
+            }
 
-            for col in (0..indents[line - look_from]).step_by(tab_size.max(1)) {
+            // Continuation rows keep the guides left of where their text starts.
+            let guides = match &wrap {
+                Some(w) if r > 0 => indents[line - look_from].min(w.indent),
+                _ => indents[line - look_from],
+            };
+            for col in (0..guides).step_by(tab_size.max(1)) {
                 let x = text_x + px(col as f32 * cw - scroll_x);
                 out.quads
                     .push(fill(Bounds::new(point(x, y), size(px(1.), lh)), guide));
@@ -1358,16 +1918,16 @@ impl Element for TextArea {
                 ));
             }
 
-            // Selections on this line.
+            // Selections on this row.
             for sel in sels.iter().map(|s| s.range()) {
-                if sel.is_empty() || sel.start > le || sel.end < ls {
+                if sel.is_empty() || sel.start > re || sel.end < rs || !on_row(sel.start.max(rs)) {
                     continue;
                 }
-                let s = sel.start.max(ls) - ls;
-                let e = sel.end.min(le) - ls;
+                let s = sel.start.max(rs) - ls;
+                let e = sel.end.min(re) - ls;
                 let x0 = shaped.x_for_index(dl.byte_for_char(s));
                 let mut x1 = shaped.x_for_index(dl.byte_for_char(e));
-                if sel.end > le {
+                if sel.end > le && last_row {
                     x1 += space_w; // show the selected newline
                 }
                 if x1 > x0 {
@@ -1378,7 +1938,7 @@ impl Element for TextArea {
                 }
             }
 
-            for &p in pair.iter().filter(|p| (ls..le).contains(*p)) {
+            for &p in pair.iter().filter(|p| (rs..re).contains(*p)) {
                 let x0 = shaped.x_for_index(dl.byte_for_char(p - ls));
                 let x1 = shaped.x_for_index(dl.byte_for_char(p - ls + 1));
                 out.quads.push(fill(
@@ -1387,8 +1947,13 @@ impl Element for TextArea {
                 ));
             }
 
+            if on_row(b.sel.head) {
+                let x = shaped.x_for_index(dl.byte_for_char(b.sel.head - ls));
+                primary_at = Some(point(ox + x, y));
+            }
+
             if focused {
-                for &(_, col) in carets.iter().filter(|c| c.0 == line) {
+                for &(_, col) in carets.iter().filter(|c| c.0 == line && on_row(ls + c.1)) {
                     let x = shaped.x_for_index(dl.byte_for_char(col));
                     out.carets.push(fill(
                         Bounds::new(point(ox + x, y), size(px(2.), lh)),
@@ -1399,11 +1964,11 @@ impl Element for TextArea {
 
             // Underline text being composed by an IME.
             if let Some(m) = &ed.marked
-                && m.start <= le
-                && m.end >= ls
+                && m.start <= re
+                && m.end >= rs
             {
-                let x0 = shaped.x_for_index(dl.byte_for_char(m.start.max(ls) - ls));
-                let x1 = shaped.x_for_index(dl.byte_for_char(m.end.min(le) - ls));
+                let x0 = shaped.x_for_index(dl.byte_for_char(m.start.max(rs) - ls));
+                let x1 = shaped.x_for_index(dl.byte_for_char(m.end.min(re) - ls));
                 out.quads.push(fill(
                     Bounds::from_corners(
                         point(ox + x0, y + lh - px(2.)),
@@ -1414,15 +1979,25 @@ impl Element for TextArea {
             }
 
             out.lines.push((point(ox, y), shaped.clone()));
-            shaped_lines.push((ox, shaped, dl));
+            drawn.push(DrawnRow {
+                line,
+                row: r,
+                x0: ox,
+                shaped,
+                dl,
+            });
+        }
+
+        if let (Some(c), Some(at), true) = (&ed.completion, primary_at, focused) {
+            completion_popup(c, at, lh, out.text_bounds, window, &mut out);
         }
 
         self.editor.update(cx, |ed, _| {
             ed.layout = Some(Layout {
                 text_origin: point(text_x, offset_y),
                 line_height: lh,
-                first_line: first,
-                lines: shaped_lines,
+                first_row,
+                rows: drawn,
                 viewport_lines,
                 max_x: mx,
                 char_w: cw,
@@ -1473,6 +2048,66 @@ impl Element for TextArea {
             for c in p.carets.drain(..) {
                 window.paint_quad(c);
             }
+            for q in p.popup.drain(..) {
+                window.paint_quad(q);
+            }
+            for (origin, line) in p.popup_lines.drain(..) {
+                line.paint(origin, lh, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_view_maps_chars_rows_and_columns() {
+        // Line 0 wraps at 6 columns into "aaaa " / "bbbb " / "cccc"; line 1 fits.
+        let b = Buffer::from_str("aaaa bbbb cccc\nxx");
+        let mut w = WrapView::new(&b, 6, 4);
+        assert_eq!(
+            [0, 4, 5, 10, 14, 15].map(|c| w.row_of_char(&b, c)),
+            [0, 0, 1, 2, 2, 3]
+        );
+        assert_eq!(w.locate(&b, 3), (1, 0));
+        assert_eq!(w.total(&b), 4);
+        assert_eq!(w.x_col(&b, 7), 2);
+        assert_eq!(w.char_at_x(&b, 0, 1, 2), 7);
+        // Past a row's end stops before its last char; the last row reaches the line end.
+        assert_eq!(w.char_at_x(&b, 0, 0, 99), 4);
+        assert_eq!(w.char_at_x(&b, 0, 2, 99), 14);
+    }
+
+    #[test]
+    fn wrap_view_recounts_after_an_edit() {
+        let mut b = Buffer::from_str("aaaa bbbb cccc\nxx");
+        let mut w = WrapView::new(&b, 6, 4);
+        assert_eq!(w.row_of_line(&b, 1), 3);
+        b.set_selection(Selection::caret(4));
+        b.replace(4..14, "");
+        let line = b.take_edited_line().unwrap();
+        w.edited(&b, line);
+        assert_eq!(w.row_of_line(&b, 1), 1);
+        assert_eq!(w.total(&b), 2);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_wrap_rows_110k_lines() {
+        let line = "    let value = compute_thing(item, &mut state, other_argument_here);\n";
+        let b = Buffer::from_str(&line.repeat(110_000));
+        let t = std::time::Instant::now();
+        let mut w = WrapView::new(&b, 60, 4);
+        let end = w.locate(&b, usize::MAX);
+        let all = t.elapsed();
+        let t = std::time::Instant::now();
+        w.edited(&b, 100_000);
+        w.locate(&b, usize::MAX);
+        let tail = t.elapsed();
+        eprintln!("count all={all:?} after edit near end={tail:?} end={end:?}");
+        assert_eq!(end, (110_000, 0));
     }
 }

@@ -27,6 +27,16 @@ pub fn expand_cols(
     tab_width: usize,
     cols: std::ops::Range<usize>,
 ) -> DisplayLine {
+    expand_from(line, tab_width, cols, (0, 0, 0))
+}
+
+/// `expand_cols` for chars starting at line (char, byte, display column) `at`.
+fn expand_from(
+    line: impl Iterator<Item = char>,
+    tab_width: usize,
+    cols: std::ops::Range<usize>,
+    at: (usize, usize, usize),
+) -> DisplayLine {
     let tab_width = tab_width.max(1);
     let mut d = DisplayLine {
         text: String::new(),
@@ -35,7 +45,7 @@ pub fn expand_cols(
         start_col: 0,
         cut: false,
     };
-    let (mut col, mut b, mut n) = (0, 0, 0);
+    let (mut n, mut b, mut col) = at;
     for ch in line {
         if col >= cols.end {
             d.cut = true;
@@ -145,6 +155,234 @@ pub fn char_at_col(
         n += 1;
     }
     (n, c >= col)
+}
+
+/// Where a line breaks into rows for word wrap.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Wrap {
+    /// Display column continuation rows are drawn from: the line's indent, or 0 when that
+    /// would leave them less than half the width.
+    pub indent: usize,
+    /// (line char, display column) each continuation row starts at, ascending.
+    pub breaks: Vec<(usize, usize)>,
+}
+
+/// Breaks `line` into rows `width` display columns wide, before the word that overflows
+/// (a word longer than a row is cut). Whitespace may hang past the edge rather than start a row.
+pub fn wrap_line(line: impl Iterator<Item = char>, tab_width: usize, width: usize) -> Wrap {
+    let (tab_width, width) = (tab_width.max(1), width.max(1));
+    let mut w = Wrap::default();
+    // The line's indent, once its first non-blank char is seen.
+    let mut lead = None;
+    let (mut n, mut col) = (0, 0);
+    // Where the current row starts and how many columns it has.
+    let (mut row, mut avail) = ((0, 0), width);
+    // The last place in this row a break may go: before a word, after blanks or punctuation.
+    let mut chance = None;
+    let mut prev = None;
+    for ch in line {
+        let cw = if ch == '\t' {
+            tab_width - col % tab_width
+        } else {
+            1
+        };
+        let blank = ch.is_whitespace();
+        if lead.is_none() && !blank {
+            lead = Some(col);
+            if 2 * col <= width {
+                w.indent = col;
+            }
+        }
+        if let (Some(p), Some(ind)) = (prev, lead)
+            && !blank
+            && col > ind
+            && n > row.0
+            && (char::is_whitespace(p) || (!is_word(p) && is_word(ch)))
+        {
+            chance = Some((n, col));
+        }
+        if !blank && n > row.0 && col + cw > row.1 + avail {
+            avail = width - w.indent;
+            // Break at the chance only if what follows it fits the next row.
+            row = match chance {
+                Some(c) if col + cw - c.1 <= avail => c,
+                _ => (n, col),
+            };
+            w.breaks.push(row);
+            chance = None;
+        }
+        col += cw;
+        n += 1;
+        prev = Some(ch);
+    }
+    w
+}
+
+/// `wrap_line` for a line held in one str. ASCII lines without tabs (most code) jump straight
+/// to where each row overflows instead of walking every char.
+pub fn wrap_str(line: &str, tab_width: usize, width: usize) -> Wrap {
+    if !line.is_ascii() || line.contains('\t') {
+        return wrap_line(line.chars(), tab_width, width);
+    }
+    // One byte is one char is one column. Same rules as `wrap_line`.
+    let width = width.max(1);
+    let b = line.as_bytes();
+    let blank = |i: usize| char::from(b[i]).is_whitespace();
+    let word = |i: usize| b[i].is_ascii_alphanumeric() || b[i] == b'_';
+    let mut w = Wrap::default();
+    let Some(lead) = (0..b.len()).find(|&i| !blank(i)) else {
+        return w;
+    };
+    if 2 * lead <= width {
+        w.indent = lead;
+    }
+    let (mut row, mut avail) = (0, width);
+    // The first non-blank char past the row's end starts the next row, or the last chance
+    // before it does if what follows the chance fits.
+    while let Some(over) = (row + avail..b.len()).find(|&i| !blank(i)) {
+        avail = width - w.indent;
+        let chance = (row.max(lead) + 1..=over)
+            .rev()
+            .find(|&c| !blank(c) && (blank(c - 1) || (!word(c - 1) && word(c))));
+        row = match chance {
+            Some(c) if over + 1 - c <= avail => c,
+            _ => over,
+        };
+        w.breaks.push((row, row));
+    }
+    w
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl Wrap {
+    pub fn rows(&self) -> usize {
+        self.breaks.len() + 1
+    }
+
+    /// Row holding line char `c`; a break char starts the next row.
+    pub fn row_of(&self, c: usize) -> usize {
+        self.breaks.partition_point(|b| b.0 <= c)
+    }
+
+    /// (line char, display column) row `r` starts at.
+    pub fn row_start(&self, r: usize) -> (usize, usize) {
+        r.checked_sub(1).map_or((0, 0), |i| self.breaks[i])
+    }
+
+    /// Display column row `r`'s text is drawn from.
+    pub fn row_x(&self, r: usize) -> usize {
+        if r == 0 { 0 } else { self.indent }
+    }
+}
+
+/// Like `expand_cols` for one wrapped row: `chars` start at line char `first.0`, which is
+/// `first.1` bytes into the line, at display column `first.2`. `cut`: more of the line follows.
+pub fn expand_row(
+    chars: impl Iterator<Item = char>,
+    tab_width: usize,
+    first: (usize, usize, usize),
+    cut: bool,
+) -> DisplayLine {
+    let mut d = expand_from(chars, tab_width, 0..usize::MAX, first);
+    d.cut = cut;
+    d
+}
+
+/// Counts the rows of each line in a range of lines, for `RowMap`.
+pub trait Rows: FnMut(std::ops::Range<usize>) -> Vec<u32> {}
+impl<F: FnMut(std::ops::Range<usize>) -> Vec<u32>> Rows for F {}
+
+/// Lines per chunk of the row map.
+pub const CHUNK: usize = 1024;
+
+/// Visual rows per line under word wrap, counted a chunk of lines at a time when first
+/// needed, so a scroll position maps to (line, row) without wrapping the whole file.
+pub struct RowMap {
+    lines: usize,
+    /// Per chunk: its rows in total and per line, once counted.
+    chunks: Vec<Option<(usize, Vec<u32>)>>,
+}
+
+impl RowMap {
+    pub fn new(lines: usize) -> Self {
+        Self {
+            lines,
+            chunks: vec![None; lines.div_ceil(CHUNK)],
+        }
+    }
+
+    /// Forget the counts from `line` on, the document now being `lines` long.
+    pub fn invalidate_from(&mut self, line: usize, lines: usize) {
+        self.chunks.truncate(line / CHUNK);
+        self.chunks.resize(lines.div_ceil(CHUNK), None);
+        self.lines = lines;
+    }
+
+    fn lines_of(&self, chunk: usize) -> std::ops::Range<usize> {
+        chunk * CHUNK..((chunk + 1) * CHUNK).min(self.lines)
+    }
+
+    /// Chunk `i`'s counts, counting them now if needed.
+    fn chunk(&mut self, i: usize, rows: &mut impl Rows) -> &(usize, Vec<u32>) {
+        if self.chunks[i].is_none() {
+            let per = rows(self.lines_of(i));
+            self.chunks[i] = Some((per.iter().map(|&r| r as usize).sum(), per));
+        }
+        self.chunks[i].as_ref().unwrap()
+    }
+
+    /// First visual row of `line`; `rows` counts one line's rows.
+    pub fn row_of(&mut self, line: usize, rows: &mut impl Rows) -> usize {
+        let line = line.min(self.lines);
+        let ci = line / CHUNK;
+        let before: usize = (0..ci).map(|i| self.chunk(i, rows).0).sum();
+        if ci == self.chunks.len() {
+            return before;
+        }
+        let per = &self.chunk(ci, rows).1;
+        before
+            + per[..line - ci * CHUNK]
+                .iter()
+                .map(|&r| r as usize)
+                .sum::<usize>()
+    }
+
+    /// (line, row within it) at visual row `row`; past the end gives the last row.
+    pub fn locate(&mut self, row: usize, rows: &mut impl Rows) -> (usize, usize) {
+        let mut left = row;
+        for i in 0..self.chunks.len() {
+            let (sum, per) = self.chunk(i, rows);
+            if left < *sum {
+                for (j, &r) in per.iter().enumerate() {
+                    if left < r as usize {
+                        return (i * CHUNK + j, left);
+                    }
+                    left -= r as usize;
+                }
+            }
+            left -= sum;
+        }
+        match self.chunks.len().checked_sub(1) {
+            Some(i) => {
+                let last = self.lines - 1;
+                (last, *self.chunk(i, rows).1.last().unwrap() as usize - 1)
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// Rows in all: counted where known, `estimate(lines)` for chunks not counted yet.
+    pub fn total(&self, estimate: impl Fn(std::ops::Range<usize>) -> usize) -> usize {
+        (0..self.chunks.len())
+            .map(|i| match &self.chunks[i] {
+                Some((sum, _)) => *sum,
+                None => estimate(self.lines_of(i)),
+            })
+            .sum()
+    }
 }
 
 impl DisplayLine {
@@ -335,5 +573,157 @@ mod tests {
         assert_eq!(char_at_col("\tx".chars(), 4, 3), (1, true));
         assert_eq!(char_at_col("\tx".chars(), 4, 5), (2, true));
         assert_eq!(char_at_col("".chars(), 4, 0), (0, true));
+    }
+
+    fn breaks(line: &str, width: usize) -> Vec<(usize, usize)> {
+        wrap_line(line.chars(), 4, width).breaks
+    }
+
+    #[test]
+    fn wrap_breaks_before_the_word_that_overflows() {
+        assert_eq!(breaks("hello world foo", 11), [(12, 12)]);
+        assert_eq!(breaks("hello world foo", 10), [(6, 6)]);
+        assert_eq!(breaks("short", 10), []);
+        assert_eq!(breaks("", 10), []);
+    }
+
+    #[test]
+    fn wrap_hard_breaks_a_word_longer_than_the_row() {
+        assert_eq!(breaks("abcdefghij", 4), [(4, 4), (8, 8)]);
+    }
+
+    #[test]
+    fn wrap_breaks_after_punctuation() {
+        assert_eq!(breaks("foo.barbaz", 6), [(4, 4)]);
+    }
+
+    #[test]
+    fn wrap_indents_continuation_rows() {
+        let w = wrap_line("    foo bar baz".chars(), 4, 12);
+        assert_eq!((w.indent, w.breaks), (4, vec![(12, 12)]));
+        // Rows after the first have the indent less room: "bazzz quxx" takes two.
+        let w = wrap_line("    a bar bazzz quxx".chars(), 4, 12);
+        assert_eq!((w.indent, w.breaks), (4, vec![(10, 10), (16, 16)]));
+    }
+
+    #[test]
+    fn wrap_caps_a_deep_indent_so_rows_make_progress() {
+        // The indent is more than half the row: continuation rows start at column 0.
+        let w = wrap_line("        x y".chars(), 4, 8);
+        assert_eq!((w.indent, w.breaks), (0, vec![(8, 8)]));
+        let w = wrap_line("    foo bar".chars(), 4, 6);
+        assert_eq!((w.indent, w.breaks), (0, vec![(6, 6)]));
+    }
+
+    #[test]
+    fn wrap_counts_tab_columns() {
+        // Chars \t a b ' ' c d sit at columns 0 4 5 6 7 8.
+        assert_eq!(breaks("\tab cd", 6), [(4, 7)]);
+    }
+
+    #[test]
+    fn wrap_tiny_widths_still_progress() {
+        assert_eq!(breaks("abc", 0), [(1, 1), (2, 2)]);
+        assert_eq!(breaks("abc", 1), [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn wrap_rows_map_chars_to_rows() {
+        let w = wrap_line("    a bar bazzz quxx".chars(), 4, 12);
+        assert_eq!(w.rows(), 3);
+        assert_eq!(w.row_of(0), 0);
+        assert_eq!(w.row_of(9), 0);
+        // A break char starts the next row.
+        assert_eq!(w.row_of(10), 1);
+        assert_eq!(w.row_of(20), 2);
+        assert_eq!(w.row_start(0), (0, 0));
+        assert_eq!(w.row_start(2), (16, 16));
+        assert_eq!((w.row_x(0), w.row_x(1)), (0, 4));
+    }
+
+    #[test]
+    fn expand_row_keeps_line_tab_stops_and_offsets() {
+        // Row from char 2 ('b', byte 2, col 5) of "\tab\tc": the tab after b is 2 wide.
+        let d = expand_row("b\tc".chars(), 4, (2, 2, 5), false);
+        assert_eq!(d.text, "b  c");
+        assert_eq!(d.start_col, 5);
+        assert_eq!(d.byte_for_char(2), 0);
+        assert_eq!(d.byte_for_char(4), 3);
+        assert_eq!(d.char_for_byte(3), 4);
+        // Whole-line spans (original bytes) land on this row's slice only.
+        assert_eq!(d.spans(&[(2, 'a'), (3, 'b')]), vec![(4, 'b')]);
+        let cut = expand_row("ab".chars(), 4, (0, 0, 0), true);
+        assert_eq!(cut.spans(&[(1, 'x'), (4, 'y')]), vec![(1, 'x'), (1, 'y')]);
+    }
+
+    #[test]
+    fn wrap_str_matches_wrap_line() {
+        // Random lines of words, blanks and punctuation at every width up to past their
+        // length; every fourth line has non-ASCII and tabs, which take the slow path.
+        let ascii: Vec<char> = "aaab_  .(\u{b}".chars().collect();
+        let mixed: Vec<char> = "aab_ .é\t".chars().collect();
+        let mut seed = 7u64;
+        for n in 0..3000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let alphabet = if n % 4 == 0 { &mixed } else { &ascii };
+            let len = (seed >> 40) as usize % 40;
+            let line: String = (0..len)
+                .map(|i| {
+                    let k = (seed >> (i % 50)) as usize ^ i.wrapping_mul(2654435761);
+                    alphabet[k % alphabet.len()]
+                })
+                .collect();
+            for width in 0..45 {
+                assert_eq!(
+                    wrap_str(&line, 4, width),
+                    wrap_line(line.chars(), 4, width),
+                    "{line:?} at {width}"
+                );
+            }
+        }
+    }
+
+    /// Rows per line for the row map tests: 1, 2, 3, 1, 2, 3, ...
+    fn rows3(l: usize) -> usize {
+        1 + l % 3
+    }
+
+    fn per_line(f: fn(usize) -> usize) -> impl Rows {
+        move |lines: std::ops::Range<usize>| lines.map(|l| f(l) as u32).collect()
+    }
+
+    #[test]
+    fn row_map_finds_rows_across_chunks() {
+        let mut m = RowMap::new(3000);
+        let mut rows = per_line(rows3);
+        // Lines 0..1500 hold 500 groups of 1+2+3 rows.
+        assert_eq!(m.row_of(1500, &mut rows), 3000);
+        assert_eq!(m.row_of(1, &mut rows), 1);
+        assert_eq!(m.locate(3000, &mut rows), (1500, 0));
+        assert_eq!(m.locate(3002, &mut rows), (1501, 1));
+        assert_eq!(m.locate(5, &mut rows), (2, 2));
+        // Past the end: the last row of the last line (line 2999 has 3 rows).
+        assert_eq!(m.locate(1_000_000, &mut rows), (2999, 2));
+        assert_eq!(m.total(|_| unreachable!()), 6000);
+    }
+
+    #[test]
+    fn row_map_estimates_unknown_chunks_and_recounts_after_edits() {
+        let mut m = RowMap::new(3000);
+        let mut rows = per_line(rows3);
+        m.row_of(10, &mut rows);
+        // Only the first chunk is counted; the rest come from the estimate.
+        let known = (0..CHUNK).map(rows3).sum::<usize>();
+        assert_eq!(m.total(|r| r.len()), known + 3000 - CHUNK);
+        // An edit at line 1500 that removes 100 lines: its chunk and later ones are recounted,
+        // the first chunk keeps its counts.
+        m.invalidate_from(1500, 2900);
+        let mut ones = per_line(|_| 1);
+        assert_eq!(m.locate(known + 5, &mut ones), (CHUNK + 5, 0));
+        assert_eq!(m.row_of(CHUNK, &mut ones), known);
+        assert_eq!(m.locate(usize::MAX, &mut ones), (2899, 0));
+        assert_eq!(m.total(|_| unreachable!()), known + 2900 - CHUNK);
     }
 }

@@ -881,6 +881,11 @@ impl Buffer {
         self.edited_from = Some(self.edited_from.map_or(line, |l| l.min(line)));
     }
 
+    /// Changes on every text edit; for caches built from the text.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn take_edited_line(&mut self) -> Option<usize> {
         self.edited_from.take()
     }
@@ -1152,6 +1157,29 @@ impl Buffer {
                 moved(*s, to, extend)
             })
             .collect();
+        let pi = self.primary_index(&all);
+        self.goals = goals;
+        self.set_all(v, pi);
+        self.can_merge = false;
+    }
+
+    /// `vertical` with the layout left to `f(buffer, head, stored goal)`, which gives where a
+    /// cursor lands and the goal to keep (word wrap moves by visual rows).
+    pub fn vertical_with(
+        &mut self,
+        extend: bool,
+        mut f: impl FnMut(&Self, usize, Option<usize>) -> (usize, usize),
+    ) {
+        let all = self.all();
+        let kept = self.goals.len() == all.len();
+        let (v, goals): (Vec<Selection>, Vec<usize>) = all
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (to, goal) = f(self, s.head, kept.then(|| self.goals[i]));
+                (moved(*s, to.min(self.len_chars()), extend), goal)
+            })
+            .unzip();
         let pi = self.primary_index(&all);
         self.goals = goals;
         self.set_all(v, pi);
@@ -2547,6 +2575,34 @@ mod tests {
         b.replace(0..1, "X");
         assert_eq!(b.text(), "Xbcd");
         assert_eq!(b.selections(), vec![c(1)]);
+    }
+
+    #[test]
+    fn vertical_with_keeps_goals_per_cursor() {
+        // Each step moves a caret 3 chars on; the goal starts at its head and then is kept.
+        let mut b = multi("0123456789", &[c(1), c(5)], 5);
+        let step = |_: &Buffer, head: usize, goal: Option<usize>| (head + 3, goal.unwrap_or(head));
+        b.vertical_with(false, step);
+        assert_eq!(b.selections(), [c(4), c(8)]);
+        let mut seen = vec![];
+        b.vertical_with(true, |_, head, goal| {
+            seen.push(goal);
+            (head, goal.unwrap())
+        });
+        assert_eq!(seen, [Some(1), Some(5)]);
+    }
+
+    #[test]
+    fn accepted_completion_is_its_own_undo_step() {
+        let mut b = buf("", 0);
+        b.type_text("f");
+        b.type_text("o");
+        b.replace_many(vec![(0..2, "foobar".into())]);
+        assert_eq!((b.text().as_str(), b.sel), ("foobar", Selection::caret(6)));
+        b.undo();
+        assert_eq!((b.text().as_str(), b.sel), ("fo", Selection::caret(2)));
+        b.undo();
+        assert_eq!(b.text(), "");
     }
 
     #[test]
