@@ -800,6 +800,9 @@ impl Workspace {
 
     /// Put an already-subscribed editor into the focused pane and show it.
     fn place(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        // An untitled tab that only held an empty group's place gives way.
+        let p = self.panes.focused();
+        self.panes.take_placeholder(p, |e| placeholder(e, cx));
         let i = self.panes.focused_item_mut().open(editor, |_| false);
         self.activate(i, window, cx);
         // A newly opened file is worth expanding folders for; a tab switch is not.
@@ -1080,20 +1083,8 @@ impl Workspace {
     /// get an untitled tab. The active tab stays active.
     fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor().clone();
-        let gone = self.panes.set_layout(layout, Tabs::default);
+        self.panes.relayout(layout, |e| placeholder(e, cx));
         let last = self.panes.len() - 1;
-        for tabs in gone {
-            if let [ed] = tabs.items()
-                && placeholder(ed, cx)
-            {
-                continue;
-            }
-            for ed in tabs.items() {
-                self.panes
-                    .get_mut(last)
-                    .map(|t| t.insert(usize::MAX, ed.clone()));
-            }
-        }
         self.fill_empty(window, cx);
         match self.find(|e| *e == active) {
             Some((p, i)) => self.activate_in(p, i, window, cx),

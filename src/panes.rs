@@ -202,6 +202,34 @@ impl<T> Panes<T> {
 }
 
 impl<T> Panes<Tabs<T>> {
+    /// Switches to `layout` the way Sublime does: the tabs of groups it drops move, in order, to
+    /// the end of its last group. A dropped group holding only a stand-in tab (`placeholder`)
+    /// moves nothing, and a stand-in alone in the last group gives way to arriving tabs.
+    pub fn relayout(&mut self, layout: Layout, placeholder: impl Fn(&T) -> bool) {
+        let gone = self.set_layout(layout, Tabs::default);
+        let last = self.items.len() - 1;
+        for mut tabs in gone {
+            if matches!(tabs.items(), [t] if placeholder(t)) {
+                continue;
+            }
+            if !tabs.items().is_empty() {
+                self.take_placeholder(last, &placeholder);
+            }
+            while let Some(t) = tabs.close(0) {
+                self.items[last].insert(usize::MAX, t);
+            }
+        }
+    }
+
+    /// Takes out group `g`'s tab if it is its only one and a stand-in, to make room for a real one.
+    pub fn take_placeholder(&mut self, g: usize, placeholder: impl Fn(&T) -> bool) -> Option<T> {
+        let tabs = self.items.get_mut(g)?;
+        match tabs.items() {
+            [t] if placeholder(t) => tabs.close(0),
+            _ => None,
+        }
+    }
+
     /// Moves tab `i` of group `from` to index `at` of group `to` (its end when None), makes it
     /// active there and focuses `to`. False, and nothing changes, for a bad group or tab.
     pub fn move_tab(&mut self, from: usize, i: usize, to: usize, at: Option<usize>) -> bool {
@@ -480,6 +508,30 @@ mod tests {
         assert_eq!(p.get(0).unwrap().active(), Some(2));
         assert!(p.move_tab(0, 2, 0, None));
         assert_eq!(names(&p, 0), "bca");
+    }
+
+    #[test]
+    fn relayout_merges_dropped_groups_into_the_last_in_order() {
+        let mut p = groups(&[&['a'], &['_'], &['c', 'd'], &['e']]);
+        p.relayout(Layout::columns(2), |&t| t == '_');
+        assert_eq!((names(&p, 0), names(&p, 1)), ("a".into(), "cde".into()));
+        assert_eq!(p.get(1).unwrap().active(), Some(2));
+        // a dropped group of only a stand-in moves nothing; a real lone tab stays
+        let mut p = groups(&[&['a'], &['b'], &['_']]);
+        p.relayout(Layout::columns(2), |&t| t == '_');
+        assert_eq!((names(&p, 0), names(&p, 1)), ("a".into(), "b".into()));
+        assert_sane(&p);
+    }
+
+    #[test]
+    fn take_placeholder_only_takes_a_lone_stand_in() {
+        let mut p = groups(&[&['_'], &['_', 'x'], &['y']]);
+        let ph = |&t: &char| t == '_';
+        assert_eq!(p.take_placeholder(0, ph), Some('_'));
+        assert_eq!(p.take_placeholder(1, ph), None);
+        assert_eq!(p.take_placeholder(2, ph), None);
+        assert_eq!(p.take_placeholder(5, ph), None);
+        assert_eq!(names(&p, 1), "_x");
     }
 
     #[test]
