@@ -1464,4 +1464,84 @@ mod tests {
         assert!(Buffer::open(&p).is_err());
         fs::remove_file(&p).ok();
     }
+
+    #[test]
+    fn three_cursor_typing_is_one_undo_step() {
+        let mut b = multi("xx\nyy\nzz", &[c(0), c(3), c(6)], 3);
+        for t in ["a", "b", "#"] {
+            b.insert(t);
+        }
+        assert_eq!(b.text(), "ab#xx\nab#yy\nab#zz");
+        b.undo();
+        assert_eq!(b.text(), "xx\nyy\nzz");
+        assert_eq!(b.selections(), vec![c(0), c(3), c(6)]);
+        assert_eq!(b.sel, c(3));
+        assert!(b.undo.is_empty());
+        b.redo();
+        assert_eq!(b.text(), "ab#xx\nab#yy\nab#zz");
+        assert_eq!(b.selections(), vec![c(3), c(9), c(15)]);
+        assert!(b.redo.is_empty());
+    }
+
+    #[test]
+    fn multi_cursor_space_breaks_undo_group_like_single() {
+        // "# " is two steps with one cursor (space starts a new group); same at N cursors.
+        let mut one = buf("", 0);
+        one.insert("#");
+        one.insert(" ");
+        one.undo();
+        assert_eq!(one.text(), "#");
+        let mut b = multi("x\ny", &[c(0), c(2)], 0);
+        b.insert("#");
+        b.insert(" ");
+        b.undo();
+        assert_eq!(b.text(), "#x\n#y");
+        b.undo();
+        assert_eq!(b.text(), "x\ny");
+    }
+
+    #[test]
+    fn multi_cursor_moving_one_cursor_breaks_undo_group() {
+        let mut b = multi("xx\nyy", &[c(0), c(3)], 3);
+        b.insert("a");
+        b.move_to(b.sel.head - 1, false);
+        b.insert("b");
+        assert_eq!(b.text(), "abxx\nbayy");
+        b.undo();
+        assert_eq!(b.text(), "axx\nayy");
+        b.undo();
+        assert_eq!(b.text(), "xx\nyy");
+    }
+
+    #[test]
+    fn multi_cursor_typing_after_save_is_a_new_step() {
+        let (mut b, p) = saved_buf("multi", "xx\nyy");
+        b.set_all(vec![c(0), c(3)], 0);
+        b.insert("a");
+        b.save().unwrap();
+        b.insert("b");
+        assert!(b.dirty);
+        b.undo();
+        assert_eq!(b.text(), "axx\nayy");
+        assert!(!b.dirty);
+        b.undo();
+        assert_eq!(b.text(), "xx\nyy");
+        assert!(b.dirty);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn multi_cursor_backspace_steps_like_single() {
+        // Backspace never merges with one cursor; same with several.
+        let mut one = buf("abc", 3);
+        one.backspace();
+        one.backspace();
+        one.undo();
+        assert_eq!(one.text(), "ab");
+        let mut b = multi("abc\nabc", &[c(3), c(7)], 3);
+        b.backspace();
+        b.backspace();
+        b.undo();
+        assert_eq!(b.text(), "ab\nab");
+    }
 }
