@@ -556,8 +556,8 @@ fn blank(s: &[u8]) -> bool {
 
 /// Longer lines (bytes) head no syntax region, so a minified line costs nothing per frame.
 const LINE_CAP: usize = 10_000;
-/// Lines `enclosing` and the Markdown fence check look back over.
-const LOOK: usize = 50_000;
+/// Lines `enclosing` lexes back over, per caret.
+const LOOK: usize = 2_000;
 const FENCE_LOOK: usize = 2_000;
 
 /// Rank of a region kind where several start on one line: the lowest wins.
@@ -600,15 +600,27 @@ impl<'a> Folder<'a> {
         !self.syn.line.is_empty() && s.trim_ascii_start().starts_with(self.syn.line.as_bytes())
     }
 
+    /// Line `l`'s first `max` chars, enough to tell comments, headings and fences.
+    fn head(&self, l: usize) -> std::borrow::Cow<'a, str> {
+        let s = self.rope.line(l);
+        let s = s.slice(..s.len_chars().min(self.max));
+        s.as_str().map_or_else(|| s.to_string().into(), Into::into)
+    }
+
+    /// Whether line `l` is too long to head a syntax region.
+    fn long(&self, l: usize) -> bool {
+        self.rope.line(l).len_bytes() > LINE_CAP
+    }
+
     fn comment_line(&self, l: usize) -> bool {
-        l < self.lines() && self.is_comment(self.text(l).as_bytes())
+        l < self.lines() && self.is_comment(self.head(l).as_bytes())
     }
 
     /// Whether `line` is in a fenced code block, by the fences in the lines just above.
     fn in_fence(&self, line: usize) -> bool {
         let from = line.saturating_sub(FENCE_LOOK);
         (from..line)
-            .filter(|&k| fence(self.text(k).as_bytes()))
+            .filter(|&k| fence(self.head(k).as_bytes()))
             .count()
             % 2
             == 1
@@ -616,8 +628,11 @@ impl<'a> Folder<'a> {
 
     /// `line`'s heading level, if it is a heading outside a fence.
     fn heading_at(&self, line: usize) -> Option<usize> {
-        let h = heading(self.text(line).as_bytes())?;
-        (self.syn.markdown && !self.in_fence(line)).then_some(h)
+        if !self.syn.markdown {
+            return None;
+        }
+        let h = heading(self.head(line).as_bytes())?;
+        (!self.in_fence(line)).then_some(h)
     }
 
     /// The region `line` heads, if any.
@@ -631,8 +646,8 @@ impl<'a> Folder<'a> {
     }
 
     fn syntax_region(&self, line: usize) -> Option<Region> {
-        let t = self.text(line);
-        if t.len() <= LINE_CAP {
+        if !self.long(line) {
+            let t = self.text(line);
             let mut st = St::Code;
             let mut depth = 0usize;
             let open = lex(&self.syn, t.as_bytes(), &mut st, |o, _| {
@@ -730,9 +745,9 @@ impl<'a> Folder<'a> {
         if line >= n {
             return false;
         }
-        let t = self.text(line);
-        if t.len() <= LINE_CAP && line + 1 < n {
-            let next = self.text(line + 1);
+        if !self.long(line) && line + 1 < n {
+            let t = self.text(line);
+            let next = self.head(line + 1);
             let mut st = St::Code;
             if lex(&self.syn, t.as_bytes(), &mut st, |_, _| {})
                 && !next.trim_start().starts_with(['}', ']', ')'])
@@ -753,7 +768,7 @@ impl<'a> Folder<'a> {
         }
         if let Some(h) = self.heading_at(line) {
             let body = (line + 1..n)
-                .map(|k| self.text(k))
+                .map(|k| self.head(k))
                 .find(|t| !blank(t.as_bytes()))
                 .is_some_and(|t| heading(t.as_bytes()).is_none_or(|x| x > h));
             if body {

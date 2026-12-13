@@ -961,6 +961,16 @@ fn bench_big_fold() {
     report("Fold at caret (enclosing), mid-file", 7, || {
         timed(|| black_box(f.enclosing(1_000_010))).1
     });
+    let one = Buffer::from_str(&long_line());
+    let f = crate::fold::Folder {
+        syn: crate::fold::syntax_for(Some("js")),
+        rope: one.rope(),
+        tab: 4,
+        max: 400,
+    };
+    report("gutter marker on one 20 MB line", 7, || {
+        timed(|| black_box(f.foldable(0))).1
+    });
 }
 
 #[test]

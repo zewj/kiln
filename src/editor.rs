@@ -4117,6 +4117,28 @@ mod tests {
     }
 
     #[test]
+    fn bracket_folds_follow_edits() {
+        // A K&R body indentation alone would not fold.
+        let mut b = Buffer::from_str("fn a() {\nx();\n}\nz");
+        b.path = Some("a.rs".into());
+        let mut f = FoldSet::default();
+        f.set_lines(b.len_lines());
+        let r = region(&b, 4, 0).unwrap();
+        assert_eq!((r.start, r.end, r.closer), (0, 2, true));
+        f.add(r);
+        // Typing on the header keeps the fold.
+        b.set_selection(Selection::caret(2));
+        b.insert("q");
+        follow(&mut b, &mut f);
+        assert_eq!(f.folds(), &[r]);
+        // Deleting the closing brace drops it.
+        b.set_selection(Selection::caret(b.line_start(2)));
+        b.delete_forward();
+        follow(&mut b, &mut f);
+        assert!(f.is_empty());
+    }
+
+    #[test]
     fn region_reads_indent_and_closing_brace_from_the_buffer() {
         let b = Buffer::from_str("fn a() {\n\tx\n}\n");
         assert_eq!(
