@@ -15,7 +15,12 @@ Windows needs the MSVC build tools and the Windows SDK.
 Tabs and split panes, a folder sidebar, a minimap, multiple cursors and column selection,
 Goto Anything, Goto Definition and project-wide symbols, Find in Files, syntax highlighting
 on a background thread (smooth on 100k-line files), code folding, word wrap, word completion,
-build systems with an output panel, bookmarks, macros, themes, Lua plugins, and hot exit:
+build systems with an output panel, bookmarks, macros, themes, Lua plugins, snippets
+(Tab triggers with fields, plus your own `.sublime-snippet` files in `%APPDATA%\kiln\Snippets`),
+marks for lines changed since the last save (or since the last git commit, with
+`"mini_diff": "auto"`), spell check using the Windows spell checker, file encodings (UTF-8,
+UTF-16, Windows-1252, BOM), sidebar New File / Rename / Delete (to the Recycle Bin),
+multiple windows, and hot exit:
 closing with unsaved changes keeps them for the next launch, and the session is also saved
 every 10 seconds so a crash loses little (`"hot_exit": false` turns that off).
 
@@ -28,6 +33,7 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | --- | --- |
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open / Save / Save As |
 | Ctrl+N / Ctrl+W / Ctrl+Shift+T | New / close / reopen closed tab |
+| Ctrl+Shift+N / Ctrl+Shift+W | New / close window |
 | Ctrl+Tab, Ctrl+PageUp/PageDown | Switch tabs |
 | Ctrl+P | Goto Anything (`:` line, `@` symbol) |
 | Ctrl+Shift+P | Command palette |
@@ -69,6 +75,10 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+Q / Ctrl+Shift+Q | Record / play macro |
 | Alt+Q | Wrap paragraph at 80 columns |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in / out / reset |
+| Tab / Shift+Tab | Expand snippet; next / previous field |
+| Ctrl+. / Ctrl+, / Ctrl+K Ctrl+Z | Next / previous change, revert change |
+| F6 / Ctrl+F6 / Ctrl+Shift+F6 | Spell check / next misspelling / suggestions |
+| F11 / Shift+F11 | Full screen / distraction free |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / Cut / Paste (whole line when nothing is selected) |
 | Home | First non-blank, then column 0 |
