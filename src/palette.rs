@@ -1,6 +1,3 @@
-// used by the palette UI (next step)
-#![allow(dead_code)]
-
 use crate::fuzzy;
 
 /// Fuzzy-filtered list with a selection, shared by the command palette and Goto Anything.
@@ -71,8 +68,27 @@ impl Picker {
     }
 }
 
+/// "editor::SaveAs" -> "Save As", for listing actions in the command palette.
+pub fn humanize(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.rsplit("::").next().unwrap_or(name).chars() {
+        if c.is_uppercase() && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_humanize_action_names() {
+        assert_eq!(super::humanize("editor::SaveAs"), "Save As");
+        assert_eq!(super::humanize("Undo"), "Undo");
+        assert_eq!(super::humanize("a::b::AddCursorAbove"), "Add Cursor Above");
+    }
+
     use super::*;
 
     fn items(v: &[&str]) -> Vec<String> {

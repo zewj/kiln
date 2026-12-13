@@ -1,6 +1,3 @@
-// used by the palette UI (next step)
-#![allow(dead_code)]
-
 use std::path::Path;
 use walkdir::WalkDir;
 

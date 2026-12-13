@@ -1,6 +1,3 @@
-// Used by the upcoming command palette; nothing calls it yet.
-#![allow(dead_code)]
-
 use std::cmp::Reverse;
 
 // Per-hit weights ordered by priority; the length penalty (1 per char) is the weakest term.
