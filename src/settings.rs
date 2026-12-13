@@ -80,6 +80,10 @@ pub struct Settings {
     pub gutter: bool,
     /// Caret width in pixels beyond 1.
     pub caret_extra_width: f32,
+    /// Copy and cut with only carets take their whole lines; off, they do nothing.
+    pub copy_with_empty_selection: bool,
+    /// The file's full path in the title bar, not just its name.
+    pub show_full_path: bool,
     /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
     /// Backspace between an empty pair deletes both.
     pub auto_match_enabled: bool,
@@ -192,6 +196,8 @@ impl Default for Settings {
             line_numbers: true,
             gutter: true,
             caret_extra_width: 1.,
+            copy_with_empty_selection: true,
+            show_full_path: false,
             auto_match_enabled: true,
             scroll_past_end: true,
             line_padding_top: 0.,
@@ -436,6 +442,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // The git branch in the status bar, and modified, new, staged and ignored files marked in
     // the sidebar. false: git is never run.
     "show_git_status": true,
+    // The file's full path in the title bar. false: just its name.
+    "show_full_path": false,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
@@ -452,6 +460,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "ensure_newline_at_eof_on_save": false,
     // Save a file when its tab or the window loses focus. Untitled and deleted files are skipped.
     "save_on_focus_lost": false,
+    // Copy and cut with nothing selected take the caret's whole line. false: they do nothing.
+    "copy_with_empty_selection": true,
     // Typing a bracket or quote adds its closer, typing the closer steps over it, and Backspace
     // between an empty pair deletes both.
     "auto_match_enabled": true,

@@ -3214,10 +3214,13 @@ impl Render for Workspace {
             Some(n) if !n.is_empty() => format!(" ({n})"),
             _ => String::new(),
         };
+        let name = match ed.path() {
+            Some(p) if crate::settings::get(cx).show_full_path => p.display().to_string(),
+            _ => ed.file_name(),
+        };
         let title = format!(
-            "{}{}{project} \u{2014} kiln",
+            "{}{name}{project} \u{2014} kiln",
             if ed.is_dirty() { "\u{25CF} " } else { "" },
-            ed.file_name()
         );
         if title != self.title {
             window.set_window_title(&title);

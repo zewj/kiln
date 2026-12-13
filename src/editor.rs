@@ -2175,13 +2175,25 @@ impl Editor {
         cx.notify();
     }
 
+    /// `copy_with_empty_selection` off and nothing selected: copy and cut do nothing.
+    fn copy_skipped(&self, cx: &App) -> bool {
+        !crate::settings::get(cx).copy_with_empty_selection
+            && self.buffer.selections().iter().all(|s| s.is_empty())
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_skipped(cx) {
+            return;
+        }
         let text = self.buffer.copy_text();
         crate::commands2::remember_clip(&text, cx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_skipped(cx) {
+            return;
+        }
         let mut text = String::new();
         self.act(cx, |b| text = b.cut());
         crate::commands2::remember_clip(&text, cx);
