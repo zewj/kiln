@@ -838,6 +838,21 @@ impl Buffer {
         }
     }
 
+    /// `replace_keeping_selections`, also carrying `ranges` (char offsets, such as an IME
+    /// composition) through the edits: text inserted at either end stays outside them.
+    pub fn replace_keeping_ranges(
+        &mut self,
+        edits: Vec<(Range<usize>, String)>,
+        ranges: &mut [Range<usize>],
+    ) {
+        let sh = Shift::new(&edits);
+        for r in ranges.iter_mut() {
+            let start = sh.at(r.start, true);
+            *r = start..sh.at(r.end, false).max(start);
+        }
+        self.replace_keeping_selections(edits);
+    }
+
     /// `replace_many` (one undo step), with every selection carried through the edits instead
     /// of collapsing to one caret. `edits` must be ascending and disjoint.
     pub fn replace_keeping_selections(&mut self, edits: Vec<(Range<usize>, String)>) {
@@ -1644,35 +1659,31 @@ impl Buffer {
         self.prefs.words.is_word(c)
     }
 
-    fn word_left_of(&self, mut i: usize) -> usize {
-        while i > 0 && self.char_at(i - 1).is_whitespace() {
-            i -= 1;
+    /// Chars a word move from `i` passes: white space, then a run of one class.
+    fn word_run(&self, chars: ropey::iter::Chars<'_>) -> usize {
+        let mut it = chars.peekable();
+        let mut n = 0;
+        while it.next_if(|c| c.is_whitespace()).is_some() {
+            n += 1;
         }
-        if i > 0 {
-            let w = self.is_word(self.char_at(i - 1));
-            while i > 0
-                && !self.char_at(i - 1).is_whitespace()
-                && self.is_word(self.char_at(i - 1)) == w
+        if let Some(&c) = it.peek() {
+            let w = self.is_word(c);
+            while it
+                .next_if(|&c| !c.is_whitespace() && self.is_word(c) == w)
+                .is_some()
             {
-                i -= 1;
+                n += 1;
             }
         }
-        i
+        n
     }
 
-    fn word_right_of(&self, mut i: usize) -> usize {
-        let len = self.len_chars();
-        while i < len && self.char_at(i).is_whitespace() {
-            i += 1;
-        }
-        if i < len {
-            let w = self.is_word(self.char_at(i));
-            while i < len && !self.char_at(i).is_whitespace() && self.is_word(self.char_at(i)) == w
-            {
-                i += 1;
-            }
-        }
-        i
+    fn word_left_of(&self, i: usize) -> usize {
+        i - self.word_run(self.rope.chars_at(i).reversed())
+    }
+
+    fn word_right_of(&self, i: usize) -> usize {
+        i + self.word_run(self.rope.chars_at(i))
     }
 
     pub fn word_left(&mut self, extend: bool) {
@@ -1695,15 +1706,10 @@ impl Buffer {
             return 0..0;
         };
         let w = self.is_word(self.char_at(probe));
-        let same = |c: char| self.is_word(c) == w && (w || !c.is_whitespace()) && c != '\n';
-        let mut s = probe;
-        while s > 0 && same(self.char_at(s - 1)) {
-            s -= 1;
-        }
-        let mut e = probe;
-        while e < len && same(self.char_at(e)) {
-            e += 1;
-        }
+        let same = |c: &char| self.is_word(*c) == w && (w || !c.is_whitespace()) && *c != '\n';
+        let chars = || self.rope.chars_at(probe);
+        let s = probe - chars().reversed().take_while(same).count();
+        let e = probe + chars().take_while(same).count();
         s..e.max(s)
     }
 
@@ -4689,5 +4695,32 @@ mod review5 {
         b.set_selection(Selection::caret(1));
         b.backspace();
         assert_eq!(b.text(), ")", "Backspace deletes only the opener");
+    }
+}
+
+#[cfg(test)]
+mod review10 {
+    use super::*;
+
+    /// save_on_focus_lost mid IME composition: `save_on_blur` runs `tidy_for_save`
+    /// (trim_trailing_white_space_on_save) straight on the buffer, not through `act`, so the
+    /// editor's `marked` range (char offsets) is not cleared or shifted. The IME's next
+    /// update then replaces `marked` at its old offsets. Here the composition is "に" at 5..6
+    /// after a line whose 3 trailing spaces get trimmed: 5..6 is now past the end, and the
+    /// replace panics inside ropey (the editor's `input_range` does not clamp `marked`).
+    #[test]
+    fn a_save_trim_mid_composition_moves_the_marked_text() {
+        let mut b = Buffer::from_str("a   \nに");
+        let mut marked = 5..6;
+        assert_eq!(b.rope().slice(marked.clone()).to_string(), "に");
+        let edits = crate::settings::save_edits(&b.rope().to_string(), true, true);
+        b.replace_keeping_ranges(edits, std::slice::from_mut(&mut marked));
+        // The IME commits "日" over what it believes is its composition.
+        b.replace(marked, "日");
+        assert_eq!(
+            b.rope().to_string(),
+            "a\n日\n",
+            "composition replaced at stale offsets"
+        );
     }
 }

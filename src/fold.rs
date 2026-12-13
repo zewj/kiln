@@ -637,15 +637,28 @@ impl<'a> Folder<'a> {
 
     /// The region `line` heads, if any.
     pub fn region_at(&self, line: usize) -> Option<Region> {
+        self.region_within(line, usize::MAX)
+    }
+
+    /// `region_at`, with the bracket, block comment and section scans reading no further than
+    /// line `limit`: one closing later falls through to the next kind, as an unclosed one does.
+    /// A region ending before `limit` is found as `region_at` finds it.
+    pub fn region_within(&self, line: usize, limit: usize) -> Option<Region> {
+        self.region_from(line, limit, true)
+    }
+
+    /// `region_within`, skipping the bracket scan unless `brackets`.
+    fn region_from(&self, line: usize, limit: usize, brackets: bool) -> Option<Region> {
         let n = self.lines();
         if line >= n {
             return None;
         }
-        self.syntax_region(line)
+        self.syntax_region(line, limit, brackets)
             .or_else(|| region_at(line, n, |l| self.indent(l), |l| self.closer(l)))
     }
 
-    fn syntax_region(&self, line: usize) -> Option<Region> {
+    fn syntax_region(&self, line: usize, limit: usize, brackets: bool) -> Option<Region> {
+        let end = limit.saturating_add(1).min(self.lines());
         if !self.long(line) {
             let t = self.text(line);
             let mut st = St::Code;
@@ -657,11 +670,14 @@ impl<'a> Folder<'a> {
                     depth.saturating_sub(1)
                 }
             });
-            if open && let Some(r) = self.bracket_end(line, depth, st) {
+            if open
+                && brackets
+                && let Some(r) = self.bracket_end(line, depth, st, end)
+            {
                 return Some(r);
             }
             if matches!(st, St::Block(_))
-                && let Some(r) = self.block_end(line, st)
+                && let Some(r) = self.block_end(line, st, end)
             {
                 return Some(r);
             }
@@ -690,6 +706,10 @@ impl<'a> Folder<'a> {
                 break;
             }
             if !blank(s) {
+                // Text past `limit`: the section ends there or later.
+                if k > limit {
+                    return None;
+                }
                 last = k;
             }
         }
@@ -701,9 +721,10 @@ impl<'a> Folder<'a> {
     }
 
     /// The region from `start`, whose last code byte opens a bracket `depth` deep, to its close.
-    fn bracket_end(&self, start: usize, depth: usize, mut st: St) -> Option<Region> {
+    /// Lines from `end` on are not read.
+    fn bracket_end(&self, start: usize, depth: usize, mut st: St, end: usize) -> Option<Region> {
         let mut d = depth;
-        for k in start + 1..self.lines() {
+        for k in start + 1..end {
             let mut hit = None;
             lex(
                 &self.syn,
@@ -728,8 +749,9 @@ impl<'a> Folder<'a> {
     }
 
     /// The region from `start`, which ends inside a block comment, to the line closing it.
-    fn block_end(&self, start: usize, mut st: St) -> Option<Region> {
-        for k in start + 1..self.lines() {
+    /// Lines from `end` on are not read.
+    fn block_end(&self, start: usize, mut st: St, end: usize) -> Option<Region> {
+        for k in start + 1..end {
             let t = self.text(k);
             lex(&self.syn, t.as_bytes(), &mut st, |_, _| {});
             if !matches!(st, St::Block(_)) {
@@ -812,12 +834,35 @@ impl<'a> Folder<'a> {
                 _ => block = None,
             }
         }
-        let bracket = stack.iter().rev().flatten().copied();
-        heads.extend(
-            bracket
-                .filter(|&h| self.region_at(h).is_some_and(|r| holds(&r)))
-                .take(1),
-        );
+        // Whether the bracket at `stack[i]` closes: lexing on from `line` as `bracket_end`
+        // would from its header, in one pass for all of them. An inner bracket closes before an
+        // outer one, so once one stays open to the end of the file, so do those around it.
+        let (mut k, mut depth) = (line, stack.len());
+        let mut low = depth;
+        let mut closes = |i: usize| {
+            while low > i && k < n {
+                lex(&self.syn, self.text(k).as_bytes(), &mut st, |o, _| {
+                    if o {
+                        depth += 1;
+                    } else {
+                        depth = depth.saturating_sub(1);
+                        low = low.min(depth);
+                    }
+                });
+                k += 1;
+            }
+            low <= i
+        };
+        let bracket = (stack.iter().enumerate().rev())
+            .filter_map(|(i, h)| Some((i, (*h)?)))
+            .find_map(|(i, h)| {
+                let r = match closes(i) {
+                    true => self.region_at(h),
+                    false => self.region_from(h, usize::MAX, false),
+                };
+                r.filter(holds).map(|r| r.start)
+            });
+        heads.extend(bracket);
         heads.extend(block);
         if self.comment_line(line) {
             let mut s = line;
@@ -1197,7 +1242,7 @@ impl FoldSet {
         first: usize,
         tail: usize,
         lines: usize,
-        region_at: impl Fn(usize) -> Option<Region>,
+        region_at: impl Fn(usize, usize) -> Option<Region>,
     ) -> Option<usize> {
         let last = |n: usize| n.saturating_sub(tail + 1).max(first);
         let part = (first, last(self.lines), last(lines));
@@ -1207,13 +1252,14 @@ impl FoldSet {
     /// Follow edits, oldest first, leaving a document `lines` long. Each edit is its parts
     /// `(first, last, new_last)`: lines `first..=last` became `first..=new_last`, ascending,
     /// numbered as before that edit. Untouched folds shift; a fold a part touches is kept only
-    /// if `region_at` its moved header gives a region ending where its end line went.
+    /// if `region_at` its moved header gives a region ending where its end line went; it is
+    /// also given the last such line, past which it need not look (see `region_within`).
     /// Returns the lowest header of a touched fold (hidden lines may change from there).
     pub fn map_edits(
         &mut self,
         edits: &[Vec<(usize, usize, usize)>],
         lines: usize,
-        region_at: impl Fn(usize) -> Option<Region>,
+        region_at: impl Fn(usize, usize) -> Option<Region>,
     ) -> Option<usize> {
         // Per fold: header, the lines its end may now be on, touched, closer.
         let mut v: Vec<(usize, usize, usize, bool, bool)> = (self.folds.iter())
@@ -1270,7 +1316,7 @@ impl FoldSet {
                     });
                 }
                 low = Some(low.map_or(start, |l| l.min(start)));
-                region_at(start).filter(|r| (lo..=hi).contains(&r.end))
+                region_at(start, hi).filter(|r| (lo..=hi).contains(&r.end))
             })
             .collect();
         self.lines = lines;
@@ -1462,26 +1508,26 @@ mod tests {
         let folds = [reg(2, 4, false), reg(10, 12, false), reg(20, 25, true)];
         // Two lines inserted inside line 15: folds above stay, below shift.
         let mut s = set(&folds, 30);
-        assert_eq!(s.map_edit(15, 14, 32, |_| None), None);
+        assert_eq!(s.map_edit(15, 14, 32, |_, _| None), None);
         assert_eq!(s.folds(), &[folds[0], folds[1], reg(22, 27, true)]);
         assert!(s.is_hidden(23) && !s.is_hidden(22));
         // Typing on header line 10 that keeps its region keeps the fold.
         let mut s = set(&folds, 30);
-        let low = s.map_edit(10, 19, 30, |l| (l == 10).then_some(reg(10, 12, false)));
+        let low = s.map_edit(10, 19, 30, |l, _| (l == 10).then_some(reg(10, 12, false)));
         assert_eq!(low, Some(10));
         assert_eq!(s.folds(), &folds);
         // A header edit that breaks the region drops the fold.
         let mut s = set(&folds, 30);
-        s.map_edit(10, 19, 30, |_| None);
+        s.map_edit(10, 19, 30, |_, _| None);
         assert_eq!(s.folds(), &[folds[0], folds[2]]);
         // A line added inside fold 20..25 (say by replace-all): the region grows by one.
         let mut s = set(&folds, 30);
-        let low = s.map_edit(22, 7, 31, |l| (l == 20).then_some(reg(20, 26, true)));
+        let low = s.map_edit(22, 7, 31, |l, _| (l == 20).then_some(reg(20, 26, true)));
         assert_eq!(low, Some(20));
         assert_eq!(s.folds(), &[folds[0], folds[1], reg(20, 26, true)]);
         // Deleting line 9 with its newline reaches the start of header line 10, which moves up.
         let mut s = set(&folds, 30);
-        s.map_edit(9, 19, 29, |l| (l == 9).then_some(reg(9, 11, false)));
+        s.map_edit(9, 19, 29, |l, _| (l == 9).then_some(reg(9, 11, false)));
         assert_eq!(s.folds(), &[folds[0], reg(9, 11, false), reg(19, 24, true)]);
     }
 }
@@ -1508,7 +1554,7 @@ mod review_tests {
     /// What `Editor::sync_edits` does with the buffer's edit tracking.
     fn sync(b: &mut Buffer, s: &mut FoldSet) {
         let edits = b.take_line_edits().unwrap();
-        s.map_edits(&edits, b.len_lines(), |l| region_of(b, l));
+        s.map_edits(&edits, b.len_lines(), |l, _| region_of(b, l));
     }
 
     fn folded(b: &Buffer, header: usize) -> FoldSet {
@@ -1797,6 +1843,23 @@ mod syntax_tests {
         }
     }
 
+    /// `region_within` finds every region ending before its limit as `region_at` does: what
+    /// `map_edits` relies on to keep a touched fold.
+    #[test]
+    fn region_within_agrees_with_region_at_below_the_limit() {
+        for &(ext, text) in FIXTURES {
+            let rope = ropey::Rope::from_str(text);
+            let f = fdr(ext, &rope);
+            let n = rope.len_lines();
+            for l in 0..n {
+                let Some(r) = f.region_at(l) else { continue };
+                for limit in r.end + 1..=n + 1 {
+                    assert_eq!(f.region_within(l, limit), Some(r), "{ext} {l} {limit}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn python_and_yaml_keep_indent_regions() {
         for &(ext, text) in &FIXTURES[4..6] {
@@ -1808,6 +1871,58 @@ mod syntax_tests {
             for l in 0..n {
                 if let Some(r) = region_at(l, n, ind, cl) {
                     assert_eq!(f.region_at(l), Some(r), "{ext} {l}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod review10 {
+    use super::*;
+
+    /// Fold (Ctrl+Shift+[) below many unclosed openers: `enclosing` tries `region_at` on each
+    /// open bracket head in its 2,000-line look-back, and each lexes to the end of the file.
+    /// 300 unclosed openers should cost about what one does, not ~300x.
+    #[test]
+    fn enclosing_below_unclosed_openers_is_not_quadratic() {
+        let time = |openers: usize| {
+            let text = "f(\n".repeat(openers) + &"x\n".repeat(5_000);
+            let rope = ropey::Rope::from_str(&text);
+            let f = Folder {
+                syn: syntax_for(Some("js")),
+                rope: &rope,
+                tab: 4,
+                max: 400,
+            };
+            let t = std::time::Instant::now();
+            std::hint::black_box(f.enclosing(openers + 5));
+            t.elapsed()
+        };
+        let (one, many) = (time(1), time(300));
+        assert!(many < one * 20, "1 opener {one:?}, 300 openers {many:?}");
+    }
+
+    /// Word moves and Ctrl+D with odd separator sets: none of them may panic or hang.
+    #[test]
+    fn odd_word_separators_do_not_panic() {
+        use crate::buffer::{Buffer, Selection, WordSeps};
+        let all: String = (0u8..128).map(char::from).collect();
+        for seps in ["", "é→日\u{1F600}", all.as_str(), "  \t\n"] {
+            for text in ["", "a", "é日 x\u{1F600}y\n\tfoo(bar)é", "((((", "\n\n"] {
+                let w = WordSeps::new(seps);
+                let _ = crate::buffer::word_hits(text, "foo", &w);
+                let _ = crate::completion::prefix_at(text, 3, &w);
+                let mut b = Buffer::from_str(text);
+                b.prefs.words = w;
+                for at in 0..=b.len_chars() {
+                    b.set_selection(Selection::caret(at));
+                    b.word_right(false);
+                    b.word_left(true);
+                    b.select_word_at(at);
+                    b.set_selection(Selection::caret(at));
+                    b.add_next_occurrence();
+                    b.add_next_occurrence();
                 }
             }
         }

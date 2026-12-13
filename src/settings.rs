@@ -684,7 +684,8 @@ fn parse_layers(
     // One key at a time, so a project value kiln can't use loses only that key.
     for (k, o) in overrides {
         // A project file must not pick a program kiln runs on its own (build systems only
-        // run on an explicit Ctrl+B, as in Sublime). `set_overrides` says so, once.
+        // run on an explicit Ctrl+B, as in Sublime), nor turn on auto-saving in every window.
+        // `set_overrides` says so, once.
         if PROJECT_REFUSED.iter().any(|(r, _)| r == k) {
             continue;
         }
@@ -710,9 +711,15 @@ fn parse_layers(
     ))
 }
 
-/// Settings a project may not set, and why: they name a program kiln starts by itself.
-const PROJECT_REFUSED: &[(&str, &str)] =
-    &[("lsp", "language servers come from your user settings")];
+/// Settings a project may not set, and why: they name a program kiln starts by itself, or
+/// would change every window (project overrides are app-wide) behind the user's back.
+const PROJECT_REFUSED: &[(&str, &str)] = &[
+    ("lsp", "language servers come from your user settings"),
+    (
+        "save_on_focus_lost",
+        "auto-saving is turned on in your user settings",
+    ),
+];
 
 /// A project's `settings`, keyed by setting name.
 pub type Overrides = serde_json::Map<String, serde_json::Value>;
@@ -804,10 +811,17 @@ pub fn load_syntaxes(dir: &Path, overrides: &Overrides) -> (Vec<(String, Setting
     (all, errs)
 }
 
+/// `c`, or `_` if a file name can't hold it.
+fn file_safe(c: char) -> char {
+    match c {
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        c => c,
+    }
+}
+
 /// The syntax file for syntax `name`: chars a file name can't hold become `_`.
 pub fn syntax_file(name: &str) -> String {
-    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
-    name.replace(bad, "_") + SYNTAX_EXT
+    name.chars().map(file_safe).collect::<String>() + SYNTAX_EXT
 }
 
 /// `name`'s entry in `all`, else `global`.
@@ -819,10 +833,10 @@ fn pick_syntax<'a>(
     if all.is_empty() {
         return global;
     }
-    let file = syntax_file(name);
-    let stem = &file[..file.len() - SYNTAX_EXT.len()];
+    // `syntax_file(name)`'s stem, compared without building it: this runs every frame.
+    let stem = || name.chars().map(|c| file_safe(c).to_ascii_lowercase());
     all.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(stem))
+        .find(|(n, _)| n.chars().map(|c| c.to_ascii_lowercase()).eq(stem()))
         .map_or(global, |(_, s)| s)
 }
 
@@ -1438,6 +1452,13 @@ mod tests {
             Some(vec!["calc.exe".to_string()]),
             "a project file set the language server command"
         );
+    }
+
+    #[test]
+    fn a_project_cannot_turn_on_save_on_focus_lost() {
+        let o = serde_json::json!({ "save_on_focus_lost": true, "tab_size": 3 });
+        let (s, _) = parse_with("", o.as_object().unwrap()).unwrap();
+        assert!(!s.save_on_focus_lost && s.tab_size == 3);
     }
 
     #[test]
