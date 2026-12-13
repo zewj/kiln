@@ -1302,6 +1302,7 @@ impl Editor {
 
     /// Right-click on a misspelled word: caret there, then its suggestions.
     fn on_right_click(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hover.dismiss();
         window.focus(&self.focus_handle, cx);
         let at = self.index_for_point(ev.position);
         if self.misspelling_at(at, cx).is_none() {
@@ -1913,7 +1914,8 @@ impl Editor {
         let l = self.layout.as_ref()?;
         let i = self.row_at(pos).1.filter(|_| pos.x >= l.text_origin.x)?;
         let d = &l.rows[i];
-        if d.line >= self.buffer.len_lines() {
+        // Left of the row's text (a wrapped row's indent) is no word either.
+        if d.line >= self.buffer.len_lines() || pos.x < d.x0 {
             return None;
         }
         // None past the row's end, unlike a click's closest index.
@@ -2583,9 +2585,9 @@ impl Render for Editor {
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .id("text-area")
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                     if !hovered {
-                        this.hover.left();
+                        crate::hover::left_text(this, window, cx);
                     }
                     if !hovered && this.gutter_hover {
                         this.gutter_hover = false;

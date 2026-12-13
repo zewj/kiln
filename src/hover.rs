@@ -5,8 +5,8 @@ use crate::findinfiles::{self, Generation, Hit};
 use crate::index::Entry;
 use crate::project::Roots;
 use gpui::{
-    App, AsyncApp, Bounds, Context, KeyBinding, MouseButton, Pixels, Point, Subscription,
-    WeakEntity, actions, anchored, deferred, div, point, prelude::*, px,
+    App, AsyncApp, Bounds, Context, Focusable, KeyBinding, MouseButton, Pixels, Point,
+    Subscription, WeakEntity, Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 use regex::Regex;
 use std::{
@@ -56,8 +56,14 @@ pub fn word_range(line: &str, col: usize) -> Option<Range<usize>> {
 
 /// Whole-word, case-sensitive matches of `word`.
 pub fn word_regex(word: &str) -> Regex {
-    // `\b` is Unicode-aware, as `word_range` is; '_' and digits are word chars.
-    Regex::new(&format!(r"\b{}\b", regex::escape(word))).expect("escaped literal")
+    // `\b` is Unicode-aware, as `word_range` is; '_' and digits are word chars. Only a word-char
+    // edge gets one, so a selection like `foo()` still matches.
+    let edge = |c: Option<char>| match c {
+        Some(c) if c.is_alphanumeric() || c == '_' => r"\b",
+        _ => "",
+    };
+    let (start, end) = (edge(word.chars().next()), edge(word.chars().last()));
+    Regex::new(&format!("{start}{}{end}", regex::escape(word))).expect("escaped literal")
 }
 
 /// Whole-word references to `word` under `roots`, at most `MAX_REFS`, and whether more were cut;
@@ -100,6 +106,8 @@ pub struct Hover {
     waiting: bool,
     pub lookup: Option<Lookup>,
     shown: Option<Shown>,
+    /// The mouse is over the popup.
+    over: bool,
     /// Hides the popup on any keystroke; taken on the first popup.
     keys: Option<Subscription>,
 }
@@ -116,6 +124,7 @@ impl Hover {
     pub fn dismiss(&mut self) -> bool {
         self.generation += 1;
         self.at = None;
+        self.over = false;
         self.shown.take().is_some()
     }
 
@@ -124,6 +133,23 @@ impl Hover {
         self.generation += 1;
         self.at = None;
     }
+}
+
+/// The mouse left the text area: keep the popup only if it went onto the popup (or the word).
+/// Deferred, so the popup's own hover event has landed first.
+pub fn left_text(ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+    ed.hover.left();
+    if ed.hover.shown.is_none() {
+        return;
+    }
+    cx.defer_in(window, |ed, window, cx| {
+        let pos = window.mouse_position();
+        let h = &mut ed.hover;
+        if !h.over && h.shown.as_ref().is_some_and(|s| !s.word.contains(&pos)) {
+            h.dismiss();
+            cx.notify();
+        }
+    });
 }
 
 /// The mouse moved over the text area: hide a popup it moved off, and (re)start the rest timer.
@@ -222,7 +248,15 @@ pub fn popup(ed: &Editor, cx: &mut Context<Editor>) -> Option<impl IntoElement +
                 cx.listener(move |ed, _, window, cx| {
                     ed.hover.dismiss();
                     cx.notify();
-                    window.dispatch_action(Box::new(OpenDefinition(pick.clone())), cx);
+                    // The hovered pane first, so the jump starts there and opens in it; two frames
+                    // on, as Ctrl+Alt+click does, once the workspace has seen the focus.
+                    window.focus(&ed.focus_handle(cx), cx);
+                    let pick = pick.clone();
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |window, cx| {
+                            window.dispatch_action(Box::new(OpenDefinition(pick)), cx)
+                        })
+                    });
                 }),
             )
             .child(def_label(e))
@@ -247,6 +281,7 @@ pub fn popup(ed: &Editor, cx: &mut Context<Editor>) -> Option<impl IntoElement +
         .text_color(ui(|u| u.fg))
         // Off the popup and not back on the word: gone.
         .on_hover(cx.listener(|ed, hovered: &bool, window, cx| {
+            ed.hover.over = *hovered;
             let pos = window.mouse_position();
             let off = |s: &Shown| !s.word.contains(&pos);
             if !hovered && ed.hover.shown.as_ref().is_some_and(off) {
@@ -255,6 +290,10 @@ pub fn popup(ed: &Editor, cx: &mut Context<Editor>) -> Option<impl IntoElement +
             }
         }))
         .on_scroll(cx.listener(|ed, _, _, cx| {
+            ed.hover.dismiss();
+            cx.notify();
+        }))
+        .on_mouse_down_out(cx.listener(|ed, _, _, cx| {
             ed.hover.dismiss();
             cx.notify();
         }))
@@ -309,6 +348,15 @@ mod tests {
         }
         // Regex characters in the word are literal.
         assert!(!word_regex("a.b").is_match("axb"));
+    }
+
+    #[test]
+    fn word_regex_bounds_only_word_char_edges() {
+        // A selection that starts or ends in punctuation still matches.
+        assert!(word_regex("foo()").is_match("x = foo();"));
+        assert!(!word_regex("foo()").is_match("x = xfoo();"));
+        assert!(word_regex("-x").is_match("a -x b"));
+        assert!(!word_regex("-x").is_match("a -xy"));
     }
 
     #[test]
