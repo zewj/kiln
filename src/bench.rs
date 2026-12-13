@@ -353,6 +353,13 @@ fn bench_find() {
             d
         });
         println!("    {n} matches");
+        // Same ranges as converting each match through the rope.
+        let text = b.rope().to_string();
+        let want: Vec<_> = re
+            .find_iter(&text)
+            .map(|m| b.rope().byte_to_char(m.start())..b.rope().byte_to_char(m.end()))
+            .collect();
+        assert_eq!(search::find_all(b.rope(), &re, 100_000), want);
     }
     let re = search::compile(&search::Query {
         text: r"fn \w+".into(),
