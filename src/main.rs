@@ -7,6 +7,7 @@ mod files;
 mod fuzzy;
 mod highlight;
 mod palette;
+mod panes;
 mod scroll;
 mod tabs;
 mod tree;
