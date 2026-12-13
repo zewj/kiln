@@ -48,8 +48,11 @@ pub struct Vars {
 }
 
 impl Vars {
+    /// Relative paths (e.g. a file named on the command line) are made absolute first.
     pub fn new(file: &Path, folder: &Path) -> Self {
         let s = |p: Option<&std::ffi::OsStr>| p.map(|p| p.to_string_lossy().into_owned());
+        let file = &absolute(file);
+        let folder = &absolute(folder);
         Self {
             file: file.display().to_string(),
             file_path: file
@@ -61,6 +64,11 @@ impl Vars {
             folder: folder.display().to_string(),
         }
     }
+}
+
+/// `p` made absolute against the current folder, or as it is if that fails.
+pub fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// `s` with `$name` and `${name}` replaced; unknown variables are left as they are.
@@ -484,10 +492,10 @@ fn kill_tree(pid: u32) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Off the UI thread: taskkill takes a moment.
-    std::thread::spawn(move || {
-        let _ = cmd.status();
-    });
+    // Started here, so it runs even if kiln is quitting; waited for off the UI thread.
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// The panel's last line: "[Finished in 1.2s]", plus the exit code if it is not 0.
@@ -545,7 +553,13 @@ pub struct BuildPanel {
 impl EventEmitter<BuildEvent> for BuildPanel {}
 
 impl BuildPanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        // Don't leave a build running after kiln quits.
+        cx.on_app_quit(|this: &mut Self, _| {
+            this.job = None;
+            async {}
+        })
+        .detach();
         Self {
             out: Output::new(KEEP),
             job: None,
@@ -566,7 +580,8 @@ impl BuildPanel {
             .iter()
             .map(|s| s.iter().map(|a| expand(a, vars)).collect())
             .collect();
-        let cwd = PathBuf::from(expand(&system.working_dir, vars));
+        // A relative working_dir is taken from the file's folder.
+        let cwd = Path::new(&vars.file_path).join(expand(&system.working_dir, vars));
         let (job, rx) = start(steps, cwd);
         self.job = Some(job);
         let generation = self.generation;
@@ -595,7 +610,8 @@ impl BuildPanel {
             return false;
         }
         let (mut changed, mut more) = (false, true);
-        loop {
+        // A bounded batch per tick, so a flood can't hold up the UI thread.
+        for _ in 0..KEEP {
             match rx.try_recv() {
                 Ok(Msg::Line(l)) => self.out.push(l),
                 Ok(Msg::Done(code, t)) => {
@@ -608,6 +624,7 @@ impl BuildPanel {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.job = None;
                     more = false;
                     break;
                 }
@@ -955,6 +972,36 @@ mod tests {
         let (lines, code) = collect(rx);
         assert!(lines[0].contains("kiln-no-such-program"), "{lines:?}");
         assert_eq!(code, None);
+    }
+
+    #[test]
+    fn vars_make_a_relative_file_absolute() {
+        let v = Vars::new(Path::new("a.py"), Path::new("."));
+        assert!(Path::new(&v.file).is_absolute(), "{}", v.file);
+        assert!(!v.file_path.is_empty());
+        assert_eq!(v.file_name, "a.py");
+    }
+
+    #[test]
+    fn cancel_kills_the_whole_process_tree() {
+        // The shell's child keeps the pipe open: output only ends if the whole tree dies.
+        let sleeper = if cfg!(windows) {
+            "echo go&& ping -n 30 127.0.0.1 >NUL"
+        } else {
+            "echo go; sleep 30"
+        };
+        let (job, rx) = start(vec![shell(sleeper)], std::env::temp_dir());
+        let first = rx.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(first, Ok(Msg::Line(_))));
+        job.cancel();
+        let t0 = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Msg::Done(..)) | Err(_) => break,
+                Ok(Msg::Line(_)) => {}
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
     }
 
     #[test]

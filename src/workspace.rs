@@ -267,7 +267,7 @@ impl Workspace {
             }
         })
         .detach();
-        let build = cx.new(|_| BuildPanel::new());
+        let build = cx.new(BuildPanel::new);
         cx.subscribe_in(
             &build,
             window,
@@ -1985,7 +1985,7 @@ impl Workspace {
                     return this.set_status("Not built: the file could not be saved".into(), cx);
                 }
             }
-            let Some(path) = ed.read(cx).path().map(Path::to_path_buf) else {
+            let Some(path) = ed.read(cx).path().map(crate::build::absolute) else {
                 return;
             };
             let user = &crate::settings::get(cx).build_systems;
