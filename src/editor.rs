@@ -164,6 +164,7 @@ struct Layout {
     first_line: usize,
     lines: Vec<ShapedLine>,
     viewport_lines: usize,
+    bounds: Bounds<Pixels>,
 }
 
 pub struct Editor {
@@ -293,7 +294,13 @@ impl Editor {
         if self.selecting {
             let at = self.index_for_point(ev.position);
             self.buffer.move_to(at, true);
-            self.autoscroll = true;
+            // Inside the text area the caret is under the pointer, so only scroll when
+            // dragging past an edge; this lets a wheel glide finish during a drag.
+            let inside = self
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.bounds.contains(&ev.position));
+            self.autoscroll = !inside;
             cx.notify();
         }
     }
@@ -765,6 +772,18 @@ struct Prepaint {
     caret: Option<gpui::PaintQuad>,
 }
 
+/// Scroll position that brings a caret line at `caret_y` into a view starting at `top`,
+/// or None if it is already visible.
+fn caret_fit(caret_y: f32, lh: f32, top: f32, height: f32) -> Option<f32> {
+    if caret_y < top {
+        Some(caret_y)
+    } else if caret_y + lh > top + height {
+        Some(caret_y + lh - height)
+    } else {
+        None
+    }
+}
+
 /// One frame of eased scrolling from `cur` toward `target`; `dt` in seconds.
 fn scroll_step(cur: f32, target: f32, dt: f32) -> f32 {
     const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
@@ -855,16 +874,12 @@ impl Element for TextArea {
             }
             if ed.autoscroll {
                 ed.autoscroll = false;
-                let caret_y = lh * ed.buffer.line_of(ed.buffer.sel.head) as f32;
-                let fit = if caret_y < ed.scroll_y {
-                    Some(caret_y)
-                } else if caret_y + lh > ed.scroll_y + bounds.size.height {
-                    Some(caret_y + lh - bounds.size.height)
-                } else {
-                    None // caret visible: let any wheel glide finish
-                };
-                if let Some(y) = fit {
-                    ed.scroll_y = y; // caret moves scroll instantly
+                // Judge against where a wheel glide will end, so it can't carry the caret away.
+                let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * (lh / px(1.));
+                let dest = ed.scroll_target.unwrap_or(ed.scroll_y) / px(1.);
+                if let Some(y) = caret_fit(caret_y, lh / px(1.), dest, bounds.size.height / px(1.))
+                {
+                    ed.scroll_y = px(y); // caret moves scroll instantly
                     ed.scroll_target = None;
                 }
             }
@@ -995,6 +1010,7 @@ impl Element for TextArea {
                 first_line: first,
                 lines: shaped_lines,
                 viewport_lines,
+                bounds,
             });
         });
         out
@@ -1041,6 +1057,13 @@ mod tests {
         let y = scroll_step(0., 100., 0.016);
         assert!(y > 0. && y < 100.);
         assert!(scroll_step(100., 0., 0.016) < 100.);
+    }
+
+    #[test]
+    fn test_caret_fit_only_moves_when_caret_hidden() {
+        assert_eq!(caret_fit(100., 20., 50., 200.), None);
+        assert_eq!(caret_fit(30., 20., 50., 200.), Some(30.));
+        assert_eq!(caret_fit(300., 20., 50., 200.), Some(120.));
     }
 
     #[test]
