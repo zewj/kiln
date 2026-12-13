@@ -85,8 +85,9 @@ fn fit(caret_y: f32, lh: f32, top: f32, height: f32) -> Option<f32> {
 fn step(cur: f32, target: f32, dt: f32) -> f32 {
     const TAU: f32 = 0.06; // seconds to cover ~63% of the remaining distance
     let next = target - (target - cur) * (-dt / TAU).exp();
-    // Also snap when f32 rounding stops progress (y past ~2^21 px).
-    if (target - next).abs() < 0.5 || next == cur {
+    // Also snap when f32 rounding stops progress (y past ~2^21 px); a near-zero dt is just
+    // a same-frame tick, not a stall.
+    if (target - next).abs() < 0.5 || (next == cur && dt > 0.001) {
         target
     } else {
         next
@@ -250,5 +251,19 @@ mod tests {
             "glide was dropped: ended at {}",
             s.y
         );
+    }
+
+    #[test]
+    fn test_same_frame_tick_far_down_keeps_easing() {
+        // A tick microseconds after the notch must not snap straight to the target.
+        let max = 8_000_000.;
+        let mut s = Scroll {
+            y: 600_000.,
+            ..Default::default()
+        };
+        s.wheel(-60., max, 10.);
+        s.tick(10.000_005, max);
+        assert!(s.y < 600_060., "snapped without easing");
+        assert!(s.target.is_some());
     }
 }
