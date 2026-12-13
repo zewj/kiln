@@ -1,5 +1,4 @@
 // Tab expansion for drawing: maps original char columns to bytes of the drawn text.
-#![allow(dead_code)] // used by editor drawing (next step)
 
 pub const TAB_WIDTH: usize = 4;
 

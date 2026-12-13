@@ -1,6 +1,7 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
 use crate::buffer::{Buffer, Selection};
+use crate::display::{DisplayLine, expand};
 use crate::highlight::{Highlighter, Span, THEME};
 use crate::scroll::{Reveal, Scroll};
 use gpui::{
@@ -163,7 +164,7 @@ struct Layout {
     text_origin: Point<Pixels>,
     line_height: Pixels,
     first_line: usize,
-    lines: Vec<ShapedLine>,
+    lines: Vec<(ShapedLine, DisplayLine)>,
     viewport_lines: usize,
 }
 
@@ -179,20 +180,6 @@ pub struct Editor {
     title: String,
     highlighter: Highlighter,
     epoch: std::time::Instant,
-}
-
-/// Byte offset of char `c` in `s`.
-fn byte_of(s: &str, c: usize) -> usize {
-    s.char_indices().nth(c).map_or(s.len(), |(b, _)| b)
-}
-
-/// Text as drawn: tabs become one space so char/byte offsets stay aligned.
-fn display(s: String) -> SharedString {
-    if s.contains('\t') {
-        s.replace('\t', " ").into()
-    } else {
-        s.into()
-    }
 }
 
 impl Editor {
@@ -259,11 +246,11 @@ impl Editor {
             return self.buffer.len_chars();
         }
         let start = self.buffer.line_start(row);
-        let Some(shaped) = l.lines.get(row - l.first_line) else {
+        let Some((shaped, dl)) = l.lines.get(row - l.first_line) else {
             return start;
         };
         let byte = shaped.closest_index_for_x(pos.x - l.text_origin.x);
-        start + shaped.text[..byte].chars().count()
+        start + dl.char_for_byte(byte)
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -705,9 +692,9 @@ impl EntityInputHandler for Editor {
         let l = self.layout.as_ref()?;
         let at = self.buffer.utf16_to_char(range_utf16.start);
         let line = self.buffer.line_of(at);
-        let shaped = l.lines.get(line.checked_sub(l.first_line)?)?;
+        let (shaped, dl) = l.lines.get(line.checked_sub(l.first_line)?)?;
         let col = at - self.buffer.line_start(line);
-        let x = l.text_origin.x + shaped.x_for_index(byte_of(&shaped.text, col));
+        let x = l.text_origin.x + shaped.x_for_index(dl.byte_for_char(col));
         let y = l.text_origin.y + l.line_height * (line - l.first_line) as f32;
         Some(Bounds::new(point(x, y), size(px(2.), l.line_height)))
     }
@@ -874,11 +861,12 @@ impl Element for TextArea {
 
         for (row, line) in (first..last).enumerate() {
             let y = offset_y + lh * row as f32;
-            let text = display(b.line_prefix(line, MAX_DRAW_CHARS));
+            let dl = expand(&b.line_prefix(line, MAX_DRAW_CHARS));
+            let text: SharedString = dl.text.clone().into();
             let shaped = ts.shape_line(
                 text.clone(),
                 font_size,
-                &runs_for(&spans[row], text.len(), window),
+                &runs_for(&dl.spans(&spans[row]), text.len(), window),
                 None,
             );
 
@@ -910,8 +898,8 @@ impl Element for TextArea {
             if !sel.is_empty() && sel.start <= le && sel.end >= ls {
                 let s = sel.start.max(ls) - ls;
                 let e = sel.end.min(le) - ls;
-                let x0 = shaped.x_for_index(byte_of(&text, s));
-                let mut x1 = shaped.x_for_index(byte_of(&text, e));
+                let x0 = shaped.x_for_index(dl.byte_for_char(s));
+                let mut x1 = shaped.x_for_index(dl.byte_for_char(e));
                 if sel.end > le {
                     x1 += space_w; // show the selected newline
                 }
@@ -925,7 +913,7 @@ impl Element for TextArea {
 
             if focused && line == cur_line {
                 let col = b.sel.head - ls;
-                let x = shaped.x_for_index(byte_of(&text, col));
+                let x = shaped.x_for_index(dl.byte_for_char(col));
                 out.caret = Some(fill(
                     Bounds::new(point(text_x + x, y), size(px(2.), lh)),
                     themed(|s| s.caret, CARET),
@@ -937,8 +925,8 @@ impl Element for TextArea {
                 && m.start <= le
                 && m.end >= ls
             {
-                let x0 = shaped.x_for_index(byte_of(&text, m.start.max(ls) - ls));
-                let x1 = shaped.x_for_index(byte_of(&text, m.end.min(le) - ls));
+                let x0 = shaped.x_for_index(dl.byte_for_char(m.start.max(ls) - ls));
+                let x1 = shaped.x_for_index(dl.byte_for_char(m.end.min(le) - ls));
                 out.quads.push(fill(
                     Bounds::from_corners(
                         point(text_x + x0, y + lh - px(2.)),
@@ -949,7 +937,7 @@ impl Element for TextArea {
             }
 
             out.lines.push((point(text_x, y), shaped.clone()));
-            shaped_lines.push(shaped);
+            shaped_lines.push((shaped, dl));
         }
 
         self.editor.update(cx, |ed, _| {
