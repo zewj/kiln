@@ -3501,6 +3501,11 @@ pub(crate) struct FrameSim {
     scroll_x: f32,
     /// The last frame left lines to highlight: the real one asks for another frame.
     pub pending: bool,
+    /// LSP diagnostics, mini_diff hunks, spell check and rulers, as the real frame draws them.
+    pub diags: Vec<crate::lsp::Diag>,
+    pub hunks: Arc<Vec<Hunk>>,
+    pub spell: bool,
+    pub rulers: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -3519,6 +3524,10 @@ impl FrameSim {
             reveal: false,
             scroll_x: 0.,
             pending: false,
+            diags: vec![],
+            hunks: Arc::default(),
+            spell: false,
+            rulers: vec![],
         }
     }
 
@@ -3548,6 +3557,9 @@ impl FrameSim {
         // render()
         let (line, col) = self.buffer.cursor_pos();
         black_box((self.buffer.selections().len(), line, col));
+        // The status bar's diagnostic at the caret (`lsp::caret_message`).
+        let b = &self.buffer;
+        black_box(crate::lsp::diag_at(&self.diags, b.rope(), b.sel.head));
         // minimap()
         sync_edits(
             &mut self.buffer,
@@ -3658,7 +3670,28 @@ impl FrameSim {
                 }
             })
             .collect();
+        let misspelled = if self.spell {
+            let ext = b.path.as_deref().and_then(|p| p.extension());
+            let mode = crate::spell::mode_for(
+                self.highlighter.syntax_name(),
+                ext.and_then(|e| e.to_str()),
+            );
+            crate::spell::marks(b.rope(), &shown, mode).0
+        } else {
+            vec![]
+        };
         // prepaint(), second half
+        black_box(self.rulers.iter().map(|&c| c as f32 * cw).sum::<f32>());
+        let hunks = self.hunks.clone();
+        let lsp_lines = (!self.diags.is_empty()).then(|| crate::lsp::LspLines::new(b.rope()));
+        let diag_marks: Vec<(Range<usize>, u32)> = (lsp_lines.iter())
+            .flat_map(|l| self.diags.iter().map(move |d| (l, d)))
+            .map(|(lsp_lines, d)| {
+                let r = d.range_in(lsp_lines);
+                let c = crate::lsp::severity_color(d.severity);
+                (r.start..r.end.max(r.start + 1), c)
+            })
+            .collect();
         let sels = b.selections();
         let pair: Vec<usize> = match sels.as_slice() {
             [s] if s.is_empty() => crate::brackets::matching(b.rope(), s.head)
@@ -3737,6 +3770,29 @@ impl FrameSim {
             }
             for &(_, col) in carets.iter().filter(|c| c.0 == line) {
                 black_box(dl.byte_for_char(col));
+            }
+            if r == 0 {
+                black_box(
+                    (self.diags.iter())
+                        .filter(|d| d.start.0 as usize == line)
+                        .map(|d| d.severity)
+                        .min(),
+                );
+            }
+            let span = folds.at(line).map_or(line + 1, |f| f.end + 1);
+            black_box(crate::diff::mark_for(&hunks, line..span));
+            let k = shown.binary_search(&line).unwrap_or(0);
+            for m in misspelled.get(k).into_iter().flatten() {
+                let (s, e) = ((ls + m.start).max(rs), (ls + m.end).min(re));
+                if s < e {
+                    black_box((dl.byte_for_char(s - ls), dl.byte_for_char(e - ls)));
+                }
+            }
+            for (m, _) in &diag_marks {
+                let (s, e) = (m.start.max(rs), m.end.min(re));
+                if s < e {
+                    black_box((dl.byte_for_char(s - ls), dl.byte_for_char(e - ls)));
+                }
             }
             black_box(folds.at(line));
         }
