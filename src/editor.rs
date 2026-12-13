@@ -2,6 +2,7 @@
 
 use crate::buffer::{Buffer, SavedSelections, Selection, word_hits};
 use crate::completion::{CompletionState, WordIndex, is_word_text, prefix_at, should_open};
+use crate::diff::{Hunk, Mark};
 use crate::display::{
     DisplayLine, RowMap, Wrap, char_at_col, cols, expand_cols, expand_row, guide_indents,
     leading_cols, wrap_str,
@@ -130,6 +131,9 @@ actions!(
         NextMisspelling,
         PrevMisspelling,
         SpellingSuggestions,
+        NextModification,
+        PrevModification,
+        RevertModification,
     ]
 );
 
@@ -239,6 +243,9 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("f6", ToggleSpellCheck, c),
         K::new("ctrl-f6", NextMisspelling, c),
         K::new("ctrl-shift-f6", SpellingSuggestions, c),
+        K::new("ctrl-.", NextModification, c),
+        K::new("ctrl-,", PrevModification, c),
+        K::new("ctrl-k ctrl-z", RevertModification, c),
     ]
 }
 
@@ -261,6 +268,12 @@ const GUIDE_LOOK: usize = 50;
 /// Leading chars read per line for indent guides.
 const GUIDE_SCAN: usize = 400;
 
+/// Quiet time after an edit before the gutter's change marks are recomputed.
+const DIFF_DELAY: Duration = Duration::from_millis(150);
+/// Gutter change marks: added, modified, deleted.
+const DIFF_ADDED: u32 = 0x98c379;
+const DIFF_MODIFIED: u32 = 0xe5a54b;
+const DIFF_DELETED: u32 = 0xe06c75;
 /// Quiet time after an edit before the completion word index is rebuilt.
 const INDEX_DELAY: Duration = Duration::from_millis(250);
 /// Chars before the caret read to find the word fragment being completed.
@@ -597,6 +610,14 @@ pub struct Editor {
     top: Option<(usize, f32)>,
     /// A top line from a session, to scroll to once a frame knows the layout.
     pending_top: Option<(usize, f32)>,
+    /// Incremental diff (diff.rs): the reference text and its line hashes, the mode it was
+    /// loaded for, the buffer's hunks against it, and the version they were started for.
+    diff_base: Option<(ropey::Rope, Arc<Vec<u64>>)>,
+    diff_mode: Option<crate::settings::MiniDiff>,
+    hunks: Arc<Vec<Hunk>>,
+    diff_version: u64,
+    diff_task: Option<Task<()>>,
+    base_task: Option<Task<()>>,
 }
 
 pub(crate) type PathTaken = Rc<dyn Fn(&Path, &App) -> bool>;
@@ -677,8 +698,15 @@ impl Editor {
             gutter_hover: false,
             top: None,
             pending_top: None,
+            diff_base: None,
+            diff_mode: None,
+            hunks: Arc::default(),
+            diff_version: 0,
+            diff_task: None,
+            base_task: None,
         };
         ed.index_words(false, cx);
+        ed.load_diff_base(cx);
         ed
     }
 
@@ -695,6 +723,84 @@ impl Editor {
                 .await;
             this.update(cx, |ed, _| ed.words = Arc::new(words)).ok();
         }));
+    }
+
+    // ---- Incremental diff (logic in diff.rs) ----
+
+    /// Load the reference text off the UI thread, then diff against it.
+    fn load_diff_base(&mut self, cx: &mut Context<Self>) {
+        let mode = crate::settings::get(cx).mini_diff;
+        self.diff_mode = Some(mode);
+        let path = self.buffer.path.clone();
+        // Untitled tabs have nothing to differ from.
+        let current = (!self.buffer.dirty && path.is_some()).then(|| self.buffer.rope().clone());
+        self.base_task = Some(cx.spawn(async move |this, cx| {
+            let base = cx
+                .background_spawn(async move { crate::diff::load_base(mode, path, current) })
+                .await;
+            this.update(cx, |ed, cx| {
+                ed.diff_base = base.map(|(r, h)| (r, Arc::new(h)));
+                ed.diff_hunks(false, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Recompute the hunks in the background, after `DIFF_DELAY` if `debounce`.
+    fn diff_hunks(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.diff_version = self.buffer.version();
+        let Some((_, base)) = self.diff_base.clone() else {
+            (self.hunks, self.diff_task) = (Arc::default(), None);
+            return cx.notify();
+        };
+        let rope = self.buffer.rope().clone();
+        self.diff_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(DIFF_DELAY).await;
+            }
+            let hunks = cx
+                .background_spawn(async move { crate::diff::buffer_hunks(&base, &rope) })
+                .await;
+            this.update(cx, |ed, cx| {
+                ed.hunks = Arc::new(hunks);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Hunks for the text as it is now, for the commands: the background result may be stale.
+    fn hunks_now(&self) -> Vec<Hunk> {
+        self.diff_base.as_ref().map_or(vec![], |(_, base)| {
+            crate::diff::buffer_hunks(base, self.buffer.rope())
+        })
+    }
+
+    /// Next/Prev Modification: caret to the start of the next (previous) change, wrapping.
+    fn goto_modification(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let line = self.buffer.line_of(self.buffer.sel.head);
+        match crate::diff::step(&self.hunks_now(), line, forward) {
+            Some(h) => {
+                let at = self
+                    .buffer
+                    .line_start(h.new.start.min(self.buffer.len_lines() - 1));
+                self.jump(cx, |b| b.set_selection(Selection::caret(at)));
+            }
+            None => self.set_status("No modifications".into(), cx),
+        }
+    }
+
+    /// Revert Modification: the change at the caret back to the reference text, one undo step.
+    fn revert_modification(&mut self, cx: &mut Context<Self>) {
+        let line = self.buffer.line_of(self.buffer.sel.head);
+        let hunks = self.hunks_now();
+        let edit = crate::diff::hunk_at(&hunks, line)
+            .zip(self.diff_base.as_ref())
+            .map(|(h, (base, _))| crate::diff::revert_edit(base, self.buffer.rope(), h));
+        match edit {
+            Some(e) => self.act(cx, |b| b.replace_many(vec![e])),
+            None => self.set_status("No modification at the caret".into(), cx),
+        }
     }
 
     /// Look up completions for the word fragment before a lone caret and open the popup
@@ -1153,6 +1259,7 @@ impl Editor {
         self.reset_highlighter();
         // The fresh buffer's version restarts, so version checks can't see the change.
         self.index_words(false, cx);
+        self.load_diff_base(cx);
         self.marked = None;
         self.status = Some(format!("Reloaded {}", self.file_name()).into());
         cx.notify();
@@ -1686,6 +1793,7 @@ impl Editor {
             });
         }
         if saved {
+            self.load_diff_base(cx);
             crate::plugin_glue::fire(self, crate::plugins::Event::Save, cx);
         }
         cx.notify();
@@ -1722,6 +1830,11 @@ impl Render for Editor {
         // Checked here rather than per edit path: every edit renders.
         if self.buffer.version() != self.words_version {
             self.index_words(true, cx);
+        }
+        if self.diff_mode != Some(crate::settings::get(cx).mini_diff) {
+            self.load_diff_base(cx);
+        } else if self.buffer.version() != self.diff_version {
+            self.diff_hunks(true, cx);
         }
         let (line, col) = self.buffer.cursor_pos();
         let recording = crate::commands2::is_recording(cx).then(|| "Recording macro".into());
@@ -1854,6 +1967,15 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &ToggleSpellCheck, _, cx| this.toggle_spell(cx)))
             .on_action(cx.listener(|this, _: &NextMisspelling, _, cx| this.spell_jump(true, cx)))
             .on_action(cx.listener(|this, _: &PrevMisspelling, _, cx| this.spell_jump(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &NextModification, _, cx| this.goto_modification(true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevModification, _, cx| this.goto_modification(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RevertModification, _, cx| this.revert_modification(cx)),
+            )
             .on_action(cx.listener(|this, a: &crate::spell::SpellReplace, _, cx| {
                 let r = a.start..a.end;
                 if r.end <= this.buffer.len_chars() && this.buffer.slice(r.clone()) == a.from {
@@ -2511,6 +2633,7 @@ impl Element for TextArea {
             )
         };
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
+        let hunks = ed.hunks.clone();
 
         let mut out = Prepaint {
             text_bounds: Bounds::from_corners(point(text_x, bounds.top()), bounds.bottom_right()),
@@ -2610,6 +2733,27 @@ impl Element for TextArea {
                     out.gutter
                         .push((point(fold_x + px(4.), y), shape(a.into(), gutter_fg)));
                 }
+            }
+
+            // Change marks at the gutter's right edge: a bar on every row of a changed line (on a
+            // fold header if any folded line changed), a wedge where lines were deleted above.
+            let span = folds.at(line).map_or(line + 1, |f| f.end + 1);
+            match crate::diff::mark_for(&hunks, line..span) {
+                Some(Mark::Deleted) if r == 0 => out.bg.extend((0..4).map(|i| {
+                    let h = px(8. - 2. * i as f32);
+                    let at = point(text_x - px(5. - i as f32), y - h / 2.);
+                    fill(Bounds::new(at, size(px(1.), h)), rgb(DIFF_DELETED))
+                })),
+                Some(m @ (Mark::Added | Mark::Modified)) => {
+                    let c = if m == Mark::Added {
+                        DIFF_ADDED
+                    } else {
+                        DIFF_MODIFIED
+                    };
+                    let at = point(text_x - px(4.), y);
+                    out.bg.push(fill(Bounds::new(at, size(px(3.), lh)), rgb(c)));
+                }
+                _ => {}
             }
 
             // Continuation rows keep the guides left of where their text starts.

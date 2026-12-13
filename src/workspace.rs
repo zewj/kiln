@@ -47,6 +47,7 @@ actions!(
         PickerBackspace,
         ToggleSidebar,
         NewFile,
+        ShowUnsavedChanges,
         CloseTab,
         CloseAllTabs,
         ReopenClosedTab,
@@ -694,6 +695,29 @@ impl Workspace {
                     .update(cx, |ed, cx| ed.set_status(msg, cx));
             }
         }
+    }
+
+    /// Show Unsaved Changes: a new tab with a unified diff of the file on disk to the buffer.
+    fn show_unsaved_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ed = self.active_editor().read(cx);
+        let Some(path) = ed.path().map(Path::to_path_buf) else {
+            return self.set_status("Not saved to a file yet".into(), cx);
+        };
+        let (name, new) = (ed.file_name(), ed.buffer().rope().to_string());
+        let old = match Buffer::open(&path) {
+            Ok(b) => b.rope().to_string(),
+            Err(e) => return self.set_status(format!("Can't read {name}: {e}"), cx),
+        };
+        let text = crate::diff::unified(&name, &old, &new);
+        if text.is_empty() {
+            return self.set_status("No unsaved changes".into(), cx);
+        }
+        let diff = cx.new(|cx| {
+            let mut ed = Editor::with_buffer(Buffer::from_str(&text), cx);
+            ed.set_syntax("Diff", cx);
+            ed
+        });
+        self.add(diff, window, cx);
     }
 
     /// Show `msg` in the active editor's status bar.
@@ -2168,6 +2192,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewFile, window, cx| {
                 let ed = cx.new(|cx| Editor::new(None, cx));
                 this.add(ed, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowUnsavedChanges, window, cx| {
+                this.show_unsaved_changes(window, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(i) = this.tabs().active() {

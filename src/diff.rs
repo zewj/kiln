@@ -1,8 +1,15 @@
 //! Line diff for the incremental diff (Sublime's mini_diff): which lines of the buffer differ
 //! from a reference text. Myers O(ND) on line hashes, after trimming the common ends.
 
+use crate::buffer::Buffer;
+use crate::highlight::MAX_FILE_CHARS;
+use crate::settings::MiniDiff;
 use ropey::Rope;
-use std::ops::Range;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 /// One changed region: `old` lines of the reference became `new` lines of the buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +144,7 @@ pub fn line_hashes(rope: &Rope) -> Vec<u64> {
 }
 
 /// `diff` of two texts by line, CRLF read as LF.
+#[cfg(test)]
 pub fn diff_text(old: &str, new: &str) -> Vec<Hunk> {
     let hashes = |s: &str| line_hashes(&Rope::from_str(&s.replace("\r\n", "\n")));
     diff(&hashes(old), &hashes(new))
@@ -253,6 +261,57 @@ pub fn unified(name: &str, old: &str, new: &str) -> String {
         i = j + 1;
     }
     out
+}
+
+/// The reference text for the gutter marks and its line hashes; None when mini_diff is off.
+/// `current`: the buffer's text when it matches the file (clean), else the file is read again.
+/// Git mode reads `git show HEAD:./<name>` and falls back to that when git has no answer.
+pub fn load_base(
+    mode: MiniDiff,
+    path: Option<PathBuf>,
+    current: Option<Rope>,
+) -> Option<(Rope, Vec<u64>)> {
+    let git = match (mode, &path) {
+        (MiniDiff::Off, _) => return None,
+        (MiniDiff::Git, Some(p)) => git_head(p),
+        _ => None,
+    };
+    let rope = git
+        .or(current)
+        .or_else(|| Some(Buffer::open(path.as_deref()?).ok()?.rope().clone()))?;
+    let hashes = line_hashes(&rope);
+    Some((rope, hashes))
+}
+
+/// The committed text of `path`, or None if git is missing or doesn't track it.
+fn git_head(path: &Path) -> Option<Rope> {
+    let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .args(["show", &format!("HEAD:./{name}")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Some(Rope::from_str(&text.replace("\r\n", "\n")))
+}
+
+/// The buffer's hunks against a reference's line hashes; none for files too big to highlight.
+pub fn buffer_hunks(base: &[u64], rope: &Rope) -> Vec<Hunk> {
+    if rope.len_chars() > MAX_FILE_CHARS {
+        return vec![];
+    }
+    diff(base, &line_hashes(rope))
 }
 
 #[cfg(test)]
@@ -403,6 +462,23 @@ mod tests {
             unified("f", "", "a\n"),
             "--- f (on disk)\n+++ f (unsaved)\n@@ -0,0 +1 @@\n+a\n"
         );
+    }
+
+    #[test]
+    fn base_follows_mode() {
+        let r = Rope::from_str("a\nb\n");
+        assert!(load_base(MiniDiff::Off, None, Some(r.clone())).is_none());
+        let (base, hashes) = load_base(MiniDiff::Saved, None, Some(r.clone())).unwrap();
+        assert_eq!((base.to_string(), hashes.len()), ("a\nb\n".into(), 3));
+        // Git mode without a path (or git) falls back to the saved text.
+        assert!(load_base(MiniDiff::Git, None, Some(r)).is_some());
+        assert!(load_base(MiniDiff::Saved, None, None).is_none());
+    }
+
+    #[test]
+    fn huge_buffers_get_no_hunks() {
+        let big = Rope::from_str(&"x".repeat(MAX_FILE_CHARS + 1));
+        assert_eq!(buffer_hunks(&[1, 2], &big), vec![]);
     }
 
     #[test]
