@@ -98,6 +98,21 @@ actions!(
         SoftUndo,
         ShowCompletions,
         ToggleWordWrap,
+        Transpose,
+        ExpandSelectionToWord,
+        ExpandSelectionToQuotes,
+        ExpandSelectionToScope,
+        PasteFromHistory,
+        ToggleBookmark,
+        NextBookmark,
+        PrevBookmark,
+        ClearBookmarks,
+        SelectAllBookmarks,
+        ToggleMacroRecording,
+        PlayMacro,
+        WrapParagraphAtRuler,
+        SwapCase,
+        TitleCase,
     ]
 );
 
@@ -175,6 +190,17 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-u", SoftUndo, c),
         K::new("ctrl-space", ShowCompletions, c),
         K::new("alt-shift-w", ToggleWordWrap, c),
+        K::new("ctrl-t", Transpose, c),
+        K::new("ctrl-shift-space", ExpandSelectionToScope, c),
+        K::new("ctrl-k ctrl-v", PasteFromHistory, c),
+        K::new("ctrl-f2", ToggleBookmark, c),
+        K::new("f2", NextBookmark, c),
+        K::new("shift-f2", PrevBookmark, c),
+        K::new("ctrl-shift-f2", ClearBookmarks, c),
+        K::new("alt-f2", SelectAllBookmarks, c),
+        K::new("ctrl-q", ToggleMacroRecording, c),
+        K::new("ctrl-shift-q", PlayMacro, c),
+        K::new("alt-q", WrapParagraphAtRuler, c),
     ]
 }
 
@@ -1011,12 +1037,15 @@ impl Editor {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.copy_text()));
+        let text = self.buffer.copy_text();
+        crate::commands2::remember_clip(&text, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         let mut text = String::new();
         self.act(cx, |b| text = b.cut());
+        crate::commands2::remember_clip(&text, cx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -1154,7 +1183,8 @@ impl Render for Editor {
             self.index_words(true, cx);
         }
         let (line, col) = self.buffer.cursor_pos();
-        let status_left = self.status.clone().unwrap_or_else(|| {
+        let recording = crate::commands2::is_recording(cx).then(|| "Recording macro".into());
+        let status_left = self.status.clone().or(recording).unwrap_or_else(|| {
             let n = self.buffer.selections().len();
             let sel = self.buffer.sel.range().len();
             if n > 1 {
@@ -1298,6 +1328,56 @@ impl Render for Editor {
                 this.buffer.soft_undo();
                 this.act(cx, |_| {})
             }));
+        // More Sublime commands; logic in buffer.rs and commands2.rs.
+        let el = movement!(el, cx,
+            Transpose => |b| b.transpose(), SwapCase => |b| b.swap_case(),
+            TitleCase => |b| b.title_case(), ExpandSelectionToWord => |b| b.expand_to_word(),
+            ExpandSelectionToQuotes => |b| b.expand_to_quotes(),
+            ExpandSelectionToScope => |b| b.expand_to_scope(),
+            WrapParagraphAtRuler => |b| b.wrap_paragraph(crate::commands2::WRAP_WIDTH),
+            ToggleBookmark => |b| b.toggle_bookmarks(), ClearBookmarks => |b| b.clear_bookmarks(),
+            SelectAllBookmarks => |b| b.select_bookmarks(),
+        );
+        let el =
+            el.on_action(cx.listener(|this, _: &NextBookmark, _, cx| {
+                this.jump(cx, |b| b.goto_bookmark(true))
+            }))
+            .on_action(cx.listener(|this, _: &PrevBookmark, _, cx| {
+                this.jump(cx, |b| b.goto_bookmark(false))
+            }))
+            .on_action(
+                cx.listener(|this, a: &crate::commands2::PasteHistoryItem, _, cx| {
+                    this.act(cx, |b| b.paste(&a.0))
+                }),
+            )
+            .on_action(
+                cx.listener(|this, a: &crate::commands2::InsertText, _, cx| {
+                    this.act(cx, |b| b.type_text(&a.0))
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleMacroRecording, _, cx| {
+                this.status =
+                    (!crate::commands2::toggle_recording(cx)).then(|| "Macro recorded".into());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PlayMacro, window, cx| {
+                // Each step goes through normal dispatch, after this handler lets go of the editor.
+                let steps = crate::commands2::macro_steps(cx);
+                let (mark, focus, me) = (
+                    this.buffer.undo_mark(),
+                    this.focus_handle.clone(),
+                    cx.entity(),
+                );
+                window.defer(cx, move |window, cx| {
+                    for step in &steps {
+                        focus.dispatch_action(&**step, window, cx);
+                    }
+                    me.update(cx, |ed, cx| {
+                        ed.buffer.group_undo(mark);
+                        cx.notify();
+                    });
+                });
+            }));
 
         el.child(
             div()
@@ -1409,6 +1489,7 @@ impl EntityInputHandler for Editor {
     ) {
         // Enter and Tab arrive as actions; anything else typed is plain text.
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        crate::commands2::record_text(&text, cx);
         if range_utf16.is_none() && self.marked.is_none() {
             // Plain typing goes to every cursor; IME compositions stay at the primary.
             // Keep an open popup's list up until the new one arrives, so it doesn't flicker.
@@ -1886,6 +1967,10 @@ impl Element for TextArea {
                 );
                 out.gutter
                     .push((point(text_x - px(14.) - num_shaped.width, y), num_shaped));
+                if b.is_bookmarked(line) {
+                    out.bg
+                        .push(crate::commands2::bookmark_dot(bounds.left(), y, lh));
+                }
             }
 
             // Continuation rows keep the guides left of where their text starts.

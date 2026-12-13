@@ -130,6 +130,17 @@ pub struct Buffer {
     sel_history: Vec<(Sels, u64)>,
     /// One indent level for lines not indented with a tab; empty means 4 spaces.
     pub indent_unit: String,
+    /// Bookmarked line starts, ascending; `splice` carries them through edits.
+    bookmarks: Vec<usize>,
+    /// Fewest undo steps held since the last `undo_mark`.
+    undo_low: usize,
+}
+
+/// Where an undo group starts; see `Buffer::group_undo`.
+pub struct UndoMark {
+    steps: usize,
+    rope: Rope,
+    sels: Sels,
 }
 
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -472,8 +483,7 @@ impl Buffer {
         self.mark_edited(stored[0].at);
         // Descending, so each stored `at` is still valid when applied.
         for p in stored.iter().rev() {
-            self.rope.remove(p.at..p.at + p.removed.chars().count());
-            self.rope.insert(p.at, &p.inserted);
+            self.splice(p.at, p.removed.chars().count(), &p.inserted);
         }
         self.goals.clear();
         self.set_all(carets, pi);
@@ -491,6 +501,29 @@ impl Buffer {
             self.record(stored, before);
         }
         self.can_merge = typed;
+    }
+
+    /// Replace `n` chars at `at` with `text`, carrying bookmarks along: one at an insertion
+    /// point moves past it, one in removed text clamps into the new text.
+    fn splice(&mut self, at: usize, n: usize, text: &str) {
+        self.rope.remove(at..at + n);
+        self.rope.insert(at, text);
+        if self.bookmarks.is_empty() {
+            return;
+        }
+        let ins = text.chars().count();
+        for i in 0..self.bookmarks.len() {
+            let p = self.bookmarks[i];
+            let p = if p >= at + n {
+                p + ins - n
+            } else if p >= at {
+                p.min(at + ins)
+            } else {
+                p
+            };
+            self.bookmarks[i] = self.rope.line_to_char(self.rope.char_to_line(p));
+        }
+        self.bookmarks.dedup();
     }
 
     /// Push an applied edit as a new undo step; the current selections are its `after`.
@@ -526,8 +559,7 @@ impl Buffer {
             self.mark_edited(first.at);
         }
         for p in stored.iter().rev() {
-            self.rope.remove(p.at..p.at + p.removed.chars().count());
-            self.rope.insert(p.at, &p.inserted);
+            self.splice(p.at, p.removed.chars().count(), &p.inserted);
         }
         self.goals.clear();
         self.set_all(sels, pi);
@@ -822,10 +854,10 @@ impl Buffer {
         self.mark_edited(e.parts[0].at);
         // Ascending: parts below are already reverted, so `at` is valid.
         for p in &e.parts {
-            self.rope.remove(p.at..p.at + p.inserted.chars().count());
-            self.rope.insert(p.at, &p.removed);
+            self.splice(p.at, p.inserted.chars().count(), &p.removed);
         }
         (self.sel, self.extra) = e.before.clone();
+        self.undo_low = self.undo_low.min(self.undo.len());
         self.redo.push(e);
         self.after_history();
     }
@@ -834,8 +866,7 @@ impl Buffer {
         let Some(e) = self.redo.pop() else { return };
         self.mark_edited(e.parts[0].at);
         for p in e.parts.iter().rev() {
-            self.rope.remove(p.at..p.at + p.removed.chars().count());
-            self.rope.insert(p.at, &p.inserted);
+            self.splice(p.at, p.removed.chars().count(), &p.inserted);
         }
         (self.sel, self.extra) = e.after.clone();
         self.undo.push(e);
@@ -1949,6 +1980,332 @@ impl Buffer {
         v.retain(|s| *s != old);
         let pi = self.primary_index(&v);
         self.set_all(v, pi);
+    }
+
+    // ---- more Sublime commands; helpers and tests in commands2.rs ----
+
+    /// Swap Case on each selection, or the word at a caret.
+    pub fn swap_case(&mut self) {
+        self.map_text(crate::commands2::swap_case);
+    }
+
+    /// Title Case on each selection, or the word at a caret.
+    pub fn title_case(&mut self) {
+        self.map_text(crate::commands2::title_case);
+    }
+
+    /// Ctrl+T: with only carets, swap the chars around each (the two before it at a line
+    /// end) and step past them; with several selections, each takes the next one's text.
+    pub fn transpose(&mut self) {
+        let all = self.all();
+        let pi = self.primary_index(&all);
+        let (mut parts, mut sels) = (Vec::new(), Vec::new());
+        if all.iter().all(|s| s.is_empty()) {
+            let mut prev_end = 0;
+            for s in &all {
+                let p = s.head;
+                let l = self.line_of(p);
+                let (ls, le) = (self.line_start(l), self.line_end(l));
+                let swap = if p > ls && p < le {
+                    Some((p - 1, p + 1))
+                } else if p == le && p >= ls + 2 {
+                    Some((p - 2, p))
+                } else {
+                    None
+                };
+                match swap {
+                    Some((a, caret)) if a >= prev_end => {
+                        prev_end = a + 2;
+                        let t = [self.char_at(a + 1), self.char_at(a)].iter().collect();
+                        parts.push((a..a + 2, t));
+                        sels.push(Selection::caret(caret));
+                    }
+                    _ => sels.push(*s),
+                }
+            }
+        } else if all.len() > 1 {
+            let mut delta = 0isize;
+            for (i, s) in all.iter().enumerate() {
+                let next = all[(i + 1) % all.len()];
+                let t = self.slice(next.range());
+                let (r, n) = (s.range(), t.chars().count());
+                let start = (r.start as isize + delta) as usize;
+                delta += n as isize - r.len() as isize;
+                sels.push(if s.reversed() {
+                    Selection {
+                        anchor: start + n,
+                        head: start,
+                    }
+                } else {
+                    Selection {
+                        anchor: start,
+                        head: start + n,
+                    }
+                });
+                parts.push((r, t));
+            }
+        } else {
+            return;
+        }
+        self.commit(parts, sels, pi);
+    }
+
+    /// Select the smallest of `cands` that strictly holds `s`; `s` itself if none does.
+    fn grow(s: Selection, cands: impl IntoIterator<Item = Range<usize>>) -> Selection {
+        let r = s.range();
+        cands
+            .into_iter()
+            .filter(|c| c.start <= r.start && r.end <= c.end && *c != r)
+            .min_by_key(|c| c.len())
+            .map_or(s, |c| Selection {
+                anchor: c.start,
+                head: c.end,
+            })
+    }
+
+    /// `r` widened to whole words at both ends; a caret's word.
+    fn word_grown(&self, r: Range<usize>) -> Range<usize> {
+        if r.is_empty() {
+            return self.word_at(r.start);
+        }
+        // Only word chars grow, so a selection ending in punctuation stays put.
+        let edge = |i: usize| is_word(self.char_at(i)).then(|| self.word_range(i));
+        let start = edge(r.start).map_or(r.start, |w| w.start.min(r.start));
+        let end = edge(r.end - 1).map_or(r.end, |w| w.end.max(r.end));
+        start..end
+    }
+
+    /// Contents and whole of every quoted string on the line `r` starts on.
+    fn quote_ranges(&self, r: &Range<usize>) -> Vec<Range<usize>> {
+        let l = self.line_of(r.start);
+        let ls = self.line_start(l);
+        crate::commands2::quote_pairs(&self.line_text(l))
+            .into_iter()
+            .flat_map(|(o, c)| [ls + o + 1..ls + c, ls + o..ls + c + 1])
+            .collect()
+    }
+
+    /// Expand Selection to Word.
+    pub fn expand_to_word(&mut self) {
+        self.map(|b, s| {
+            let r = b.word_grown(s.range());
+            if r.is_empty() {
+                return s;
+            }
+            Selection {
+                anchor: r.start,
+                head: r.end,
+            }
+        });
+    }
+
+    /// Expand Selection to Quotes: the quoted text around each selection, then the quotes too.
+    pub fn expand_to_quotes(&mut self) {
+        self.map(|b, s| Self::grow(s, b.quote_ranges(&s.range())));
+    }
+
+    /// Ctrl+Shift+Space: grow each selection one step through word, quote contents, quotes,
+    /// bracket contents, brackets and the line.
+    pub fn expand_to_scope(&mut self) {
+        self.map(|b, s| {
+            let r = s.range();
+            let mut cands = b.quote_ranges(&r);
+            cands.push(b.word_grown(r.clone()));
+            if let Some((o, c)) = crate::brackets::enclosing(&b.rope, r.clone()) {
+                cands.extend([o + 1..c, o..c + 1]);
+            }
+            cands.push(b.line_start(b.line_of(r.start))..b.line_end(b.line_of(r.end)));
+            Self::grow(s, cands)
+        });
+    }
+
+    /// Alt+Q: rewrap the paragraph at each caret, or the paragraphs in each selection's
+    /// lines, to `width` columns, keeping indentation and comment markers.
+    pub fn wrap_paragraph(&mut self, width: usize) {
+        use crate::commands2::{line_prefix, rewrap};
+        let key = |b: &Self, l: usize| {
+            let t = b.line_text(l);
+            let p = line_prefix(&t);
+            (t[p.len()..].trim().is_empty(), p.trim_end().to_string())
+        };
+        let all = self.all();
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for s in &all {
+            let (mut f, mut l) = self.line_span(*s);
+            if s.is_empty() {
+                let k = key(self, f);
+                if k.0 {
+                    continue;
+                }
+                while f > 0 && key(self, f - 1) == k {
+                    f -= 1;
+                }
+                while l + 1 < self.len_lines() && key(self, l + 1) == k {
+                    l += 1;
+                }
+            }
+            // Each run of non-blank lines with one prefix is a paragraph.
+            let mut start = None;
+            for line in f..=l + 1 {
+                let k = (line <= l).then(|| key(self, line));
+                if let Some(st) = start
+                    && k.as_ref() != Some(&key(self, st))
+                {
+                    blocks.push((st, line - 1));
+                    start = None;
+                }
+                if start.is_none() && k.is_some_and(|k| !k.0) {
+                    start = Some(line);
+                }
+            }
+        }
+        blocks.sort_unstable();
+        // Blocks sharing a line are one paragraph.
+        blocks.dedup_by(|cur, prev| {
+            let shared = cur.0 <= prev.1;
+            if shared {
+                prev.1 = prev.1.max(cur.1);
+            }
+            shared
+        });
+        let parts: Vec<_> = blocks
+            .into_iter()
+            .filter_map(|(f, l)| {
+                let r = self.line_start(f)..self.line_end(l);
+                let old = self.slice(r.clone());
+                let lines: Vec<&str> = old.split('\n').collect();
+                let new = rewrap(&lines, width);
+                (new != old).then_some((r, new))
+            })
+            .collect();
+        // A caret inside a rewrapped paragraph lands at its end.
+        let map = |p: usize| match parts.iter().find(|(r, _)| r.contains(&p) || p == r.end) {
+            Some((r, t)) => shift(&parts, r.start, false) + t.chars().count(),
+            None => shift(&parts, p, false),
+        };
+        let sels = all
+            .iter()
+            .map(|s| Selection {
+                anchor: map(s.anchor),
+                head: map(s.head),
+            })
+            .collect();
+        let pi = self.primary_index(&all);
+        self.commit(parts, sels, pi);
+    }
+
+    /// Ctrl+F2: toggle a bookmark on each caret's line.
+    pub fn toggle_bookmarks(&mut self) {
+        let mut lines: Vec<usize> = self.all().iter().map(|s| self.line_of(s.head)).collect();
+        lines.dedup();
+        for l in lines {
+            let p = self.line_start(l);
+            match self.bookmarks.binary_search(&p) {
+                Ok(i) => {
+                    self.bookmarks.remove(i);
+                }
+                Err(i) => self.bookmarks.insert(i, p),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bookmarked_lines(&self) -> Vec<usize> {
+        self.bookmarks.iter().map(|&p| self.line_of(p)).collect()
+    }
+
+    pub fn is_bookmarked(&self, line: usize) -> bool {
+        !self.bookmarks.is_empty() && self.bookmarks.binary_search(&self.line_start(line)).is_ok()
+    }
+
+    /// F2 / Shift+F2: a caret on the next (previous) bookmarked line, wrapping around.
+    pub fn goto_bookmark(&mut self, forward: bool) {
+        let here = self.line_start(self.line_of(self.sel.head));
+        let marks = &self.bookmarks;
+        let to = if forward {
+            marks.iter().find(|&&p| p > here).or(marks.first())
+        } else {
+            marks.iter().rev().find(|&&p| p < here).or(marks.last())
+        };
+        if let Some(&p) = to {
+            self.set_selection(Selection::caret(p));
+        }
+    }
+
+    /// Ctrl+Shift+F2.
+    pub fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
+    }
+
+    /// Alt+F2: select every bookmarked line.
+    pub fn select_bookmarks(&mut self) {
+        let ranges: Vec<_> = self
+            .bookmarks
+            .iter()
+            .map(|&p| p..self.line_end(self.line_of(p)))
+            .collect();
+        self.select_ranges(&ranges);
+    }
+
+    /// Start an undo group: later edits until `group_undo` become one step.
+    pub fn undo_mark(&mut self) -> UndoMark {
+        self.can_merge = false;
+        self.undo_low = self.undo.len();
+        UndoMark {
+            steps: self.undo.len(),
+            rope: self.rope.clone(),
+            sels: self.state(),
+        }
+    }
+
+    /// Fold the undo steps made since `mark` into one that replaces the changed middle of
+    /// the text; undoing it puts back the selections from the mark. Left alone if an undo
+    /// went back past the mark, since the older steps no longer follow the marked text.
+    pub fn group_undo(&mut self, mark: UndoMark) {
+        let n = mark.steps;
+        if self.undo_low < n || self.undo.len() <= n {
+            return;
+        }
+        if self.undo.len() == n + 1 {
+            self.undo[n].before = mark.sels;
+            return;
+        }
+        let steps = self.undo.split_off(n);
+        let (old, new) = (&mark.rope, &self.rope);
+        let (ol, nl) = (old.len_chars(), new.len_chars());
+        let pre = old
+            .chars()
+            .zip(new.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suf = old
+            .chars_at(ol)
+            .reversed()
+            .zip(new.chars_at(nl).reversed())
+            .take(ol.min(nl) - pre)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = pre + suf < ol.max(nl);
+        if self.saved_at > n {
+            if self.saved_at == n + steps.len() {
+                self.saved_at = n + changed as usize;
+            } else {
+                self.saved_lost = true;
+            }
+        }
+        if changed {
+            self.undo.push(Edit {
+                parts: vec![Part {
+                    at: pre,
+                    removed: old.slice(pre..ol - suf).to_string(),
+                    inserted: new.slice(pre..nl - suf).to_string(),
+                }],
+                before: mark.sels,
+                after: steps[steps.len() - 1].after.clone(),
+            });
+        }
+        self.can_merge = false;
+        self.update_dirty();
     }
 }
 

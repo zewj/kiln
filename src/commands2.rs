@@ -1,0 +1,576 @@
+//! More Sublime editing commands: text helpers, the clipboard history and macros.
+//! The `Buffer` methods that use these live in buffer.rs.
+
+use gpui::{
+    Action, App, BorderStyle, Bounds, Global, PaintQuad, Pixels, Subscription, point, px, rgb, size,
+};
+
+/// Wrap Paragraph's width (kiln has no ruler or wrap_width setting).
+pub const WRAP_WIDTH: usize = 80;
+
+pub fn swap_case(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| -> Vec<char> {
+            if c.is_uppercase() {
+                c.to_lowercase().collect()
+            } else {
+                c.to_uppercase().collect()
+            }
+        })
+        .collect()
+}
+
+/// Upper-case each word's first letter and lower-case the rest; an apostrophe inside a
+/// word doesn't start a new one.
+pub fn title_case(s: &str) -> String {
+    let mut in_word = false;
+    s.chars()
+        .flat_map(|c| -> Vec<char> {
+            let out = if in_word {
+                c.to_lowercase().collect()
+            } else {
+                c.to_uppercase().collect()
+            };
+            in_word = c.is_alphanumeric() || (in_word && c == '\'');
+            out
+        })
+        .collect()
+}
+
+/// (open, close) char indices of the quoted strings in `line`, per quote kind. Backslash
+/// escapes and apostrophes between letters are skipped.
+pub fn quote_pairs(line: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    for q in ['"', '\'', '`'] {
+        let (mut open, mut esc) = (None, false);
+        for (i, &c) in cs.iter().enumerate() {
+            if std::mem::take(&mut esc) {
+                continue;
+            }
+            if c == '\\' {
+                esc = true;
+                continue;
+            }
+            let inside_word = i > 0
+                && i + 1 < cs.len()
+                && cs[i - 1].is_alphanumeric()
+                && cs[i + 1].is_alphanumeric();
+            if c != q || (q == '\'' && inside_word) {
+                continue;
+            }
+            match open.take() {
+                Some(o) => out.push((o, i)),
+                None => open = Some(i),
+            }
+        }
+    }
+    out
+}
+
+/// The leading indentation plus a line-comment marker and the spaces after it.
+pub fn line_prefix(line: &str) -> &str {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    // `#`, `--` and `;` need a space after them, so `#[derive]` or `--flag` isn't a comment.
+    let spaced = |m: &str| {
+        let next = rest[m.len()..].chars().next();
+        m.starts_with('/') || next.is_none_or(char::is_whitespace)
+    };
+    let Some(m) = ["///", "//!", "//", "#", "--", ";"]
+        .iter()
+        .find(|m| rest.starts_with(**m) && spaced(m))
+    else {
+        return &line[..indent];
+    };
+    let after = &rest[m.len()..];
+    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
+    &line[..indent + m.len() + spaces]
+}
+
+/// The words of `lines` (each line's own prefix dropped) refilled into lines of at most
+/// `width` columns, each starting with the first line's prefix. A longer word gets a line.
+pub fn rewrap(lines: &[&str], width: usize) -> String {
+    let prefix = line_prefix(lines[0]);
+    let cols = |s: &str| -> usize { s.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum() };
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for w in lines
+        .iter()
+        .flat_map(|l| l[line_prefix(l).len()..].split_whitespace())
+    {
+        if !cur.is_empty() && cols(&cur) + 1 + cols(w) <= width {
+            cur.push(' ');
+            cur.push_str(w);
+        } else {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur = format!("{prefix}{w}");
+        }
+    }
+    out.push(cur);
+    out.join("\n")
+}
+
+/// A bookmark's gutter marker: a dot at the gutter's left edge `left`, on the row at `y`.
+pub fn bookmark_dot(left: Pixels, y: Pixels, lh: Pixels) -> PaintQuad {
+    let d = lh * 0.4;
+    let at = point(left + px(4.), y + (lh - d) / 2.);
+    let c = rgb(crate::editor::ACCENT);
+    gpui::quad(
+        Bounds::new(at, size(d, d)),
+        d / 2.,
+        c,
+        px(0.),
+        c,
+        BorderStyle::Solid,
+    )
+}
+
+// ---- Paste from History ----
+
+/// The last copies and cuts made in kiln, newest first.
+#[derive(Default)]
+pub struct ClipRing(Vec<String>);
+impl Global for ClipRing {}
+
+impl ClipRing {
+    const MAX: usize = 15;
+
+    pub fn push(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.0.retain(|t| *t != text);
+        self.0.insert(0, text);
+        self.0.truncate(Self::MAX);
+    }
+
+    pub fn items(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Paste one entry of the history (dispatched by the Paste from History picker).
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = editor, no_json)]
+pub struct PasteHistoryItem(pub String);
+
+/// Note a copy or cut in the history.
+pub fn remember_clip(text: &str, cx: &mut App) {
+    cx.default_global::<ClipRing>().push(text.to_string());
+}
+
+/// One line for the picker: each line trimmed, joined with a return mark, cut at 80 chars.
+pub fn preview(text: &str) -> String {
+    let one: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ⏎ ");
+    match one.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &one[..i]),
+        None => one,
+    }
+}
+
+/// A picker command: its action and the key shown beside it.
+type Command = (Box<dyn Action>, String);
+
+/// Picker labels and the actions that paste them, newest first.
+pub fn history_items(cx: &App) -> (Vec<String>, Vec<Command>) {
+    let items = cx.try_global::<ClipRing>().map_or(&[][..], ClipRing::items);
+    let labels = items.iter().map(|t| preview(t)).collect();
+    let cmds = items
+        .iter()
+        .map(|t| {
+            (
+                Box::new(PasteHistoryItem(t.clone())) as Box<dyn Action>,
+                String::new(),
+            )
+        })
+        .collect();
+    (labels, cmds)
+}
+
+// ---- Macros ----
+
+/// Typed text, as a macro step.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = editor, no_json)]
+pub struct InsertText(pub String);
+
+/// The macro being recorded and the last one recorded.
+#[derive(Default)]
+struct Macros {
+    recording: Option<Vec<Box<dyn Action>>>,
+    last: Vec<Box<dyn Action>>,
+    /// Watches keystrokes while recording.
+    observer: Option<Subscription>,
+}
+impl Global for Macros {}
+
+/// Editor actions a macro leaves out: its own controls and ones that open a picker.
+const NOT_RECORDED: [&str; 3] = [
+    "editor::ToggleMacroRecording",
+    "editor::PlayMacro",
+    "editor::PasteFromHistory",
+];
+
+pub fn is_recording(cx: &App) -> bool {
+    cx.try_global::<Macros>()
+        .is_some_and(|m| m.recording.is_some())
+}
+
+/// Ctrl+Q: start recording, or stop and keep the macro. Returns whether now recording.
+pub fn toggle_recording(cx: &mut App) -> bool {
+    let m = cx.default_global::<Macros>();
+    if let Some(steps) = m.recording.take() {
+        m.last = steps;
+        m.observer = None;
+        return false;
+    }
+    m.recording = Some(Vec::new());
+    // Runs after each keystroke's action was handled, so steps stay in order.
+    let observer = cx.observe_keystrokes(|ev, _, cx| {
+        if let Some(a) = &ev.action
+            && a.name().starts_with("editor::")
+            && !NOT_RECORDED.contains(&a.name())
+        {
+            record(a.boxed_clone(), cx);
+        }
+    });
+    cx.global_mut::<Macros>().observer = Some(observer);
+    true
+}
+
+fn record(step: Box<dyn Action>, cx: &mut App) {
+    if is_recording(cx)
+        && let Some(steps) = &mut cx.global_mut::<Macros>().recording
+    {
+        steps.push(step);
+    }
+}
+
+/// Note typed text in the macro being recorded.
+pub fn record_text(text: &str, cx: &mut App) {
+    record(Box::new(InsertText(text.to_string())), cx);
+}
+
+/// The last recorded macro's steps.
+pub fn macro_steps(cx: &App) -> Vec<Box<dyn Action>> {
+    cx.try_global::<Macros>().map_or(Vec::new(), |m| {
+        m.last.iter().map(|a| a.boxed_clone()).collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::buffer::{Buffer, Selection};
+
+    fn s(anchor: usize, head: usize) -> Selection {
+        Selection { anchor, head }
+    }
+
+    fn buf(text: &str, sels: &[Selection]) -> Buffer {
+        let mut b = Buffer::from_str(text);
+        let ranges: Vec<_> = sels.iter().map(|s| s.anchor..s.head).collect();
+        b.select_ranges(&ranges);
+        b
+    }
+
+    #[test]
+    fn swap_case_flips_selections_and_caret_words_in_one_undo() {
+        let mut b = buf("Hello wORLD x", &[s(0, 5), s(8, 8)]);
+        b.swap_case();
+        assert_eq!(b.text(), "hELLO World x");
+        assert_eq!(b.selections(), vec![s(0, 5), s(8, 8)]);
+        b.undo();
+        assert_eq!(b.text(), "Hello wORLD x");
+    }
+
+    #[test]
+    fn title_case_capitalises_each_word() {
+        let mut b = buf("hello wORLD foo_bar it's", &[s(0, 24)]);
+        b.title_case();
+        assert_eq!(b.text(), "Hello World Foo_Bar It's");
+    }
+
+    #[test]
+    fn transpose_swaps_chars_around_each_caret() {
+        let mut b = buf("abcd efgh", &[s(1, 1), s(6, 6)]);
+        b.transpose();
+        assert_eq!(b.text(), "bacd fegh");
+        assert_eq!(b.selections(), vec![s(2, 2), s(7, 7)]);
+        b.undo();
+        assert_eq!(b.text(), "abcd efgh");
+        assert_eq!(b.selections(), vec![s(1, 1), s(6, 6)]);
+    }
+
+    #[test]
+    fn transpose_at_line_end_swaps_the_two_chars_before() {
+        let mut b = buf("ab\ncd", &[s(2, 2)]);
+        b.transpose();
+        assert_eq!(b.text(), "ba\ncd");
+        assert_eq!(b.sel, s(2, 2));
+    }
+
+    #[test]
+    fn transpose_does_nothing_at_line_start_or_with_one_selection() {
+        let mut b = buf("ab\ncd", &[s(3, 3)]);
+        b.transpose();
+        assert_eq!(b.text(), "ab\ncd");
+        let mut b = buf("ab\ncd", &[s(0, 2)]);
+        b.transpose();
+        assert_eq!(b.text(), "ab\ncd");
+    }
+
+    #[test]
+    fn transpose_skips_a_caret_whose_pair_overlaps_the_previous() {
+        let mut b = buf("abcd", &[s(1, 1), s(2, 2)]);
+        b.transpose();
+        assert_eq!(b.text(), "bacd");
+    }
+
+    #[test]
+    fn transpose_rotates_selected_texts() {
+        let mut b = buf("one two three", &[s(0, 3), s(4, 7), s(8, 13)]);
+        b.transpose();
+        assert_eq!(b.text(), "two three one");
+        assert_eq!(b.selections(), vec![s(0, 3), s(4, 9), s(10, 13)]);
+        b.undo();
+        assert_eq!(b.text(), "one two three");
+    }
+
+    #[test]
+    fn expand_to_word_grows_each_selection_to_word_bounds() {
+        let mut b = buf("foo bar_baz qux", &[s(6, 6), s(13, 14)]);
+        b.expand_to_word();
+        assert_eq!(b.selections(), vec![s(4, 11), s(12, 15)]);
+    }
+
+    #[test]
+    fn expand_to_quotes_takes_contents_then_quotes_then_outer_pair() {
+        let mut b = buf("a = \"x 'y' z\" b", &[s(8, 8)]);
+        b.expand_to_quotes();
+        assert_eq!(b.sel, s(8, 9));
+        b.expand_to_quotes();
+        assert_eq!(b.sel, s(7, 10));
+        b.expand_to_quotes();
+        assert_eq!(b.sel, s(5, 12));
+        b.expand_to_quotes();
+        assert_eq!(b.sel, s(4, 13));
+        b.expand_to_quotes();
+        assert_eq!(b.sel, s(4, 13));
+    }
+
+    #[test]
+    fn expand_to_quotes_leaves_a_caret_outside_quotes() {
+        let mut b = buf("x \"a\" y", &[s(0, 0), s(3, 3)]);
+        b.expand_to_quotes();
+        assert_eq!(b.selections(), vec![s(0, 0), s(3, 4)]);
+    }
+
+    #[test]
+    fn expand_to_scope_steps_outward() {
+        let mut b = buf("f(a, \"bc d\")\ny", &[s(7, 7)]);
+        let mut seen = vec![];
+        for _ in 0..7 {
+            b.expand_to_scope();
+            seen.push(b.sel);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                s(6, 8),
+                s(6, 10),
+                s(5, 11),
+                s(2, 11),
+                s(1, 12),
+                s(0, 12),
+                s(0, 12)
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_paragraph_rewraps_keeping_comment_prefix() {
+        let mut b = buf("// aaa bbb ccc ddd eee fff\n// ggg\n\nnext", &[s(0, 0)]);
+        b.wrap_paragraph(20);
+        assert_eq!(b.text(), "// aaa bbb ccc ddd\n// eee fff ggg\n\nnext");
+        b.undo();
+        assert_eq!(b.text(), "// aaa bbb ccc ddd eee fff\n// ggg\n\nnext");
+    }
+
+    #[test]
+    fn wrap_paragraph_keeps_indent_and_wraps_every_caret_paragraph() {
+        let mut b = buf(
+            "    # one two three four\n\nalpha beta gamma\ndelta\n",
+            &[s(5, 5), s(30, 30)],
+        );
+        b.wrap_paragraph(16);
+        assert_eq!(
+            b.text(),
+            "    # one two\n    # three four\n\nalpha beta gamma\ndelta\n"
+        );
+        b.undo();
+        b.wrap_paragraph(11);
+        assert_eq!(
+            b.text(),
+            "    # one\n    # two\n    # three\n    # four\n\nalpha beta\ngamma delta\n"
+        );
+    }
+
+    #[test]
+    fn wrap_paragraph_with_selection_wraps_its_lines_only() {
+        let mut b = buf("a b\nc d\n\ne f\ng", &[s(0, 10)]);
+        b.wrap_paragraph(80);
+        assert_eq!(b.text(), "a b c d\n\ne f\ng");
+    }
+
+    #[test]
+    fn wrap_paragraph_merges_selections_sharing_a_line() {
+        let mut b = buf("a\nb  c\nd", &[s(0, 3), s(5, 8)]);
+        b.wrap_paragraph(80);
+        assert_eq!(b.text(), "a b c d");
+    }
+
+    #[test]
+    fn wrap_paragraph_does_not_take_attributes_or_flags_for_comments() {
+        // Plain text to the wrapper: joined like prose, no `#` or `--` dropped.
+        let mut b = buf("#[a]\n#[b]\n\n--x\n--y", &[s(0, 0), s(11, 11)]);
+        b.wrap_paragraph(80);
+        assert_eq!(b.text(), "#[a] #[b]\n\n--x --y");
+    }
+
+    #[test]
+    fn expand_to_word_keeps_a_caret_between_spaces() {
+        let mut b = buf("a   b", &[s(2, 2)]);
+        b.expand_to_word();
+        assert_eq!(b.sel, s(2, 2));
+    }
+
+    #[test]
+    fn undo_group_is_skipped_when_history_went_below_the_mark() {
+        let mut b = buf("abc", &[s(3, 3)]);
+        b.type_text("1");
+        b.type_text(" ");
+        let mark = b.undo_mark();
+        b.undo();
+        b.type_text("x");
+        b.type_text(" ");
+        b.type_text("y");
+        b.group_undo(mark);
+        assert_eq!(b.text(), "abc1x y");
+        b.undo();
+        assert_eq!(b.text(), "abc1x ");
+        for _ in 0..10 {
+            b.undo();
+        }
+        assert_eq!(b.text(), "abc");
+    }
+
+    #[test]
+    fn undo_group_undo_restores_carets_from_before_the_mark() {
+        let mut b = buf("ab", &[s(0, 0)]);
+        let mark = b.undo_mark();
+        b.set_selection(s(2, 2));
+        b.type_text("x");
+        b.type_text(" ");
+        b.group_undo(mark);
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        assert_eq!(b.sel, s(0, 0));
+    }
+
+    #[test]
+    fn bookmarks_toggle_per_caret_line_and_jump_with_wrap() {
+        let mut b = buf("a\nb\nc\nd", &[s(2, 2), s(6, 6)]);
+        b.toggle_bookmarks();
+        assert_eq!(b.bookmarked_lines(), vec![1, 3]);
+        b.set_selection(s(2, 2));
+        b.toggle_bookmarks();
+        assert_eq!(b.bookmarked_lines(), vec![3]);
+        b.toggle_bookmarks();
+        b.set_selection(s(0, 0));
+        b.goto_bookmark(true);
+        assert_eq!(b.sel, s(2, 2));
+        b.goto_bookmark(true);
+        assert_eq!(b.sel, s(6, 6));
+        b.goto_bookmark(true);
+        assert_eq!(b.sel, s(2, 2));
+        b.goto_bookmark(false);
+        assert_eq!(b.sel, s(6, 6));
+        b.select_bookmarks();
+        assert_eq!(b.selections(), vec![s(2, 3), s(6, 7)]);
+        b.clear_bookmarks();
+        assert!(b.bookmarked_lines().is_empty());
+    }
+
+    #[test]
+    fn bookmarks_move_with_edits_undo_and_redo() {
+        let mut b = buf("a\nb\nc", &[s(4, 4)]);
+        b.toggle_bookmarks();
+        assert_eq!(b.bookmarked_lines(), vec![2]);
+        // Enter at column 0 of the marked line pushes it down.
+        b.newline();
+        assert_eq!(b.bookmarked_lines(), vec![3]);
+        b.undo();
+        assert_eq!(b.bookmarked_lines(), vec![2]);
+        b.redo();
+        assert_eq!(b.bookmarked_lines(), vec![3]);
+        b.undo();
+        // Deleting a line above pulls it up; typing on it keeps it.
+        b.set_selection(s(0, 0));
+        b.delete_lines();
+        assert_eq!(b.bookmarked_lines(), vec![1]);
+        b.set_selection(s(2, 2));
+        b.type_text("x");
+        assert_eq!(b.bookmarked_lines(), vec![1]);
+        b.select_all();
+        b.insert("");
+        assert_eq!(b.bookmarked_lines(), vec![0]);
+    }
+
+    #[test]
+    fn undo_group_makes_several_edits_one_step() {
+        let mut b = buf("abc", &[s(1, 1), s(3, 3)]);
+        b.type_text("z");
+        let mark = b.undo_mark();
+        b.type_text("x");
+        b.newline();
+        b.set_selection(s(0, 0));
+        b.delete_lines();
+        b.group_undo(mark);
+        let after = b.text();
+        b.undo();
+        assert_eq!(b.text(), "azbcz");
+        assert_eq!(b.selections(), vec![s(2, 2), s(5, 5)]);
+        b.redo();
+        assert_eq!(b.text(), after);
+        b.undo();
+        b.undo();
+        assert_eq!(b.text(), "abc");
+    }
+
+    #[test]
+    fn clip_ring_keeps_newest_first_without_duplicates() {
+        let mut r = super::ClipRing::default();
+        for i in 0..20 {
+            r.push(i.to_string());
+        }
+        r.push("17".into());
+        assert_eq!(r.items().len(), 15);
+        assert_eq!(r.items()[0], "17");
+        assert_eq!(r.items()[1], "19");
+        r.push(String::new());
+        assert_eq!(r.items()[0], "17");
+    }
+
+    #[test]
+    fn preview_is_one_trimmed_line() {
+        assert_eq!(super::preview("  fn a() {\n  b\n}\n"), "fn a() { ⏎ b ⏎ }");
+    }
+}

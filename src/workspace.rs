@@ -1401,6 +1401,26 @@ impl Workspace {
         self.show_palette(palette, window, cx);
     }
 
+    /// Ctrl+K Ctrl+V: pick one of the last copies and cuts to paste into the active editor.
+    fn paste_from_history(
+        &mut self,
+        _: &crate::editor::PasteFromHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (labels, cmds) = crate::commands2::history_items(cx);
+        if labels.is_empty() {
+            return;
+        }
+        let palette = Palette {
+            picker: Picker::new(labels),
+            kind: PickerKind::Commands(cmds),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
     fn run_plugin(
         &mut self,
         a: &crate::plugin_glue::RunPlugin,
@@ -1643,6 +1663,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::paste_from_history))
             .on_action(cx.listener(Self::run_plugin))
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
