@@ -2,11 +2,45 @@
 //! The `Buffer` methods that use these live in buffer.rs.
 
 use gpui::{
-    Action, App, BorderStyle, Bounds, Global, PaintQuad, Pixels, Subscription, point, px, rgb, size,
+    Action, App, BorderStyle, Bounds, Global, PaintQuad, Pixels, Subscription, actions, point, px,
+    rgb, size,
 };
 
-/// Wrap Paragraph's width (kiln has no ruler or wrap_width setting).
-pub const WRAP_WIDTH: usize = 80;
+actions!(
+    editor,
+    [
+        ConvertToSnakeCase,
+        ConvertToCamelCase,
+        ConvertToPascalCase,
+        ConvertToKebabCase,
+        SortLinesCaseInsensitive,
+        PermuteLinesReverse,
+        PermuteLinesUnique,
+        PermuteLinesShuffle,
+        PermuteSelectionsSort,
+        PermuteSelectionsReverse,
+        PermuteSelectionsUnique,
+        PermuteSelectionsShuffle,
+    ]
+);
+
+/// Wrap Paragraph's width: the first ruler, else `wrap_width`, else 80.
+pub fn wrap_paragraph_width(s: &crate::settings::Settings) -> usize {
+    match (s.rulers.first(), s.wrap_width) {
+        (Some(&r), _) if r > 0 => r,
+        (_, w) if w > 0 => w,
+        _ => 80,
+    }
+}
+
+/// Columns the view wraps at: `window_cols`, or `wrap_width` when it is set and narrower.
+pub fn wrap_cols(window_cols: usize, wrap_width: usize) -> usize {
+    if wrap_width > 0 {
+        window_cols.min(wrap_width)
+    } else {
+        window_cols
+    }
+}
 
 pub fn swap_case(s: &str) -> String {
     s.chars()
@@ -35,6 +69,116 @@ pub fn title_case(s: &str) -> String {
             out
         })
         .collect()
+}
+
+/// The words of an identifier or phrase: split at non-alphanumerics and at case changes
+/// ("parseHTTPServer2" -> parse, HTTP, Server2).
+fn words(s: &str) -> Vec<String> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    for (i, &c) in cs.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev = cur.chars().last();
+        let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
+        let split = c.is_uppercase() && prev.is_some_and(|p| !p.is_uppercase() || next_lower);
+        if split {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Rejoin each line's words with `sep`, each word through `word(index, word)`. Indentation and
+/// trailing blanks stay; a line with no words is left alone.
+fn recase(s: &str, sep: &str, word: impl Fn(usize, &str) -> String) -> String {
+    s.split('\n')
+        .map(|line| {
+            let core = line.trim();
+            let ws = words(core);
+            if ws.is_empty() {
+                return line.to_string();
+            }
+            let start = line.len() - line.trim_start().len();
+            let joined: Vec<String> = ws.iter().enumerate().map(|(i, w)| word(i, w)).collect();
+            format!(
+                "{}{}{}",
+                &line[..start],
+                joined.join(sep),
+                &line[start + core.len()..]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn capitalised(w: &str) -> String {
+    let lower = w.to_lowercase();
+    let mut cs = lower.chars();
+    cs.next()
+        .map_or(String::new(), |c| c.to_uppercase().chain(cs).collect())
+}
+
+pub fn snake_case(s: &str) -> String {
+    recase(s, "_", |_, w| w.to_lowercase())
+}
+
+pub fn kebab_case(s: &str) -> String {
+    recase(s, "-", |_, w| w.to_lowercase())
+}
+
+pub fn camel_case(s: &str) -> String {
+    recase(s, "", |i, w| {
+        if i == 0 {
+            w.to_lowercase()
+        } else {
+            capitalised(w)
+        }
+    })
+}
+
+pub fn pascal_case(s: &str) -> String {
+    recase(s, "", |_, w| capitalised(w))
+}
+
+// ---- Permute Lines / Selections ----
+
+/// Drop repeats, keeping each first occurrence where it is.
+pub fn unique<T: Eq + std::hash::Hash + Clone>(v: &mut Vec<T>) {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|x| seen.insert(x.clone()));
+}
+
+/// Fisher-Yates with a xorshift64 generator.
+pub fn shuffle<T>(v: &mut [T], seed: u64) {
+    let mut x = seed | 1; // xorshift is stuck at 0
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+/// A shuffle seed from the clock.
+pub fn clock_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
+}
+
+/// Stable sort ignoring case.
+pub fn sort_ci<T: AsRef<str>>(v: &mut [T]) {
+    v.sort_by_cached_key(|s| s.as_ref().to_lowercase());
 }
 
 /// (open, close) char indices of the quoted strings in `line`, per quote kind. Backslash
@@ -290,6 +434,105 @@ mod tests {
         assert_eq!(b.selections(), vec![s(0, 5), s(8, 8)]);
         b.undo();
         assert_eq!(b.text(), "Hello wORLD x");
+    }
+
+    #[test]
+    fn case_styles_split_words_at_separators_and_case_changes() {
+        use super::{camel_case, kebab_case, pascal_case, snake_case};
+        assert_eq!(snake_case("parseHTTPServer2 now"), "parse_http_server2_now");
+        assert_eq!(kebab_case("Foo_bar baz"), "foo-bar-baz");
+        assert_eq!(camel_case("foo-bar_BAZ"), "fooBarBaz");
+        assert_eq!(pascal_case("my XMLParser"), "MyXmlParser");
+        // Per line, keeping indentation; a line without words stays.
+        assert_eq!(
+            snake_case("  Foo Bar \n--\n\tbazQux"),
+            "  foo_bar \n--\n\tbaz_qux"
+        );
+    }
+
+    #[test]
+    fn convert_case_maps_selections_and_caret_words_in_one_undo() {
+        let mut b = buf("fooBar x my thing", &[s(2, 2), s(9, 17)]);
+        b.convert_case(super::snake_case);
+        assert_eq!(b.text(), "foo_bar x my_thing");
+        b.undo();
+        assert_eq!(b.text(), "fooBar x my thing");
+    }
+
+    #[test]
+    fn wrap_widths_follow_rulers_and_wrap_width() {
+        use super::{wrap_cols, wrap_paragraph_width};
+        let mut s = crate::settings::Settings::default();
+        assert_eq!(wrap_paragraph_width(&s), 80);
+        s.wrap_width = 72;
+        assert_eq!(wrap_paragraph_width(&s), 72);
+        s.rulers = vec![100, 120];
+        assert_eq!(wrap_paragraph_width(&s), 100);
+        assert_eq!(wrap_cols(150, 0), 150);
+        assert_eq!(wrap_cols(150, 72), 72);
+        assert_eq!(wrap_cols(50, 72), 50);
+    }
+
+    #[test]
+    fn unique_shuffle_and_case_insensitive_sort() {
+        let mut v = vec!["b", "a", "b", "c", "a"];
+        super::unique(&mut v);
+        assert_eq!(v, ["b", "a", "c"]);
+        let mut n: Vec<u32> = (0..50).collect();
+        super::shuffle(&mut n, 0);
+        assert_ne!(n, (0..50).collect::<Vec<_>>());
+        let mut m = n.clone();
+        m.sort();
+        assert_eq!(m, (0..50).collect::<Vec<_>>());
+        let mut again: Vec<u32> = (0..50).collect();
+        super::shuffle(&mut again, 0);
+        assert_eq!(again, n, "same seed, same order");
+        let mut w = vec!["b", "B", "a", "C"];
+        super::sort_ci(&mut w);
+        assert_eq!(w, ["a", "b", "B", "C"]);
+    }
+
+    #[test]
+    fn permute_lines_whole_buffer_without_selection_in_one_undo() {
+        let mut b = buf("b\na\nb\nc\n", &[s(1, 1)]);
+        b.permute_lines(|v| v.reverse());
+        assert_eq!(b.text(), "c\nb\na\nb\n");
+        b.undo();
+        assert_eq!(b.text(), "b\na\nb\nc\n");
+        b.permute_lines(super::unique);
+        assert_eq!(b.text(), "b\na\nc\n");
+        b.undo();
+        b.permute_lines(|v| super::sort_ci(v));
+        assert_eq!(b.text(), "a\nb\nb\nc\n");
+    }
+
+    #[test]
+    fn permute_lines_unique_keeps_later_selections_on_their_text() {
+        // Lines 0-2 selected; the caret on "z" after them must stay on "z".
+        let mut b = buf("x\nx\ny\nw\nz", &[s(0, 5), s(8, 8)]);
+        b.permute_lines(super::unique);
+        assert_eq!(b.text(), "x\ny\nw\nz");
+        assert_eq!(b.selections(), vec![s(0, 3), s(6, 6)]);
+    }
+
+    #[test]
+    fn permute_selections_reorders_texts_and_reselects() {
+        let mut b = buf("cc,a,bbb,a", &[s(0, 2), s(3, 4), s(5, 8), s(9, 10)]);
+        b.permute_selections(|v| super::sort_ci(v));
+        assert_eq!(b.text(), "a,a,bbb,cc");
+        assert_eq!(b.selections(), vec![s(0, 1), s(2, 3), s(4, 7), s(8, 10)]);
+        b.undo();
+        assert_eq!(b.text(), "cc,a,bbb,a");
+        b.permute_selections(super::unique);
+        // The repeat's selection is emptied.
+        assert_eq!(b.text(), "cc,a,bbb,");
+        b.undo();
+        b.permute_selections(|v| v.reverse());
+        assert_eq!(b.text(), "a,bbb,a,cc");
+        // One selection: nothing to permute.
+        let mut one = buf("ba", &[s(0, 2)]);
+        one.permute_selections(|v| v.reverse());
+        assert_eq!(one.text(), "ba");
     }
 
     #[test]

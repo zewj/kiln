@@ -82,8 +82,20 @@ actions!(
         Exit,
         CloseWindow,
         NewSnippet,
+        OpenRecent,
+        OpenRecentFolder,
+        ClearRecentItems,
     ]
 );
+
+/// Open Recent's picks: open this file, or make this folder the workspace folder.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct OpenRecentPath(pub PathBuf);
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct OpenRecentDir(pub PathBuf);
 
 /// Set Syntax: highlight the active editor as the named syntax.
 #[derive(Clone, PartialEq, gpui::Action)]
@@ -154,6 +166,24 @@ fn command_label(name: &str) -> String {
         "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
         "editor::PrevMisspelling" => "Spelling: Prev Misspelling".into(),
         "workspace::NewSnippet" => "Tools: New Snippet...".into(),
+        "workspace::OpenRecent" => "File: Open Recent".into(),
+        "workspace::OpenRecentFolder" => "File: Open Recent Folder".into(),
+        "workspace::ClearRecentItems" => "File: Clear Recent Items".into(),
+        "editor::SwapCase" => "Convert Case: Swap Case".into(),
+        "editor::TitleCase" => "Convert Case: Title Case".into(),
+        "editor::ConvertToSnakeCase" => "Convert Case: snake_case".into(),
+        "editor::ConvertToCamelCase" => "Convert Case: camelCase".into(),
+        "editor::ConvertToPascalCase" => "Convert Case: PascalCase".into(),
+        "editor::ConvertToKebabCase" => "Convert Case: kebab-case".into(),
+        "editor::SortLines" => "Sort Lines (Case Sensitive)".into(),
+        "editor::SortLinesCaseInsensitive" => "Sort Lines (Case Insensitive)".into(),
+        "editor::PermuteLinesReverse" => "Permute Lines: Reverse".into(),
+        "editor::PermuteLinesUnique" => "Permute Lines: Unique".into(),
+        "editor::PermuteLinesShuffle" => "Permute Lines: Shuffle".into(),
+        "editor::PermuteSelectionsSort" => "Permute Selections: Sort".into(),
+        "editor::PermuteSelectionsReverse" => "Permute Selections: Reverse".into(),
+        "editor::PermuteSelectionsUnique" => "Permute Selections: Unique".into(),
+        "editor::PermuteSelectionsShuffle" => "Permute Selections: Shuffle".into(),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);
@@ -471,6 +501,10 @@ impl Workspace {
             ws.restore(s, window, cx);
         }
         if ws.tabs().items().is_empty() {
+            // A file named on the command line counts as opened.
+            if let Some(p) = path.as_deref().filter(|p| p.is_file()) {
+                crate::recent::update(cx, |r| r.add_file(p));
+            }
             let editor = cx.new(|cx| Editor::new(path, cx));
             ws.add(editor.clone(), window, cx);
             crate::plugin_glue::opened(&editor, cx);
@@ -687,6 +721,7 @@ impl Workspace {
         }
         match Buffer::open(&path) {
             Ok(b) => {
+                crate::recent::update(cx, |r| r.add_file(&path));
                 let editor = cx.new(|cx| Editor::with_buffer(b, cx));
                 self.add(editor.clone(), window, cx);
                 crate::plugin_glue::opened(&editor, cx);
@@ -1380,6 +1415,7 @@ impl Workspace {
         self.index_gen.next();
         self.index = None;
         self.index_started = false;
+        crate::recent::update(cx, |r| r.add_folder(&dir));
         self.sidebar.update(cx, |s, cx| s.set_root(dir, cx));
         self.reveal_active(false, cx);
         let msg = format!("Folder: {}", self.root.display());
@@ -1754,6 +1790,42 @@ impl Workspace {
                 String::new(),
             ));
         }
+        let palette = Palette {
+            picker: Picker::new(labels),
+            kind: PickerKind::Commands(cmds),
+            origin: None,
+            anything: false,
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    /// File: Open Recent (Folder): a picker of the recorded files or folders that still exist.
+    fn open_recent(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = crate::recent::update(cx, |r| {
+            r.prune();
+            if folders {
+                r.folders.clone()
+            } else {
+                r.files.clone()
+            }
+        });
+        let paths = paths.unwrap_or_default();
+        if paths.is_empty() {
+            let what = if folders { "folders" } else { "files" };
+            return self.set_status(format!("No recent {what}"), cx);
+        }
+        let labels = paths.iter().map(|p| p.display().to_string()).collect();
+        let cmds = paths
+            .into_iter()
+            .map(|p| {
+                let a: Box<dyn Action> = if folders {
+                    Box::new(OpenRecentDir(p))
+                } else {
+                    Box::new(OpenRecentPath(p))
+                };
+                (a, String::new())
+            })
+            .collect();
         let palette = Palette {
             picker: Picker::new(labels),
             kind: PickerKind::Commands(cmds),
@@ -2146,6 +2218,20 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::exit))
             .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(|this, _: &OpenRecent, w, cx| this.open_recent(false, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenRecentFolder, w, cx| this.open_recent(true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &OpenRecentPath, w, cx| this.open_path(a.0.clone(), w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, a: &OpenRecentDir, w, cx| this.set_root(a.0.clone(), w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ClearRecentItems, _, cx| {
+                crate::recent::update(cx, |r| *r = Default::default());
+                this.set_status("Recent items cleared".into(), cx);
+            }))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
             .on_action(cx.listener(Self::set_syntax))
