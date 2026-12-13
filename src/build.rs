@@ -443,7 +443,9 @@ fn run_step(
     }
     // Read on another thread: a detached grandchild can hold the pipe open long after the step
     // exits, so the step ends when its process does, not when the pipe does.
-    let muted = Arc::new(AtomicBool::new(false));
+    // Set once the step is over. The reader holds the lock from checking it to sending a line,
+    // so no line of this step can land after its Done (or inside the next step's output).
+    let muted = Arc::new(Mutex::new(false));
     // Lines read so far, and whether the reader is waiting on a full channel (a busy panel).
     let read = Arc::new(AtomicU64::new(0));
     let sending = Arc::new(AtomicBool::new(false));
@@ -459,7 +461,8 @@ fn run_step(
             match reader.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if muted2.load(Ordering::SeqCst) {
+                    let gate = muted2.lock().unwrap_or_else(|e| e.into_inner());
+                    if *gate {
                         break; // the step is over; a leftover child's output is not its
                     }
                     let text = clean_line(&buf);
@@ -474,6 +477,7 @@ fn run_step(
                     sending2.store(true, Ordering::SeqCst);
                     let sent = tx2.send(Msg::Line(OutLine { text, target }));
                     sending2.store(false, Ordering::SeqCst);
+                    drop(gate);
                     if sent.is_err() {
                         break; // nobody is listening any more
                     }
@@ -495,7 +499,7 @@ fn run_step(
         }
         seen = now;
     }
-    muted.store(true, Ordering::SeqCst);
+    *muted.lock().unwrap_or_else(|e| e.into_inner()) = true;
     Ok(status?.code())
 }
 

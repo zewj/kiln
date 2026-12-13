@@ -222,6 +222,14 @@ impl Buffer {
         let mut fresh = Self::open(&path)?;
         fresh.sel = Selection::caret(fresh.line_start(line.min(fresh.len_lines() - 1)));
         fresh.edited_from = Some(0);
+        // Bookmarks stay on their line numbers, as far as the new text reaches.
+        let lines: Vec<usize> = self.bookmarks.iter().map(|&c| self.line_of(c)).collect();
+        fresh.bookmarks = lines
+            .into_iter()
+            .filter(|&l| l < fresh.len_lines())
+            .map(|l| fresh.line_start(l))
+            .collect();
+        fresh.bookmarks.dedup();
         *self = fresh;
         Ok(())
     }
@@ -2096,7 +2104,16 @@ impl Buffer {
     /// `r` widened to whole words at both ends; a caret's word.
     fn word_grown(&self, r: Range<usize>) -> Range<usize> {
         if r.is_empty() {
-            return self.word_at(r.start);
+            // Only a run of word chars, never the punctuation next to the caret.
+            let at = r.start;
+            let word = |i: usize| i < self.len_chars() && is_word(self.char_at(i));
+            return if word(at) {
+                self.word_range(at)
+            } else if at > 0 && word(at - 1) {
+                self.word_range(at - 1)
+            } else {
+                r
+            };
         }
         // Only word chars grow, so a selection ending in punctuation stays put.
         let edge = |i: usize| is_word(self.char_at(i)).then(|| self.word_range(i));
@@ -2156,7 +2173,9 @@ impl Buffer {
         let key = |b: &Self, l: usize| {
             let t = b.line_text(l);
             let p = line_prefix(&t);
-            (t[p.len()..].trim().is_empty(), p.trim_end().to_string())
+            // A bare indent stays in the key, so `if x:` and its indented body stay apart.
+            let k = if p.trim().is_empty() { p } else { p.trim_end() };
+            (t[p.len()..].trim().is_empty(), k.to_string())
         };
         let all = self.all();
         let mut blocks: Vec<(usize, usize)> = Vec::new();

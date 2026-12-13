@@ -574,3 +574,56 @@ mod tests {
         assert_eq!(super::preview("  fn a() {\n  b\n}\n"), "fn a() { ⏎ b ⏎ }");
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    use crate::buffer::{Buffer, Selection};
+
+    #[test]
+    fn review_expand_to_scope_from_before_closing_quote() {
+        let mut b = Buffer::from_str("f(a, \"bc d\")");
+        b.set_selection(Selection::caret(10)); // after `d`, before `"`
+        let mut got = vec![];
+        for _ in 0..5 {
+            b.expand_to_scope();
+            let r = b.selections()[0].range();
+            got.push(b.text()[r].to_string());
+        }
+        assert_eq!(
+            got,
+            ["d", "bc d", "\"bc d\"", "a, \"bc d\"", "(a, \"bc d\")"]
+        );
+    }
+
+    #[test]
+    fn review_wrap_paragraph_keeps_an_indented_line_separate() {
+        let mut b = Buffer::from_str("if x:\n    y = 1");
+        b.set_selection(Selection::caret(0));
+        b.wrap_paragraph(80);
+        assert_eq!(b.text(), "if x:\n    y = 1");
+    }
+
+    #[test]
+    fn review_reload_keeps_bookmarks() {
+        let path = std::env::temp_dir().join("kiln_review_bm.txt");
+        std::fs::write(&path, "a\nb\nc").unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.set_selection(Selection::caret(2));
+        b.toggle_bookmarks();
+        assert!(b.is_bookmarked(1));
+        b.reload().unwrap();
+        assert!(b.is_bookmarked(1), "reload dropped the bookmark");
+    }
+    #[test]
+    fn review_expand_to_scope_in_a_multi_line_file() {
+        let mut b = Buffer::from_str("x = f(a, \"bc d\")\r\nfor i in y: print(i)\r\n");
+        b.set_selection(Selection::caret(14));
+        let mut got = vec![];
+        for _ in 0..3 {
+            b.expand_to_scope();
+            let r = b.selections()[0].range();
+            got.push(b.text()[r].to_string());
+        }
+        assert_eq!(got, ["d", "bc d", "\"bc d\""]);
+    }
+}
