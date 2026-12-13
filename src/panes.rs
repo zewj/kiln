@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the workspace in the next step
-
 //! Side-by-side split panes, independent of GPUI.
 //!
 //! shortcut: a flat row of columns, no nested split tree (no vertical splits);
@@ -65,10 +63,12 @@ impl<T> Panes<T> {
         self.focused = i.min(self.items.len() - 1);
     }
 
+    #[cfg(test)]
     pub fn focus_left(&mut self) {
         self.focused = self.focused.saturating_sub(1);
     }
 
+    #[cfg(test)]
     pub fn focus_right(&mut self) {
         self.focus(self.focused + 1);
     }
@@ -101,6 +101,7 @@ impl<T> Panes<T> {
         self.items.len()
     }
 
+    #[allow(dead_code)] // pairs with len(); panes are never empty
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -140,6 +141,7 @@ impl<T> Panes<T> {
     }
 
     /// Pane under `x`, or `None` on a divider or outside `0..width`.
+    #[cfg(test)]
     pub fn index_at(&self, x: f32, width: f32, divider: f32) -> Option<usize> {
         self.layout(width, divider)
             .iter()
