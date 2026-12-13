@@ -147,6 +147,10 @@ impl Buffer {
     pub fn text(&self) -> String {
         self.rope.to_string()
     }
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
     }
@@ -410,6 +414,31 @@ impl Buffer {
         }
     }
 
+    /// Apply several `(range, text)` edits (ascending, disjoint) as one undo step, leaving
+    /// one caret after the first insertion. Undo brings back the cursors from before.
+    pub fn replace_many(&mut self, edits: Vec<(Range<usize>, String)>) {
+        let Some(first) = edits.first() else { return };
+        let (before, n) = (self.state(), self.undo.len());
+        // `edit` wants exactly one selection per part; set them directly (no merging).
+        let at = |r: &Range<usize>| Selection {
+            anchor: r.start,
+            head: r.end,
+        };
+        self.sel = at(&first.0);
+        self.extra = edits[1..].iter().map(|(r, _)| at(r)).collect();
+        self.goals.clear();
+        self.can_merge = false;
+        self.edit(edits);
+        self.extra.clear();
+        self.can_merge = false;
+        if self.undo.len() > n {
+            let after = self.state();
+            let last = self.undo.last_mut().unwrap();
+            last.before = before;
+            last.after = after;
+        }
+    }
+
     pub fn insert(&mut self, text: &str) {
         let parts = self
             .all()
@@ -598,6 +627,23 @@ impl Buffer {
         };
         self.can_merge = false;
         self.goals.clear();
+    }
+
+    /// Select each range (anchor at start); the first becomes the primary.
+    pub fn select_ranges(&mut self, ranges: &[Range<usize>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let v = ranges
+            .iter()
+            .map(|r| Selection {
+                anchor: r.start,
+                head: r.end,
+            })
+            .collect();
+        self.goals.clear();
+        self.set_all(v, 0);
+        self.can_merge = false;
     }
 
     /// Keep only the primary selection.
@@ -1187,6 +1233,44 @@ mod tests {
         b.redo();
         assert_eq!(b.text(), "axyb\ncxyd");
         assert_eq!(b.selections(), vec![c(3), c(8)]);
+    }
+
+    #[test]
+    fn replace_many_is_one_undo_step_and_restores_cursors() {
+        let mut b = multi("a1 a2 a3", &[c(0), c(8)], 8);
+        b.replace_many(vec![(0..2, "bb".into()), (6..8, "c".into())]);
+        assert_eq!(b.text(), "bb a2 c");
+        assert_eq!(b.selections().len(), 1, "extra cursors dropped");
+        b.undo();
+        assert_eq!(b.text(), "a1 a2 a3");
+        assert_eq!(b.selections(), vec![c(0), c(8)]);
+        assert_eq!(b.sel, c(8));
+        b.redo();
+        assert_eq!(b.text(), "bb a2 c");
+        assert_eq!(b.selections().len(), 1);
+    }
+
+    #[test]
+    fn replace_many_handles_touching_and_empty() {
+        let mut b = buf("abab", 0);
+        b.replace_many(vec![(0..2, "x".into()), (2..4, "".into())]);
+        assert_eq!(b.text(), "x");
+        b.replace_many(vec![]);
+        assert_eq!(b.text(), "x");
+        b.undo();
+        assert_eq!(b.text(), "abab");
+    }
+
+    #[test]
+    fn select_ranges_makes_first_primary() {
+        let mut b = buf("foo bar foo", 3);
+        b.select_ranges(&[0..3, 8..11]);
+        assert_eq!(b.sel, s(0, 3));
+        assert_eq!(b.selections(), vec![s(0, 3), s(8, 11)]);
+        b.insert("x");
+        assert_eq!(b.text(), "x bar x");
+        b.select_ranges(&[]);
+        assert_eq!(b.text(), "x bar x");
     }
 
     #[test]

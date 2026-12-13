@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired in next
-
 //! Sublime-style find/replace panel. Owns only its text fields and toggles; the owner
 //! listens for `FindEvent`s and runs `search.rs` against the active buffer.
 

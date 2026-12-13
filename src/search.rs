@@ -1,5 +1,3 @@
-#![allow(dead_code)] // shortcut: wired into the find panel later
-
 //! GPUI-free find/replace model. All positions are char indices into the rope.
 
 use regex::{Captures, Regex, RegexBuilder};

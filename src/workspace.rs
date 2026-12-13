@@ -1,19 +1,22 @@
 //! The window's root view: owns the open editors, the window title and the pickers.
 
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Selection};
 use crate::editor::{ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, themed};
 use crate::files::list_files;
+use crate::findbar::{FindBar, FindEvent};
 use crate::palette::{Picker, humanize};
 use crate::panes::Panes;
+use crate::search::{self, Query};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::tabbar::{TabInfo, tab_bar};
 use crate::tabs::Tabs;
 use gpui::{
     Action, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathPromptOptions, Pixels, Point, PromptLevel, StyledText, UTF16Selection, Window, actions,
-    canvas, div, prelude::*, px, rgb,
+    PathPromptOptions, Pixels, Point, PromptLevel, SharedString, StyledText, UTF16Selection,
+    Window, actions, canvas, div, prelude::*, px, rgb,
 };
+use regex::Regex;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -41,8 +44,23 @@ actions!(
         FocusPane2,
         FocusPane3,
         FocusPane4,
+        Find,
+        Replace,
+        FindNextMatch,
+        FindPrevMatch,
     ]
 );
+
+/// Most matches one search collects.
+const MATCH_LIMIT: usize = 100_000;
+
+/// Which match `goto_match` picks, relative to the primary selection.
+enum Step {
+    /// First at/after its start (incremental search while typing).
+    Here,
+    Next,
+    Prev,
+}
 
 /// Gap between split panes, also the divider's grab area.
 const DIVIDER: f32 = 4.;
@@ -68,6 +86,10 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-2", FocusPane2, c),
         K::new("ctrl-3", FocusPane3, c),
         K::new("ctrl-4", FocusPane4, c),
+        K::new("ctrl-f", Find, c),
+        K::new("ctrl-h", Replace, c),
+        K::new("f3", FindNextMatch, c),
+        K::new("shift-f3", FindPrevMatch, c),
         K::new("up", PickerUp, p),
         K::new("down", PickerDown, p),
         K::new("enter", PickerConfirm, p),
@@ -104,6 +126,9 @@ pub struct Workspace {
     title: String,
     /// Bumped per Goto Anything, so a slow file listing can't fill a newer picker.
     files_request: u64,
+    /// Find/replace panel; it searches the active editor's buffer.
+    find: Entity<FindBar>,
+    show_find: bool,
 }
 
 impl Workspace {
@@ -141,7 +166,14 @@ impl Workspace {
             }
         })
         .detach();
+        let find = cx.new(FindBar::new);
+        cx.subscribe_in(&find, window, |this, _, ev: &FindEvent, window, cx| {
+            this.on_find_event(ev, window, cx)
+        })
+        .detach();
         let mut ws = Self {
+            find,
+            show_find: false,
             sidebar,
             show_sidebar: true,
             root,
@@ -329,6 +361,144 @@ impl Workspace {
         if let Some(i) = self.panes.get(p).and_then(|t| t.active()) {
             self.activate_in(p, i, window, cx);
         }
+    }
+
+    // ---- find / replace ----
+
+    /// Show the find panel, prefilled from a non-empty single-line primary selection.
+    fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.active_editor().read(cx).buffer().selected_text();
+        let prefill = (!text.is_empty() && !text.contains('\n')).then_some(text);
+        self.show_find = true;
+        self.find.update(cx, |f, cx| {
+            f.show_replace(replace, cx);
+            match prefill {
+                Some(t) => f.set_query_text(&t, cx),
+                None => f.set_status(SharedString::default(), cx),
+            }
+            f.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find = false;
+        window.focus(&self.active_editor().focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn on_find_event(&mut self, ev: &FindEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            FindEvent::QueryChanged(q) => self.goto_match(q, Step::Here, cx),
+            FindEvent::Next => {
+                let q = self.find.read(cx).query();
+                self.goto_match(&q, Step::Next, cx)
+            }
+            FindEvent::Prev => {
+                let q = self.find.read(cx).query();
+                self.goto_match(&q, Step::Prev, cx)
+            }
+            FindEvent::FindAll => self.select_all_matches(window, cx),
+            FindEvent::Replace(with) => self.replace_next(with, cx),
+            FindEvent::ReplaceAll(with) => self.replace_all(with, cx),
+            FindEvent::Close => self.close_find(window, cx),
+        }
+    }
+
+    fn set_find_status(&self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.find.update(cx, |f, cx| f.set_status(text, cx));
+    }
+
+    /// The compiled query, or `None` after showing why not (nothing for an empty query).
+    fn compile(&self, q: &Query, cx: &mut Context<Self>) -> Option<Regex> {
+        search::compile(q)
+            .map_err(|e| self.set_find_status(if q.text.is_empty() { "" } else { &e }, cx))
+            .ok()
+    }
+
+    /// Matches in the active buffer; recomputed each time since the buffer may have changed.
+    fn matches(&self, re: &Regex, cx: &Context<Self>) -> Vec<Range<usize>> {
+        let buffer = self.active_editor().read(cx).buffer();
+        search::find_all(buffer.rope(), re, MATCH_LIMIT)
+    }
+
+    /// Select the match `step` picks relative to the primary selection.
+    fn goto_match(&mut self, q: &Query, step: Step, cx: &mut Context<Self>) {
+        let Some(re) = self.compile(q, cx) else {
+            return;
+        };
+        let matches = self.matches(&re, cx);
+        let ed = self.active_editor().clone();
+        let sel = ed.read(cx).buffer().sel.range();
+        let (pos, forward) = match step {
+            Step::Here => (sel.start, true),
+            // Past the current match, so repeated Enter advances; a bare caret keeps its spot.
+            Step::Next => (sel.start + usize::from(!sel.is_empty()), true),
+            Step::Prev => (sel.start, false),
+        };
+        let Some(i) = search::next_from(&matches, pos, forward) else {
+            return self.set_find_status("No results", cx);
+        };
+        let r = matches[i].clone();
+        ed.update(cx, |ed, cx| {
+            ed.act(cx, |b| {
+                b.set_selection(Selection {
+                    anchor: r.start,
+                    head: r.end,
+                })
+            })
+        });
+        self.set_find_status(format!("{} of {}", i + 1, matches.len()), cx);
+    }
+
+    fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.find.read(cx).query();
+        let Some(re) = self.compile(&q, cx) else {
+            return;
+        };
+        let matches = self.matches(&re, cx);
+        if matches.is_empty() {
+            return self.set_find_status("No results", cx);
+        }
+        self.active_editor()
+            .update(cx, |ed, cx| ed.act(cx, |b| b.select_ranges(&matches)));
+        self.close_find(window, cx);
+    }
+
+    /// Replace the selected match (if the selection is one), then go to the next match.
+    fn replace_next(&mut self, with: &str, cx: &mut Context<Self>) {
+        let q = self.find.read(cx).query();
+        let Some(re) = self.compile(&q, cx) else {
+            return;
+        };
+        let matches = self.matches(&re, cx);
+        let ed = self.active_editor().clone();
+        let b = ed.read(cx).buffer();
+        let sel = b.sel.range();
+        let edit = matches
+            .iter()
+            .position(|m| *m == sel)
+            .and_then(|i| search::replace_one(b.rope(), &re, with, q.regex, i));
+        if let Some((range, text)) = edit {
+            ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace(range, &text)));
+        }
+        self.goto_match(&q, Step::Next, cx);
+    }
+
+    fn replace_all(&mut self, with: &str, cx: &mut Context<Self>) {
+        let q = self.find.read(cx).query();
+        let Some(re) = self.compile(&q, cx) else {
+            return;
+        };
+        let ed = self.active_editor().clone();
+        let edits = search::replace_all(ed.read(cx).buffer().rope(), &re, with, q.regex);
+        let n = edits.len();
+        if n == 0 {
+            return self.set_find_status("No results", cx);
+        }
+        ed.update(cx, |ed, cx| ed.act(cx, |b| b.replace_many(edits)));
+        self.set_find_status(format!("Replaced {n}"), cx);
     }
 
     /// Each pane (tab bar over its active editor) with a draggable divider between panes.
@@ -707,6 +877,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.focus_pane(1, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.focus_pane(2, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.focus_pane(3, w, cx)))
+            .on_action(cx.listener(|this, _: &Find, w, cx| this.open_find(false, w, cx)))
+            .on_action(cx.listener(|this, _: &Replace, w, cx| this.open_find(true, w, cx)))
+            .on_action(cx.listener(|this, _: &FindNextMatch, _, cx| {
+                let q = this.find.read(cx).query();
+                this.goto_match(&q, Step::Next, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevMatch, _, cx| {
+                let q = this.find.read(cx).query();
+                this.goto_match(&q, Step::Prev, cx)
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let Some((d, last)) = this.divider_drag else {
                     return;
@@ -732,7 +912,15 @@ impl Render for Workspace {
                     .min_w_0()
                     .h_full()
                     .flex()
-                    .children(self.render_panes(window, cx)),
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .children(self.render_panes(window, cx)),
+                    )
+                    .when(self.show_find, |d| d.child(self.find.clone())),
             )
             .children(self.render_palette(cx))
     }
