@@ -979,6 +979,9 @@ impl Workspace {
         let Some(path) = ed.path().map(Path::to_path_buf) else {
             return self.set_status("Not saved to a file yet".into(), cx);
         };
+        if ed.image.is_some() {
+            return self.set_status("No unsaved changes".into(), cx);
+        }
         let (name, new) = (ed.file_name(), ed.buffer().rope().to_string());
         let old = match Buffer::open_as(&path, ed.buffer().forced_encoding) {
             Ok(b) => b.rope().to_string(),

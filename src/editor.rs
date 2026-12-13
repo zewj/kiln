@@ -827,7 +827,10 @@ impl Editor {
 
     pub fn with_buffer(mut buffer: Buffer, cx: &mut Context<Self>) -> Self {
         // An image's path stays out of the buffer, so nothing can save text over the file.
-        let image = buffer.path.take_if(|p| crate::image_view::is_image(p));
+        // Unsaved text (a session's) or a file not written yet stays a text tab.
+        let stub = !buffer.dirty && buffer.len_chars() == 0;
+        let image =
+            (buffer.path).take_if(|p| stub && p.is_file() && crate::image_view::is_image(p));
         let mut ed = Self {
             highlighter: Highlighter::for_buffer_lazy(&buffer),
             buffer,
@@ -1679,8 +1682,13 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
-        if self.image.is_some() {
-            return;
+        if let Some(image) = &mut self.image {
+            // Edits don't reach an image; a rename (which sets the path) does.
+            let mut scratch = Buffer::default();
+            scratch.path = Some(image.path.clone());
+            f(&mut scratch);
+            image.path = scratch.path.unwrap_or_else(|| image.path.clone());
+            return cx.notify();
         }
         self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         self.buffer.tracked(f);

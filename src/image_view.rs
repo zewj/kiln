@@ -6,7 +6,7 @@ use crate::buffer::Buffer;
 use crate::editor::{Editor, ui};
 use gpui::{
     AnyElement, App, Context, FocusHandle, ImgResourceLoader, MouseButton, ObjectFit, Resource,
-    SharedString, StyledImage, Task, Window, div, img, prelude::*, px,
+    SMOOTH_SVG_SCALE_FACTOR, SharedString, StyledImage, Task, Window, div, img, prelude::*, px,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -226,10 +226,13 @@ fn resource(path: &Path) -> Resource {
     Resource::Path(Arc::from(path))
 }
 
+fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
 fn read(path: &Path) -> Loaded {
-    let svg = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let svg = is_svg(path);
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() <= MAX_BYTES => {
             let ok = std::fs::read(path)
@@ -259,12 +262,23 @@ pub fn render(
     let (body, dims) = match (&view.loaded, decoded) {
         (Some((_, Ok(_))), Some(Ok(image))) => {
             let s = image.size(0);
-            let (w, h) = (s.width.0.max(0) as u32, s.height.0.max(0) as u32);
-            if w == 0 || h == 0 || w.max(h) > MAX_SIDE {
+            // gpui renders an SVG at twice its size, for smooth scaling.
+            let scale = if is_svg(&view.path) {
+                SMOOTH_SVG_SCALE_FACTOR
+            } else {
+                1.
+            };
+            let (w, h) = (
+                s.width.0.max(0) as f32 / scale,
+                s.height.0.max(0) as f32 / scale,
+            );
+            if w < 1. || h < 1. || w.max(h) > MAX_SIDE as f32 {
                 (note(CANT), None)
             } else {
-                let el = img(image).size_full().object_fit(ObjectFit::ScaleDown);
-                (el.into_any_element(), Some((w, h)))
+                // A box of the image's own size, shrunk to fit; the image scales down into it.
+                let pic = img(image).size_full().object_fit(ObjectFit::ScaleDown);
+                let fit = div().w(px(w)).h(px(h)).max_w_full().max_h_full().child(pic);
+                (fit.into_any_element(), Some((w as u32, h as u32)))
             }
         }
         (None, _) | (Some((_, Ok(_))), None) => (note("Loading\u{2026}"), None),
