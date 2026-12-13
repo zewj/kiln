@@ -20,10 +20,17 @@ pub fn frame(msg: &Value) -> Vec<u8> {
     out
 }
 
+/// The largest message body taken; a bigger Content-Length is dropped as garbage.
+const MAX_BODY: usize = 64 << 20;
+/// The most bytes kept while looking for a header's end.
+const MAX_HEADER: usize = 64 << 10;
+
 /// Splits a byte stream into messages; bytes may arrive cut anywhere.
 #[derive(Default)]
 pub struct Framer {
     buf: Vec<u8>,
+    /// `buf` before this holds no header end (so a push doesn't rescan it).
+    scanned: usize,
 }
 
 impl Framer {
@@ -31,26 +38,44 @@ impl Framer {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// The next whole message, if one has arrived. A body that is not JSON is skipped.
+    /// The next whole message, if one has arrived. A body that is not JSON is skipped; a
+    /// header without a usable length is dropped and reading resyncs at the next one.
     pub fn next(&mut self) -> Option<Value> {
         loop {
-            let end = self.buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let from = self.scanned.saturating_sub(3);
+            let Some(end) = (self.buf[from..].windows(4))
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| from + i)
+            else {
+                self.scanned = self.buf.len();
+                if self.buf.len() > MAX_HEADER {
+                    // No header end in sight: keep only what could start one.
+                    self.buf.drain(..self.buf.len() - 3);
+                    self.scanned = 0;
+                }
+                return None;
+            };
+            self.scanned = end;
             let head = String::from_utf8_lossy(&self.buf[..end]);
+            // A suffix match: bytes left from a dropped message may run into the key.
             let len = head.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("content-length")
+                let k = k.trim().to_ascii_lowercase();
+                k.ends_with("content-length")
                     .then(|| v.trim().parse::<usize>().ok())?
             });
             let start = end + 4;
-            let Some(len) = len else {
-                self.buf.drain(..start); // no length: drop the header and resync
+            let Some(len) = len.filter(|&n| n <= MAX_BODY) else {
+                self.buf.drain(..start); // no usable length: drop the header and resync
+                self.scanned = 0;
                 continue;
             };
-            if self.buf.len() < start + len {
+            let stop = start.checked_add(len)?;
+            if self.buf.len() < stop {
                 return None;
             }
-            let body: Vec<u8> = self.buf.drain(..start + len).skip(start).collect();
+            let body: Vec<u8> = self.buf.drain(..stop).skip(start).collect();
+            self.scanned = 0;
             if let Ok(v) = serde_json::from_slice(&body) {
                 return Some(v);
             }
@@ -60,41 +85,123 @@ impl Framer {
 
 // ---- Positions: LSP counts UTF-16 code units per line ----
 
-/// (line, UTF-16 column) of char offset `at`.
+/// Whether `s` holds a line break ropey counts but LSP doesn't (VT, FF, NEL, U+2028,
+/// U+2029). A byte scan first: only chunks with a possible lead byte decode their chars.
+fn odd_breaks(s: ropey::RopeSlice) -> bool {
+    s.chunks().any(|c| {
+        c.bytes().any(|b| matches!(b, 0x0b | 0x0c | 0xc2 | 0xe2))
+            && c.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
+    })
+}
+
+/// Whether the char at `i` ends an LSP line: `\n`, or `\r` not followed by `\n`.
+fn lsp_break(rope: &Rope, i: usize, c: char) -> bool {
+    c == '\n' || (c == '\r' && rope.get_char(i + 1) != Some('\n'))
+}
+
+/// (line, UTF-16 column) of char offset `at`. Lines end at `\n`, `\r\n` or `\r` only.
 pub fn to_lsp(rope: &Rope, at: usize) -> (u32, u32) {
     let at = at.min(rope.len_chars());
-    let line = rope.char_to_line(at);
-    let col = rope.char_to_utf16_cu(at) - rope.char_to_utf16_cu(rope.line_to_char(line));
+    let (line, start) = if odd_breaks(rope.slice(..at)) {
+        let (mut line, mut start) = (0, 0);
+        for (i, c) in rope.slice(..at).chars().enumerate() {
+            if lsp_break(rope, i, c) {
+                (line, start) = (line + 1, i + 1);
+            }
+        }
+        (line, start)
+    } else {
+        let line = rope.char_to_line(at);
+        (line, rope.line_to_char(line))
+    };
+    let col = rope.char_to_utf16_cu(at) - rope.char_to_utf16_cu(start);
     (line as u32, col as u32)
 }
 
 /// Char offset of an LSP position, clamped into the text (answers can be for an older text).
-pub fn from_lsp(rope: &Rope, (line, col): (u32, u32)) -> usize {
-    let line = line as usize;
-    if line >= rope.len_lines() {
-        return rope.len_chars();
+pub fn from_lsp(rope: &Rope, pos: (u32, u32)) -> usize {
+    LspLines::new(rope).char_of(pos)
+}
+
+/// A text's LSP lines, for converting many positions: the scan for line breaks LSP doesn't
+/// count runs once, and only a text that has some lists its line starts.
+pub struct LspLines<'a> {
+    rope: &'a Rope,
+    starts: Option<Vec<usize>>,
+}
+
+impl<'a> LspLines<'a> {
+    pub fn new(rope: &'a Rope) -> Self {
+        let starts = odd_breaks(rope.slice(..)).then(|| {
+            let mut starts = vec![0];
+            for (i, c) in rope.chars().enumerate() {
+                if lsp_break(rope, i, c) {
+                    starts.push(i + 1);
+                }
+            }
+            starts
+        });
+        Self { rope, starts }
     }
-    let start = rope.line_to_char(line);
-    let end = if line + 1 < rope.len_lines() {
-        rope.line_to_char(line + 1) - 1 // before the newline
-    } else {
-        rope.len_chars()
-    };
-    let base = rope.char_to_utf16_cu(start);
-    let max = rope.char_to_utf16_cu(end) - base;
-    // utf16_cu_to_char rounds a position inside a surrogate pair down to its char.
-    rope.utf16_cu_to_char(base + (col as usize).min(max))
+
+    /// Char offset of an LSP position, clamped into the text.
+    pub fn char_of(&self, (line, col): (u32, u32)) -> usize {
+        let (rope, line) = (self.rope, line as usize);
+        let len = rope.len_chars();
+        let (start, end) = match &self.starts {
+            Some(starts) => {
+                let Some(&start) = starts.get(line) else {
+                    return len;
+                };
+                let end = (start..len)
+                    .find(|&i| matches!(rope.char(i), '\n' | '\r'))
+                    .unwrap_or(len);
+                (start, end)
+            }
+            None => {
+                if line >= rope.len_lines() {
+                    return len;
+                }
+                let end = if line + 1 < rope.len_lines() {
+                    rope.line_to_char(line + 1) - 1 // before the newline
+                } else {
+                    len
+                };
+                (rope.line_to_char(line), end)
+            }
+        };
+        let base = rope.char_to_utf16_cu(start);
+        let max = rope.char_to_utf16_cu(end) - base;
+        // utf16_cu_to_char rounds a position inside a surrogate pair down to its char.
+        rope.utf16_cu_to_char(base + (col as usize).min(max))
+    }
 }
 
 // ---- URIs ----
 
+/// `file:///C:/x`, `file:///home/x`, or `file://server/share/x` for a UNC path.
 pub fn path_to_uri(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    let s = match s.strip_prefix("//?/") {
+        Some(unc) if unc.starts_with("UNC/") => format!("/{}", &unc[3..]),
+        Some(local) => local.to_string(),
+        None => s,
+    };
+    // "//server/share/x": the server is the authority.
+    let (host, path) = match s.strip_prefix("//") {
+        Some(unc) => unc.split_at(unc.find('/').unwrap_or(unc.len())),
+        None => ("", s.as_str()),
+    };
     let mut out = String::from("file://");
-    if !s.starts_with('/') {
+    encode_into(&mut out, host);
+    if !path.starts_with('/') {
         out.push('/');
     }
+    encode_into(&mut out, path);
+    out
+}
+
+fn encode_into(out: &mut String, s: &str) {
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' | b':' => {
@@ -103,16 +210,14 @@ pub fn path_to_uri(p: &Path) -> String {
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
-    out
 }
 
-pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let bytes = rest.as_bytes();
+fn decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
     let mut raw = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let hex = rest
+        let hex = s
             .get(i + 1..i + 3)
             .and_then(|h| u8::from_str_radix(h, 16).ok());
         match (bytes[i], hex) {
@@ -126,7 +231,20 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
             }
         }
     }
-    let s = String::from_utf8(raw).ok()?;
+    String::from_utf8(raw).ok()
+}
+
+/// The path of a `file:` URI; an authority other than `localhost` is a UNC server.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = decode(host)?;
+    let path = decode(path)?;
+    let s = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        path
+    } else {
+        format!("//{host}{path}")
+    };
     if cfg!(windows) {
         // "/C:/x" -> "C:\x"
         let s = s
@@ -153,8 +271,13 @@ pub struct Diag {
 impl Diag {
     /// Its char range in `rope`, clamped.
     pub fn range(&self, rope: &Rope) -> Range<usize> {
-        let s = from_lsp(rope, self.start);
-        s..from_lsp(rope, self.end).max(s)
+        self.range_in(&LspLines::new(rope))
+    }
+
+    /// Its char range in `lines`' text, clamped.
+    pub fn range_in(&self, lines: &LspLines) -> Range<usize> {
+        let s = lines.char_of(self.start);
+        s..lines.char_of(self.end).max(s)
     }
 }
 
@@ -775,7 +898,16 @@ impl Lsp {
             s.pending.insert(0, 0, Req::Init);
             let key = key.clone();
             cx.spawn(async move |this, cx| {
+                let mut taken = 0u32;
                 while let Some(msg) = rx.next().await {
+                    // A ready channel never yields: let the UI run between batches, so a
+                    // flooding server can't freeze the window.
+                    taken += 1;
+                    if taken.is_multiple_of(64) {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1))
+                            .await;
+                    }
                     if this
                         .update(cx, |l, cx| l.on_message(&key, msg, cx))
                         .is_err()
@@ -1448,5 +1580,92 @@ while True:
         assert!(!client.running(), "exit ends the server");
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- review6: failing tests ----
+
+    #[test]
+    fn review6_framer_resyncs_after_an_absurd_content_length() {
+        // A bogus huge length makes `next` wait for ever while `buf` grows with every later
+        // message: the server goes silent and memory is unbounded.
+        let mut f = Framer::default();
+        f.push(b"Content-Length: 99999999999\r\n\r\n");
+        f.push(&frame(&json!({"a": 1})));
+        assert_eq!(f.next(), Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn review6_framer_content_length_overflow_does_not_panic() {
+        // start + len overflows (debug: panic on the reader thread; release: wraps).
+        let mut f = Framer::default();
+        f.push(b"Content-Length: 18446744073709551615\r\n\r\n{}");
+        f.push(&frame(&json!({"a": 1})));
+        assert_eq!(f.next(), Some(json!({"a": 1})));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review6_unc_paths_round_trip() {
+        for (p, u) in [
+            (r"\\server\share\a b.rs", "file://server/share/a%20b.rs"),
+            (r"\\?\UNC\server\share\a.rs", "file://server/share/a.rs"),
+            (r"\\?\C:\x\a.rs", "file:///C:/x/a.rs"),
+        ] {
+            assert_eq!(path_to_uri(Path::new(p)), u);
+        }
+        let unc = Some(PathBuf::from(r"\\server\share\a b.rs"));
+        assert_eq!(uri_to_path("file://server/share/a%20b.rs"), unc);
+        assert_eq!(uri_to_path("file:////server/share/a%20b.rs"), unc);
+    }
+
+    #[test]
+    fn review6_framer_drops_endless_header_garbage() {
+        let mut f = Framer::default();
+        for _ in 0..1000 {
+            f.push(&[b'x'; 1000]);
+            assert_eq!(f.next(), None);
+        }
+        assert!(f.buf.len() <= MAX_HEADER + 1000);
+        f.push(&frame(&json!({"a": 1})));
+        assert_eq!(f.next(), Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn review6_lsp_positions_after_a_form_feed_round_trip() {
+        let r = Rope::from_str("a\x0cb\r\nx\ry\u{2028}z\n");
+        assert_eq!(to_lsp(&r, 7), (2, 0));
+        assert_eq!(to_lsp(&r, 9), (2, 2));
+        assert_eq!(from_lsp(&r, (0, 99)), 3);
+        for at in 0..=r.len_chars() {
+            if r.get_char(at.wrapping_sub(1)) == Some('\r') && r.get_char(at) == Some('\n') {
+                continue; // inside a \r\n
+            }
+            assert_eq!(from_lsp(&r, to_lsp(&r, at)), at, "at {at}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review6_unc_and_localhost_uris() {
+        // RFC 8089 forms servers send: the authority is the UNC host / localhost.
+        assert_eq!(
+            uri_to_path("file://server/share/a.rs"),
+            Some(PathBuf::from(r"\\server\share\a.rs"))
+        );
+        assert_eq!(
+            uri_to_path("file://localhost/C:/x/a.rs"),
+            Some(PathBuf::from(r"C:\x\a.rs"))
+        );
+    }
+
+    #[test]
+    fn review6_lsp_lines_break_only_at_newlines() {
+        // LSP lines end at \n, \r\n, \r only; ropey also breaks at form feed, U+2028 etc., so
+        // every position after one is a line off (diagnostics, hover, F12, completion).
+        let rope = Rope::from_str("a\x0cb\nerr\n");
+        assert_eq!(from_lsp(&rope, (1, 0)), 4);
+        assert_eq!(to_lsp(&rope, 4), (1, 0));
+        let rope = Rope::from_str("a\u{2028}b\nerr\n");
+        assert_eq!(from_lsp(&rope, (1, 0)), 4);
     }
 }

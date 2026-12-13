@@ -705,6 +705,10 @@ impl WrapView {
     }
 }
 
+/// Vintage's register when `vintage_use_clipboard` is off: what the last yank or delete took.
+struct ViRegister(String);
+impl gpui::Global for ViRegister {}
+
 pub struct Editor {
     buffer: Buffer,
     focus_handle: FocusHandle,
@@ -1558,10 +1562,17 @@ impl Editor {
             _ => return,
         };
         cx.stop_propagation();
-        if self.vintage.wants_clipboard(k)
-            && let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
-        {
-            self.vintage.set_clipboard(&text);
+        // Off, vi's register is shared by the tabs but kept off the system clipboard.
+        let use_clipboard = crate::settings::get(cx).vintage_use_clipboard;
+        if self.vintage.wants_clipboard(k) {
+            let text = if use_clipboard {
+                cx.read_from_clipboard().and_then(|i| i.text())
+            } else {
+                cx.try_global::<ViRegister>().map(|r| r.0.clone())
+            };
+            if let Some(text) = text {
+                self.vintage.set_clipboard(&text);
+            }
         }
         let mut v = std::mem::take(&mut self.vintage);
         let mut effect = Effect::None;
@@ -1570,10 +1581,11 @@ impl Editor {
         let close = || Box::new(crate::workspace::CloseTab);
         match effect {
             Effect::None => {}
-            Effect::Yank(text) => {
+            Effect::Yank(text) if use_clipboard => {
                 crate::commands2::remember_clip(&text, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            Effect::Yank(text) => cx.set_global(ViRegister(text)),
             Effect::Save => window.dispatch_action(Box::new(Save), cx),
             Effect::Close => window.dispatch_action(close(), cx),
             Effect::SaveClose => {
@@ -3069,9 +3081,10 @@ impl Element for TextArea {
             .collect();
         let hunks = ed.hunks.clone();
         // LSP diagnostics as (chars, colour); an empty range still marks one char.
+        let lsp_lines = crate::lsp::LspLines::new(b.rope());
         let diag_marks: Vec<(Range<usize>, u32)> = (ed.lsp.diags.iter())
             .map(|d| {
-                let r = d.range(b.rope());
+                let r = d.range_in(&lsp_lines);
                 let c = crate::lsp::severity_color(d.severity);
                 (r.start..r.end.max(r.start + 1), c)
             })

@@ -56,6 +56,9 @@ pub struct Settings {
     pub vintage: bool,
     /// With `vintage`, new tabs start in command mode rather than insert mode.
     pub vintage_start_in_command_mode: bool,
+    /// With `vintage`, yanks and deletes go to the system clipboard and `p` pastes from it;
+    /// off, they use vi's own register.
+    pub vintage_use_clipboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -142,6 +145,7 @@ impl Default for Settings {
             ]),
             vintage: false,
             vintage_start_in_command_mode: false,
+            vintage_use_clipboard: false,
         }
     }
 }
@@ -319,6 +323,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "vintage": false,
     // With "vintage", new tabs start in command mode instead of insert mode.
     "vintage_start_in_command_mode": false,
+    // With "vintage", yanks and deletes go to the system clipboard and p pastes from it. Off,
+    // as in Sublime, they use vi's own register.
+    "vintage_use_clipboard": false,
     // Language servers by syntax name, started on the first file of that syntax. An entry here
     // is merged over the built-in one: "Rust" (rust-analyzer) is on; "Python" (pyright),
     // "TypeScript"/"JavaScript" (typescript-language-server), "C"/"C++" (clangd) are off.
@@ -722,9 +729,35 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
     (!errors.is_empty()).then(|| errors.join("; "))
 }
 
-/// Put a project's settings over settings.json (empty: none) and reload. Returns the problems
-/// found, if any. App-wide: the last project opened in any window wins.
-pub fn set_overrides(overrides: Overrides, cx: &mut App) -> Option<String> {
+/// The project settings of each window that has a project, the latest last.
+#[derive(Default)]
+struct ProjectOverrides(Vec<(gpui::EntityId, Overrides)>);
+impl Global for ProjectOverrides {}
+
+/// Record `owner`'s project settings (None: it has no project, or is gone) and return the
+/// ones that apply: the latest still open.
+fn record_overrides(
+    list: &mut Vec<(gpui::EntityId, Overrides)>,
+    owner: gpui::EntityId,
+    overrides: Option<Overrides>,
+) -> Overrides {
+    list.retain(|(id, _)| *id != owner);
+    if let Some(o) = overrides {
+        list.push((owner, o));
+    }
+    list.last().map(|(_, o)| o.clone()).unwrap_or_default()
+}
+
+/// Put window `owner`'s project settings (None: no project) over settings.json and reload.
+/// Returns the problems found, if any. App-wide: the last project opened in a window that is
+/// still open wins.
+pub fn set_overrides(
+    owner: gpui::EntityId,
+    overrides: Option<Overrides>,
+    cx: &mut App,
+) -> Option<String> {
+    let list = &mut cx.default_global::<ProjectOverrides>().0;
+    let overrides = record_overrides(list, owner, overrides);
     let c = cx.try_global::<Config>()?;
     if c.overrides == overrides {
         return None;
@@ -768,6 +801,22 @@ mod tests {
     fn strip_jsonc_leaves_strings_alone() {
         let src = r#"{"url": "http://x//y", "c": "/* no */", "q": "say \"//hi\" \\", "z": "a\\"}"#;
         assert_eq!(strip_jsonc(src), src);
+    }
+
+    #[test]
+    fn closing_a_project_window_brings_back_the_previous_projects_settings() {
+        let (a, b) = (gpui::EntityId::from(1u64), gpui::EntityId::from(2u64));
+        let o = |n: i64| {
+            serde_json::json!({ "tab_size": n })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let mut list = vec![];
+        assert_eq!(record_overrides(&mut list, a, Some(o(2))), o(2));
+        assert_eq!(record_overrides(&mut list, b, Some(o(3))), o(3));
+        assert_eq!(record_overrides(&mut list, b, None), o(2));
+        assert_eq!(record_overrides(&mut list, a, None), Overrides::new());
     }
 
     #[test]
