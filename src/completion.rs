@@ -101,7 +101,13 @@ pub fn suggest_all(indexes: &[&WordIndex], prefix: &str, limit: usize) -> Vec<St
     // fuzzy::score allocates a DP table per word, so only run it when prefix hits leave room.
     if hits.len() < limit {
         hits.extend(counts.iter().filter_map(|(&w, &n)| {
-            if starts_with_ignore_case(w, prefix) || !is_subsequence(prefix, w) {
+            // Fuzzy hits must still start with the prefix's first letter, as in Sublime;
+            // otherwise any long name scattered with those letters shows up.
+            let first = prefix.chars().next().map(|c| c.to_lowercase().next());
+            if starts_with_ignore_case(w, prefix)
+                || w.chars().next().map(|c| c.to_lowercase().next()) != first
+                || !is_subsequence(prefix, w)
+            {
                 return None;
             }
             fuzzy::score(prefix, w).map(|(s, _)| key(2, s, w, n))
@@ -219,6 +225,13 @@ mod tests {
             suggest(&i, "foo", 10),
             ["foo_x", "foobar", "FooBig", "fxoo"]
         );
+    }
+
+    #[test]
+    fn fuzzy_suggestions_start_with_the_prefix_first_letter() {
+        // "hello" is scattered through the long names, but they don't start with h.
+        let i = idx("schedule_long_press_timer cached_view_follows help_lookup");
+        assert_eq!(suggest(&i, "hello", 10), ["help_lookup"]);
     }
 
     #[test]
