@@ -53,6 +53,10 @@ pub struct Tab {
     pub mtime: Option<SystemTime>,
     /// Set Syntax's choice, or None for the syntax the path picks.
     pub syntax: Option<String>,
+    /// Whether the text is written back with lone CR (old Mac) line ends.
+    pub cr: bool,
+    /// What the text is written back as.
+    pub encoding: crate::encoding::Encoding,
 }
 
 /// What autosave compares to see whether anything changed since its last write.
@@ -255,6 +259,8 @@ mod tests {
                             crlf: true,
                             mtime: Some(t),
                             syntax: Some("Python".into()),
+                            cr: false,
+                            encoding: crate::encoding::Encoding::Utf16Be,
                         },
                         unsaved(None, "untitled"),
                     ],
@@ -284,6 +290,7 @@ mod tests {
         let s = load(&d).unwrap();
         assert_eq!(s.panes[0].tabs[0].text.as_deref(), Some("hi"));
         assert_eq!(s.panes[0].tabs[0].syntax, None);
+        assert_eq!(s.panes[0].tabs[0].encoding, crate::encoding::Encoding::Utf8);
     }
 
     fn snapshot(version: u64, caret: usize) -> Snapshot {

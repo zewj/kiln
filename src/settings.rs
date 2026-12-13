@@ -13,8 +13,7 @@ use std::{
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const KEYMAP_FILE: &str = "keymap.json";
 
-// shortcut: tab_size does not reach the minimap (minimap.rs TAB) or Ctrl+] / Ctrl+[ (buffer.rs
-// indent/outdent, which use 4 spaces); pass Settings::indent_unit / tab_size there.
+// shortcut: tab_size does not reach the minimap (minimap.rs TAB); pass Buffer::indent_style there.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -23,6 +22,8 @@ pub struct Settings {
     pub line_height: f32,
     pub tab_size: usize,
     pub translate_tabs_to_spaces: bool,
+    /// Use a file's own tabs or space width when it has indented lines.
+    pub detect_indentation: bool,
     pub theme: String,
     pub minimap: bool,
     pub sidebar: bool,
@@ -43,6 +44,7 @@ impl Default for Settings {
             line_height: 22.,
             tab_size: 4,
             translate_tabs_to_spaces: true,
+            detect_indentation: true,
             theme: crate::highlight::DEFAULT_THEME.into(),
             minimap: true,
             sidebar: true,
@@ -68,15 +70,6 @@ impl Settings {
             self.font_family = Settings::default().font_family;
         }
         self
-    }
-
-    /// What the Tab key inserts: `tab_size` spaces, or a tab character.
-    pub fn indent_unit(&self) -> String {
-        if self.translate_tabs_to_spaces {
-            " ".repeat(self.tab_size)
-        } else {
-            "\t".into()
-        }
     }
 }
 
@@ -185,6 +178,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "tab_size": 4,
     // false: the Tab key inserts a tab character.
     "translate_tabs_to_spaces": true,
+    // Follow a file's own indentation (tabs, or 2/4/8 spaces) over the two settings above.
+    "detect_indentation": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
     // Closing the window keeps unsaved changes without asking, and the next launch without a
@@ -838,16 +833,6 @@ mod tests {
         assert_eq!(zoomed(&base, -100).font_size, 6.);
         assert_eq!(zoomed(&base, 100).font_size, 72.);
         assert!(zoomed(&base, -100).line_height >= 6.);
-    }
-
-    #[test]
-    fn indent_unit_follows_tab_settings() {
-        let mut s = Settings::default();
-        assert_eq!(s.indent_unit(), "    ");
-        s.tab_size = 2;
-        assert_eq!(s.indent_unit(), "  ");
-        s.translate_tabs_to_spaces = false;
-        assert_eq!(s.indent_unit(), "\t");
     }
 
     #[test]

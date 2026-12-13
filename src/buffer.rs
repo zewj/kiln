@@ -9,6 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "buffer_format.rs"]
+mod format;
+pub use format::detect_indent;
+
 /// A buffer's selections, primary first.
 #[derive(Clone, Debug)]
 pub struct SavedSelections(Vec<Selection>);
@@ -113,6 +117,17 @@ pub struct Buffer {
     can_merge: bool,
     pub path: Option<PathBuf>,
     pub crlf: bool,
+    /// Old Mac line ends: lone `\r`, written back on save. Never set with `crlf`.
+    pub cr: bool,
+    /// What a save writes the text as.
+    pub encoding: crate::encoding::Encoding,
+    /// Reopen with Encoding's choice: reloads decode as this instead of guessing.
+    pub forced_encoding: Option<crate::encoding::Encoding>,
+    /// The file's own indentation, from `detect_indent` at open.
+    detected_indent: Option<(bool, Option<usize>)>,
+    /// Indent Using Spaces / Tab Width / Convert Indentation's choice for this buffer.
+    pub use_spaces: Option<bool>,
+    pub tab_width: Option<usize>,
     /// Text differs from the last save (or open); derived from `saved_at`.
     pub dirty: bool,
     /// `undo.len()` at the last save (or open).
@@ -170,15 +185,19 @@ pub fn word_hits(text: &str, word: &str) -> Vec<Range<usize>> {
 impl Buffer {
     pub fn from_str(text: &str) -> Self {
         let crlf = text.contains("\r\n");
+        let cr = !crlf && text.contains('\r') && !text.contains('\n');
         // Copying the whole text to normalise it was ~1 ms of a 4 MB open; skip it for LF files.
         let rope = if crlf {
             Rope::from_str(&text.replace("\r\n", "\n"))
+        } else if cr {
+            Rope::from_str(&text.replace('\r', "\n"))
         } else {
             Rope::from_str(text)
         };
         Self {
             rope,
             crlf,
+            cr,
             ..Default::default()
         }
     }
@@ -194,21 +213,15 @@ impl Buffer {
         buf.path = path;
         buf.crlf = crlf;
         buf.disk_mtime = disk_mtime;
+        buf.detected_indent = detect_indent(text);
         buf.saved_lost = true;
         buf.update_dirty();
         buf
     }
 
+    /// Open `path`, guessing its encoding, line ending and indentation.
     pub fn open(path: &Path) -> io::Result<Self> {
-        // Stat before reading, so a write racing the read shows up as a change later.
-        let disk_mtime = mtime(path);
-        let bytes = fs::read(path)?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
-        let mut buf = Self::from_str(&text);
-        buf.path = Some(path.to_path_buf());
-        buf.disk_mtime = disk_mtime;
-        Ok(buf)
+        Self::open_as(path, None)
     }
 
     /// Replace the text with the file's current contents, keeping the caret's line. Clears
@@ -219,7 +232,8 @@ impl Buffer {
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no path"))?;
         let line = self.cursor_pos().0;
-        let mut fresh = Self::open(&path)?;
+        let mut fresh = Self::open_as(&path, self.forced_encoding)?;
+        (fresh.use_spaces, fresh.tab_width) = (self.use_spaces, self.tab_width);
         fresh.sel = Selection::caret(fresh.line_start(line.min(fresh.len_lines() - 1)));
         fresh.edited_from = Some(0);
         // Bookmarks stay on their line numbers, as far as the new text reaches.
@@ -243,11 +257,7 @@ impl Buffer {
     }
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
-        let mut text = self.rope.to_string();
-        if self.crlf {
-            text = text.replace('\n', "\r\n");
-        }
-        fs::write(path, text)?;
+        fs::write(path, self.file_bytes()?)?;
         self.disk_mtime = mtime(path);
         self.path = Some(path.to_path_buf());
         self.saved_at = self.undo.len();

@@ -768,7 +768,7 @@ impl Editor {
     /// Change the folds with `f`, which returns the lowest header it folded or unfolded,
     /// keeping the top line of the view in place.
     fn refold(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self) -> Option<usize>) {
-        self.tab = crate::settings::get(cx).tab_size;
+        self.tab = self.buffer.indent_style(crate::settings::get(cx)).1;
         self.sync_edits();
         if self.folds.is_empty() {
             self.folds.set_lines(self.buffer.len_lines());
@@ -1013,7 +1013,7 @@ impl Editor {
 
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
     pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
-        self.buffer.indent_unit = crate::settings::get(cx).indent_unit();
+        self.buffer.indent_unit = self.buffer.indent_unit_for(crate::settings::get(cx));
         self.buffer.tracked(f);
         self.marked = None;
         // Any edit or caret move closes the popup; typing a word char reopens it.
@@ -1208,7 +1208,7 @@ impl Editor {
         self.close_completion();
         if ev.modifiers.alt || ev.button == MouseButton::Middle {
             let at = self.line_col_for_point(ev.position);
-            let tab = crate::settings::get(cx).tab_size;
+            let tab = self.tab;
             self.buffer.tracked(|b| b.column_select(at, at, tab));
             self.column_from = Some(at);
             self.marked = None;
@@ -1281,7 +1281,7 @@ impl Editor {
                 return;
             }
             let to = self.line_col_for_point(ev.position);
-            let tab = crate::settings::get(cx).tab_size;
+            let tab = self.tab;
             self.buffer.column_select(from, to, tab);
             self.autoscroll = Some(Reveal::Drag);
             cx.notify();
@@ -1490,15 +1490,13 @@ impl Render for Editor {
             }
         });
         let font = crate::settings::get(cx);
+        let (spaces, tab_size) = self.buffer.indent_style(font);
         let status_right = format!(
-            "{}   UTF-8   {}: {}   {}",
-            if self.buffer.crlf { "CRLF" } else { "LF" },
-            if font.translate_tabs_to_spaces {
-                "Spaces"
-            } else {
-                "Tab Size"
-            },
-            font.tab_size,
+            "{}   {}   {}: {}   {}",
+            self.buffer.line_ending_name(),
+            self.buffer.encoding.name(),
+            if spaces { "Spaces" } else { "Tab Size" },
+            tab_size,
             self.highlighter.syntax_name(),
         );
 
@@ -1524,7 +1522,7 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &Tab, _, cx| {
                 if !this.accept_completion(cx) {
-                    let unit = crate::settings::get(cx).indent_unit();
+                    let unit = this.buffer.indent_unit_for(crate::settings::get(cx));
                     this.act(cx, |b| b.insert(&unit))
                 }
             }))
@@ -2050,7 +2048,9 @@ impl Element for TextArea {
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
-        let tab_size = crate::settings::get(cx).tab_size;
+        let tab_size = (self.editor.read(cx).buffer)
+            .indent_style(crate::settings::get(cx))
+            .1;
         let want_wrap = self.editor.read(cx).wrapping(cx);
         // One column spare for the caret after a full row.
         let wrap_cols = ((text_w / cw).floor() as usize).saturating_sub(1).max(1);
