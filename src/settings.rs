@@ -899,6 +899,23 @@ mod tests {
     }
 
     #[test]
+    fn save_edits_apply_to_a_buffer_as_one_undo_step() {
+        use crate::buffer::Buffer;
+        for (text, trim, eof) in [
+            ("a  \nb\t\n \t\nc", true, false),
+            ("a  \nb", false, true),
+            ("a  \n\u{e9}\u{6F22} \t\nb  ", true, true),
+            ("x\t", true, true),
+        ] {
+            let mut b = Buffer::from_str(text);
+            b.replace_many(save_edits(text, trim, eof));
+            assert_eq!(b.text(), tidy(text, trim, eof), "{text:?}");
+            b.undo();
+            assert_eq!(b.text(), text, "{text:?}");
+        }
+    }
+
+    #[test]
     fn map_offset_moves_positions_through_edits() {
         let text = "ab  \ncd  \n";
         let edits = save_edits(text, true, false); // removes 2..4 and 7..9

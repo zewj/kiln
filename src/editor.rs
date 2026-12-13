@@ -632,6 +632,10 @@ macro_rules! movement {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The theme setting changed: recolour (before the minimap reads the old spans).
+        if !self.highlighter.theme_is_current() {
+            self.reset_highlighter();
+        }
         let (line, col) = self.buffer.cursor_pos();
         let status_left = self.status.clone().unwrap_or_else(|| {
             let n = self.buffer.selections().len();
@@ -992,10 +996,6 @@ impl Element for TextArea {
         // Keep the caret on screen after keyboard moves, and highlight what is visible.
         let tab_size = crate::settings::get(cx).tab_size;
         let spans: Vec<Vec<Span>> = self.editor.update(cx, |ed, _| {
-            if !ed.highlighter.theme_is_current() {
-                ed.reset_highlighter(); // the theme setting changed: recolour
-                ed.buffer.take_edited_line();
-            }
             if let Some(line) = ed.buffer.take_edited_line() {
                 ed.highlighter.invalidate(line, &ed.buffer);
             }
