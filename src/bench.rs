@@ -632,3 +632,462 @@ fn bench_frame() {
         timed(|| black_box(brackets::matching(b.rope(), at))).1
     });
 }
+
+// ---- big files: 100 MB / 2M lines, and one 20 MB line ----
+
+use crate::editor::FrameSim;
+use std::fmt::Write as _;
+
+/// Process memory in MB: (private bytes now, peak private bytes, peak working set).
+#[cfg(windows)]
+fn memory() -> (f64, f64, f64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters {
+        cb: size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `c` is a valid PROCESS_MEMORY_COUNTERS of the size passed.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let mb = |b: usize| b as f64 / (1 << 20) as f64;
+    (mb(c.pagefile), mb(c.peak_pagefile), mb(c.peak_working_set))
+}
+
+#[cfg(not(windows))]
+fn memory() -> (f64, f64, f64) {
+    (0., 0., 0.)
+}
+
+/// 100k blocks of 20 lines (2M lines, ~110 MB), one "needle" per block.
+fn huge_text() -> String {
+    huge_text_part(100_000)
+}
+
+/// `blocks` of `huge_text`'s blocks.
+fn huge_text_part(blocks: usize) -> String {
+    let mut s = String::with_capacity(blocks * 1200);
+    for i in 0..blocks {
+        writeln!(s, "fn item_{i:07}(alpha: u64, beta: u64) -> u64 {{").unwrap();
+        for j in 0..18 {
+            if j == 9 {
+                writeln!(
+                    s,
+                    "    let needle = alpha.wrapping_mul(beta) + {j:02}; // keep"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "    let value_{j:02} = alpha.wrapping_mul(beta) + gamma_{j:02};"
+                )
+                .unwrap();
+            }
+        }
+        s.push_str("}\n");
+    }
+    s
+}
+
+/// One 20 MB line of minified JS.
+fn long_line() -> String {
+    let unit = "function f(a,b){return a+b*2};var x=[1,2,3],y={k:\"v\"};";
+    unit.repeat((20 << 20) / unit.len())
+}
+
+/// `text` written to a temp file named `name`, removed on drop.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str, text: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("kiln-bench-{}-{name}", std::process::id()));
+        std::fs::write(&p, text).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+static HUGE: LazyLock<String> = LazyLock::new(huge_text);
+
+fn huge() -> Buffer {
+    let mut b = Buffer::from_str(&HUGE);
+    b.path = Some("huge.rs".into());
+    b
+}
+
+/// Median of 3 runs of a frame after `setup`.
+fn frame3(name: &str, mut setup: impl FnMut() -> FrameSim) {
+    report(name, 3, || {
+        let mut s = setup();
+        let d = timed(|| s.frame()).1;
+        drop(s);
+        settle();
+        d
+    });
+}
+
+/// Open `name` holding `text`: times, and memory once opened. Run each caller alone for
+/// meaningful memory figures (peaks are process-wide).
+fn open_big(name: &str, text: impl Fn() -> String) {
+    // Written a tenth at a time, so the peak before opening stays low.
+    let f = TempFile::new(name, "");
+    let (mut lines, mut len) = (0, 0);
+    {
+        use std::io::Write;
+        let mut w = std::fs::File::create(&f.0).unwrap();
+        for _ in 0..10 {
+            let t = text();
+            lines += t.matches('\n').count();
+            len += t.len();
+            w.write_all(t.as_bytes()).unwrap();
+        }
+    }
+    let lines = lines + 1;
+    let mb = len as f64 / 1e6;
+    let (base, base_peak, _) = memory();
+    println!("\n== open {name}: {lines} lines, {mb:.1} MB");
+    report("Buffer::open", 3, || {
+        timed(|| black_box(Buffer::open(&f.0).unwrap())).1
+    });
+    report("open + for_buffer + first frame + len_lines", 3, || {
+        let (s, d) = timed(|| {
+            let b = Buffer::open(&f.0).unwrap();
+            black_box(b.len_lines());
+            let mut s = FrameSim::new(b);
+            s.frame();
+            s
+        });
+        drop(s);
+        settle();
+        d
+    });
+    let b = Buffer::open(&f.0).unwrap();
+    let (now, peak, _) = memory();
+    println!(
+        "    memory: open buffer {:.0} MB private, peak while opening +{:.0} MB over the start",
+        now - base,
+        peak - base_peak.max(base)
+    );
+    drop(b);
+}
+
+/// Run alone: `cargo test --release bench_big_open_lines -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_big_open_lines() {
+    let _s = serial();
+    open_big("huge.rs", || huge_text_part(10_000));
+}
+
+/// Run alone: `cargo test --release bench_big_open_long_line -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_big_open_long_line() {
+    let _s = serial();
+    open_big("min.js", || long_line()[..2 << 20].to_string());
+}
+
+#[test]
+#[ignore]
+fn bench_big_scroll() {
+    let _s = serial();
+    println!("\n== scroll: per-frame work, 2M lines");
+    let jump = |s: &mut FrameSim, line: usize| {
+        let at = s.buffer.line_start(line.min(s.buffer.len_lines() - 1));
+        s.buffer.set_selection(Selection::caret(at));
+        s.reveal = true;
+    };
+    for (label, wrap, fold) in [
+        ("", false, false),
+        ("wrap ", true, false),
+        ("folds ", false, true),
+    ] {
+        let mk = || {
+            let mut s = FrameSim::new(huge());
+            s.wrap_on = wrap;
+            if fold {
+                s.fold_level(1);
+            }
+            s.frame();
+            s
+        };
+        frame3(&format!("{label}first frame at top"), mk);
+        for (where_, line) in [("middle", 1_000_000), ("end", usize::MAX)] {
+            frame3(&format!("{label}jump to {where_}"), || {
+                let mut s = mk();
+                jump(&mut s, line);
+                s
+            });
+        }
+        let mut s = mk();
+        jump(&mut s, usize::MAX);
+        let (m0, _, _) = memory();
+        let (mut n, t) = (0, Instant::now());
+        loop {
+            s.frame();
+            n += 1;
+            if !s.pending || n == 3000 {
+                break;
+            }
+        }
+        println!(
+            "{:<48} {n} frames, {:.1} ms, +{:.0} MB private",
+            format!("{label}frames until the end is highlighted"),
+            ms(t.elapsed()),
+            memory().0 - m0
+        );
+        jump(&mut s, 1_000_000);
+        s.frame();
+        report(&format!("{label}scroll 1 row in the middle"), 21, || {
+            s.top_row += 1;
+            timed(|| s.frame()).1
+        });
+        if fold {
+            let mut b = huge();
+            report("Fold Level 1 (fold all)", 3, || {
+                let mut s = FrameSim::new(std::mem::take(&mut b));
+                let d = timed(|| s.fold_level(1)).1;
+                b = std::mem::take(&mut s.buffer);
+                d
+            });
+        }
+    }
+
+    println!(
+        "\n== scroll: highlighted file ({} lines), before the background parse",
+        big().len_lines()
+    );
+    for (where_, line) in [("middle", 55_000), ("end", usize::MAX)] {
+        frame3(&format!("jump to {where_} right after open"), || {
+            let mut s = FrameSim::new(big());
+            jump(&mut s, line);
+            s
+        });
+    }
+
+    println!("\n== one 20 MB line");
+    let mut text = Some(long_line());
+    let one = Buffer::from_str(&text.take().unwrap());
+    for wrap in [false, true] {
+        let label = if wrap { "wrap " } else { "" };
+        let mk = || {
+            let mut s = FrameSim::new(Buffer::from_str(&one.slice(0..one.len_chars())));
+            s.wrap_on = wrap;
+            s
+        };
+        frame3(&format!("{label}first frame"), mk);
+        let mut s = mk();
+        s.frame();
+        report(&format!("{label}frame, nothing changed"), 7, || {
+            timed(|| s.frame()).1
+        });
+        s.buffer.set_selection(Selection::caret(10_000_000));
+        s.reveal = true;
+        s.frame();
+        report(&format!("{label}frame, caret mid-line in view"), 7, || {
+            timed(|| s.frame()).1
+        });
+        report(&format!("{label}type 'x' mid-line + frame"), 7, || {
+            timed(|| {
+                s.buffer.type_text("x");
+                s.reveal = true;
+                s.frame()
+            })
+            .1
+        });
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_big_edit() {
+    let _s = serial();
+    println!("\n== edits, 2M lines");
+    let mut s = FrameSim::new(huge());
+    let end = s.buffer.len_chars();
+    s.buffer.set_selection(Selection::caret(end));
+    s.reveal = true;
+    s.frame();
+    report("type 'a' at end + frame", 21, || {
+        timed(|| {
+            s.buffer.type_text("a");
+            s.reveal = true;
+            s.frame()
+        })
+        .1
+    });
+    drop(s);
+
+    // 10k cursors: select 10k lines, Ctrl+Shift+L, then type.
+    let ten_k = |s: &mut FrameSim| {
+        let (a, z) = (s.buffer.line_start(500_000), s.buffer.line_end(510_000 - 1));
+        s.buffer.set_selection(Selection { anchor: a, head: z });
+        timed(|| s.buffer.split_into_lines()).1
+    };
+    let mut s = FrameSim::new(huge());
+    report("Ctrl+Shift+L on 10k lines", 3, || ten_k(&mut s));
+    s.buffer.end(false);
+    s.frame();
+    println!("    {} cursors", s.buffer.selections().len());
+    for ch in ["x", "("] {
+        report(&format!("10k cursors: type '{ch}' + frame"), 3, || {
+            timed(|| {
+                s.buffer.type_text(ch);
+                s.frame()
+            })
+            .1
+        });
+    }
+    drop(s);
+
+    let re = search::compile(&query("needle", true)).unwrap();
+    let (mut find, mut apply, mut frame, mut undo, mut undo_frame, mut n) =
+        (vec![], vec![], vec![], vec![], vec![], 0);
+    for _ in 0..3 {
+        let mut s = FrameSim::new(huge());
+        s.frame();
+        let (edits, d) = timed(|| search::replace_all(s.buffer.rope(), &re, "pin", false));
+        n = edits.len();
+        find.push(d);
+        apply.push(timed(|| s.buffer.replace_many(edits)).1);
+        frame.push(timed(|| s.frame()).1);
+        undo.push(timed(|| s.buffer.undo()).1);
+        undo_frame.push(timed(|| s.frame()).1);
+    }
+    let med = |v: &mut Vec<Duration>| {
+        v.sort();
+        ms(v[v.len() / 2])
+    };
+    println!(
+        "{:<48} replace_all {:>8.3} ms  replace_many {:>8.3} ms  frame {:>8.3} ms  undo {:>8.3} ms  frame {:>8.3} ms  ({n} matches, median of 3)",
+        "replace all 'needle' -> 'pin'",
+        med(&mut find),
+        med(&mut apply),
+        med(&mut frame),
+        med(&mut undo),
+        med(&mut undo_frame)
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_big_search() {
+    let _s = serial();
+    println!("\n== search, 2M lines");
+    let b = huge();
+    for (q, regex) in [("needle", false), (r"needle\s*=", true), ("zzqx", false)] {
+        let re = search::compile(&search::Query {
+            text: q.into(),
+            regex,
+            case_sensitive: true,
+            whole_word: false,
+        })
+        .unwrap();
+        let mut n = 0;
+        report(&format!("find_all '{q}'"), 3, || {
+            let (m, d) = timed(|| search::find_all(b.rope(), &re, 100_000));
+            n = m.len();
+            d
+        });
+        println!("    {n} matches");
+        if !regex {
+            let sel = 0..0;
+            report(
+                &format!("jump_forward '{q}' from the top (find bar typing)"),
+                3,
+                || timed(|| black_box(search::jump_forward(b.rope(), &re, &sel, false))).1,
+            );
+        }
+    }
+
+    // Find in Files: 5k files of ~200 lines.
+    let root = std::env::temp_dir().join(format!("kiln-bench-fif-{}", std::process::id()));
+    let src = std::fs::read_to_string(editor_rs()).unwrap();
+    let chunk: String = src.lines().take(200).collect::<Vec<_>>().join("\n");
+    for d in 0..50 {
+        let dir = root.join(format!("d{d:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..100 {
+            std::fs::write(dir.join(format!("f{f:03}.rs")), &chunk).unwrap();
+        }
+    }
+    for q in ["zzqx", "fn"] {
+        let re = search::compile(&query(q, false)).unwrap();
+        let g = crate::findinfiles::Generation::default();
+        let mut hits = 0;
+        report(
+            &format!("Find in Files '{q}', 5k files (background)"),
+            3,
+            || {
+                let n = g.next();
+                let (r, d) = timed(|| crate::findinfiles::search(&root, &re, &g, n));
+                hits = r.map_or(0, |r| r.0.len());
+                d
+            },
+        );
+        println!("    {hits} hits");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+#[ignore]
+fn bench_big_session() {
+    let _s = serial();
+    println!("\n== session autosave, 100 MB unsaved buffer");
+    let mut b = huge();
+    b.type_text("x");
+    let dir = std::env::temp_dir().join(format!("kiln-bench-session-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saver = session::Saver::new(dir.clone());
+    let snap = |b: &Buffer| session::Snapshot {
+        key: session::Key::default(),
+        texts: vec![Some(b.rope().clone())],
+    };
+    report("snapshot on the UI thread (rope clone)", 7, || {
+        timed(|| black_box(snap(&b))).1
+    });
+    report("into_session + write (background)", 3, || {
+        let s = snap(&b);
+        let mut w = session::Windows::from_snapshots(vec![]);
+        timed(|| {
+            let mut sess = s.key.session.clone();
+            sess.panes = vec![session::Pane {
+                tabs: vec![session::Tab::default()],
+                ..Default::default()
+            }];
+            let s = session::Snapshot {
+                key: session::Key {
+                    session: sess,
+                    marks: vec![],
+                },
+                texts: s.texts.clone(),
+            };
+            w = session::Windows::from_snapshots(vec![s]);
+            saver.save(saver.ticket(), &w).unwrap()
+        })
+        .1
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}

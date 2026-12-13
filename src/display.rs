@@ -31,7 +31,7 @@ pub fn expand_cols(
 }
 
 /// `expand_cols` for chars starting at line (char, byte, display column) `at`.
-fn expand_from(
+pub fn expand_from(
     line: impl Iterator<Item = char>,
     tab_width: usize,
     cols: std::ops::Range<usize>,

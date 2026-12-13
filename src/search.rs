@@ -83,53 +83,68 @@ pub fn next_from(matches: &[Range<usize>], pos: usize, forward: bool) -> Option<
     })
 }
 
-/// First non-empty match starting at/after `from`, without copying the whole rope: searches
-/// line-aligned windows from `from`'s line start (so `^`/`\b` see their left context), doubling
-/// each time. Only matches starting before `before` count, and the scan stops there (wrapping
-/// around to the caret). Exact only for queries that can't match a newline, i.e. literal ones.
+/// First non-empty match starting at/after `from`, without copying the rope: searches whole
+/// lines from `from`'s line start (so `^`/`\b` see their left context) where the rope's chunks
+/// hold them, copying only lines split across chunks. Only matches starting before `before`
+/// count, and the scan stops there (wrapping around to the caret). Exact only for queries that
+/// can't match a newline, i.e. literal ones.
 pub fn find_forward(rope: &Rope, re: &Regex, from: usize, before: usize) -> Option<Range<usize>> {
-    find_forward_in(rope, re, from, before, 512)
-}
-
-fn find_forward_in(
-    rope: &Rope,
-    re: &Regex,
-    from: usize,
-    before: usize,
-    lines: usize,
-) -> Option<Range<usize>> {
-    let len = rope.len_chars();
-    let before = before.min(len);
-    let mut from = from.min(len);
-    let mut start = rope.line_to_char(rope.char_to_line(from));
-    let mut lines = lines.max(1);
-    while start < before {
-        let end_line = rope.char_to_line(start) + lines;
-        let end = if end_line >= rope.len_lines() {
-            len
-        } else {
-            rope.line_to_char(end_line)
-        };
-        let text = rope.slice(start..end).to_string();
-        let mut at = text
-            .char_indices()
-            .nth(from - start)
-            .map_or(text.len(), |(i, _)| i);
-        // A window ends after a newline (or at the end), which a literal match never spans.
-        while let Some(m) = re.find_at(&text, at) {
+    // In bytes from here on: chars are counted only for the match.
+    let before = rope.char_to_byte(before.min(rope.len_chars()));
+    let from = rope.char_to_byte(from.min(rope.len_chars()));
+    let start = rope.line_to_byte(rope.byte_to_line(from));
+    let (mut chunks, byte, _, _) = rope.chunks_at_byte(start);
+    // The first match in whole lines `seg` starting at byte `at`: Some(answer) ends the scan.
+    let search = |seg: &str, at: usize| -> Option<Option<Range<usize>>> {
+        if at >= before {
+            return Some(None);
+        }
+        let mut b = from.saturating_sub(at).min(seg.len());
+        while let Some(m) = re.find_at(seg, b) {
             if !m.is_empty() {
-                let s = start + text[..m.start()].chars().count();
-                return (s < before).then(|| s..s + m.as_str().chars().count());
+                let s = at + m.start();
+                let c = |b| rope.byte_to_char(b);
+                return Some((s < before).then(|| c(s)..c(at + m.end())));
             }
-            match text[m.end()..].chars().next() {
-                Some(c) => at = m.end() + c.len_utf8(),
+            match seg[m.end()..].chars().next() {
+                Some(c) => b = m.end() + c.len_utf8(),
                 None => break,
             }
         }
-        (start, from) = (end, end);
-        lines = lines.saturating_mul(2);
+        None
+    };
+    // `carry`: the start of a line the next chunk ends, from byte `carry_at`; `at`: the byte
+    // the unsearched text starts at.
+    let (mut carry, mut carry_at, mut at) = (String::new(), start, start);
+    let first = chunks.next().map(|c| &c[start - byte..]);
+    for chunk in first.into_iter().chain(chunks) {
+        let mut rest = chunk;
+        if !carry.is_empty() {
+            let Some(p) = rest.find('\n') else {
+                carry.push_str(rest);
+                at += rest.len();
+                continue;
+            };
+            carry.push_str(&rest[..=p]);
+            if let Some(found) = search(&carry, carry_at) {
+                return found;
+            }
+            carry.clear();
+            at += p + 1;
+            rest = &rest[p + 1..];
+        }
+        if let Some(p) = rest.rfind('\n') {
+            if let Some(found) = search(&rest[..=p], at) {
+                return found;
+            }
+            at += p + 1;
+            rest = &rest[p + 1..];
+        }
+        carry.push_str(rest);
+        carry_at = at;
+        at += rest.len();
     }
-    None
+    search(&carry, carry_at).flatten()
 }
 
 /// Whether `r` is exactly a match (one that `find_forward` from its start would find).
@@ -438,7 +453,7 @@ mod tests {
             for from in 0..=rope.len_chars() {
                 let want = all.iter().find(|m| m.start >= from).cloned();
                 assert_eq!(
-                    find_forward_in(&rope, &re, from, usize::MAX, 2),
+                    find_forward(&rope, &re, from, usize::MAX),
                     want,
                     "from {from}"
                 );
@@ -451,13 +466,54 @@ mod tests {
         }
     }
 
+    /// Across chunk edges: many chunks, lines split between them, a line longer than a chunk.
+    #[test]
+    fn find_forward_matches_full_scan_across_chunks() {
+        let mut text = String::new();
+        for i in 0..3000 {
+            text.push_str(match i % 7 {
+                0 => "self.x \u{e9}\u{1f600} self\n",
+                3 => "\n",
+                5 => "no match here at all\n",
+                _ => "a self_y ",
+            });
+        }
+        text.push_str(&"long ".repeat(800));
+        text.push_str("self");
+        let rope = Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        for query in [
+            q("self"),
+            Query {
+                whole_word: true,
+                ..q("self")
+            },
+            q("f s"),
+        ] {
+            let re = compile(&query).unwrap();
+            let all = find_all(&rope, &re, usize::MAX);
+            let len = rope.len_chars();
+            for from in (0..=len).step_by(97).chain(len - 10..=len) {
+                let want = all.iter().find(|m| m.start >= from).cloned();
+                assert_eq!(
+                    find_forward(&rope, &re, from, usize::MAX),
+                    want,
+                    "from {from}"
+                );
+                let before = from + 500;
+                let want = want.filter(|m| m.start < before);
+                assert_eq!(find_forward(&rope, &re, from, before), want, "from {from}");
+            }
+        }
+    }
+
     #[test]
     fn find_forward_counts_chars_not_bytes() {
         let rope = Rope::from_str("é\nüé x\nx");
         let re = compile(&q("x")).unwrap();
-        assert_eq!(find_forward_in(&rope, &re, 0, usize::MAX, 1), Some(5..6));
-        assert_eq!(find_forward_in(&rope, &re, 6, usize::MAX, 1), Some(7..8));
-        assert_eq!(find_forward_in(&rope, &re, 8, usize::MAX, 1), None);
+        assert_eq!(find_forward(&rope, &re, 0, usize::MAX), Some(5..6));
+        assert_eq!(find_forward(&rope, &re, 6, usize::MAX), Some(7..8));
+        assert_eq!(find_forward(&rope, &re, 8, usize::MAX), None);
     }
 
     #[test]
@@ -487,9 +543,9 @@ mod tests {
     fn find_forward_stops_before_limit() {
         let rope = Rope::from_str("ab\nab\nab\n");
         let re = compile(&q("b")).unwrap();
-        assert_eq!(find_forward_in(&rope, &re, 0, 4, 1), Some(1..2));
-        assert_eq!(find_forward_in(&rope, &re, 2, 4, 1), None);
-        assert_eq!(find_forward_in(&rope, &re, 2, 5, 1), Some(4..5));
+        assert_eq!(find_forward(&rope, &re, 0, 4), Some(1..2));
+        assert_eq!(find_forward(&rope, &re, 2, 4), None);
+        assert_eq!(find_forward(&rope, &re, 2, 5), Some(4..5));
     }
 
     #[test]

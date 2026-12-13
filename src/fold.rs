@@ -250,6 +250,17 @@ impl FoldSet {
         Some(low)
     }
 
+    /// `!is_hidden(l)` for each line `l` of `lines`, in order: one search, then a walk.
+    pub fn shown_in(&self, lines: Range<usize>) -> impl Iterator<Item = bool> + '_ {
+        let mut i = self.hidden.partition_point(|h| h.end <= lines.start);
+        lines.map(move |l| {
+            while self.hidden.get(i).is_some_and(|h| h.end <= l) {
+                i += 1;
+            }
+            !self.hidden.get(i).is_some_and(|h| h.start <= l)
+        })
+    }
+
     /// `line`, or the first line after the hidden stretch holding it.
     pub fn next_visible(&self, line: usize) -> usize {
         let i = self.hidden.partition_point(|h| h.end <= line);
