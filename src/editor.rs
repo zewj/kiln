@@ -2031,7 +2031,6 @@ impl Render for Editor {
             TitleCase => |b| b.title_case(), ExpandSelectionToWord => |b| b.expand_to_word(),
             ExpandSelectionToQuotes => |b| b.expand_to_quotes(),
             ExpandSelectionToScope => |b| b.expand_to_scope(),
-            WrapParagraphAtRuler => |b| b.wrap_paragraph(crate::commands2::WRAP_WIDTH),
             ToggleBookmark => |b| b.toggle_bookmarks(), ClearBookmarks => |b| b.clear_bookmarks(),
             SelectAllBookmarks => |b| b.select_bookmarks(),
         );
@@ -2058,6 +2057,10 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &PrevBookmark, _, cx| {
                 this.jump(cx, |b| b.goto_bookmark(false))
+            }))
+            .on_action(cx.listener(|this, _: &WrapParagraphAtRuler, _, cx| {
+                let width = crate::commands2::wrap_paragraph_width(crate::settings::get(cx));
+                this.act(cx, |b| b.wrap_paragraph(width))
             }))
             .on_action(
                 cx.listener(|this, a: &crate::commands2::PasteHistoryItem, _, cx| {
@@ -2464,7 +2467,10 @@ impl Element for TextArea {
             .1;
         let want_wrap = self.editor.read(cx).wrapping(cx);
         // One column spare for the caret after a full row.
-        let wrap_cols = ((text_w / cw).floor() as usize).saturating_sub(1).max(1);
+        let wrap_cols = crate::commands2::wrap_cols(
+            ((text_w / cw).floor() as usize).saturating_sub(1).max(1),
+            crate::settings::get(cx).wrap_width,
+        );
         let focused = self.editor.read(cx).focus_handle.is_focused(window);
         let (rows, shown, spans, mx, first_row, misspelled) = self.editor.update(cx, |ed, cx| {
             ed.tab = tab_size;
@@ -2654,6 +2660,16 @@ impl Element for TextArea {
             )
         };
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
+        // Rulers, full height behind the text; the text mask clips any scrolled into the gutter.
+        let rulers: Vec<_> = (crate::settings::get(cx).rulers.iter())
+            .map(|&col| {
+                let x = text_x + px(col as f32 * cw - scroll_x);
+                fill(
+                    Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                    guide,
+                )
+            })
+            .collect();
         let hunks = ed.hunks.clone();
 
         let mut out = Prepaint {
@@ -2666,6 +2682,7 @@ impl Element for TextArea {
             popup: vec![],
             popup_lines: vec![],
         };
+        out.quads.extend(rulers);
         // Top-left of the primary caret's cell, for the completion popup.
         let mut primary_at = None;
         let mut drawn = Vec::with_capacity(rows.len());

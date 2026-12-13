@@ -28,6 +28,10 @@ pub struct Settings {
     pub minimap: bool,
     pub sidebar: bool,
     pub word_wrap: bool,
+    /// Columns to draw vertical rulers at.
+    pub rulers: Vec<usize>,
+    /// Wrap column when word wrap is on; 0 wraps at the window edge.
+    pub wrap_width: usize,
     /// Spell check new tabs; F6 flips it per tab.
     pub spell_check: bool,
     pub auto_complete: bool,
@@ -53,6 +57,8 @@ impl Default for Settings {
             minimap: true,
             sidebar: true,
             word_wrap: false,
+            rulers: vec![],
+            wrap_width: 0,
             spell_check: false,
             auto_complete: true,
             trim_trailing_white_space_on_save: false,
@@ -222,6 +228,10 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "auto_complete": true,
     // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
     "word_wrap": false,
+    // Columns to draw vertical rulers at, e.g. [80, 100]. Alt+Q wraps at the first one.
+    "rulers": [],
+    // With word wrap on, wrap at this column (or the window edge if narrower). 0: the window edge.
+    "wrap_width": 0,
     // Underline misspelled words (comments and strings in code). F6 flips it per tab.
     "spell_check": false,
     // Gutter marks for changed lines, against the file as last saved. "auto": against the

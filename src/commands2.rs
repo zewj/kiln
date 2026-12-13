@@ -24,8 +24,23 @@ actions!(
     ]
 );
 
-/// Wrap Paragraph's width (kiln has no ruler or wrap_width setting).
-pub const WRAP_WIDTH: usize = 80;
+/// Wrap Paragraph's width: the first ruler, else `wrap_width`, else 80.
+pub fn wrap_paragraph_width(s: &crate::settings::Settings) -> usize {
+    match (s.rulers.first(), s.wrap_width) {
+        (Some(&r), _) if r > 0 => r,
+        (_, w) if w > 0 => w,
+        _ => 80,
+    }
+}
+
+/// Columns the view wraps at: `window_cols`, or `wrap_width` when it is set and narrower.
+pub fn wrap_cols(window_cols: usize, wrap_width: usize) -> usize {
+    if wrap_width > 0 {
+        window_cols.min(wrap_width)
+    } else {
+        window_cols
+    }
+}
 
 pub fn swap_case(s: &str) -> String {
     s.chars()
@@ -442,6 +457,20 @@ mod tests {
         assert_eq!(b.text(), "foo_bar x my_thing");
         b.undo();
         assert_eq!(b.text(), "fooBar x my thing");
+    }
+
+    #[test]
+    fn wrap_widths_follow_rulers_and_wrap_width() {
+        use super::{wrap_cols, wrap_paragraph_width};
+        let mut s = crate::settings::Settings::default();
+        assert_eq!(wrap_paragraph_width(&s), 80);
+        s.wrap_width = 72;
+        assert_eq!(wrap_paragraph_width(&s), 72);
+        s.rulers = vec![100, 120];
+        assert_eq!(wrap_paragraph_width(&s), 100);
+        assert_eq!(wrap_cols(150, 0), 150);
+        assert_eq!(wrap_cols(150, 72), 72);
+        assert_eq!(wrap_cols(50, 72), 50);
     }
 
     #[test]
