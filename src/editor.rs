@@ -265,8 +265,12 @@ impl Editor {
         self.buffer.dirty
     }
 
+    pub(crate) fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
     /// Run a buffer edit/move, then scroll to the cursor and redraw.
-    fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+    pub(crate) fn act(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.buffer);
         self.marked = None;
         self.autoscroll = Some(Reveal::Keyboard);

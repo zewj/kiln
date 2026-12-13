@@ -4,6 +4,7 @@ mod buffer;
 mod display;
 mod editor;
 mod files;
+mod findbar;
 mod fuzzy;
 mod highlight;
 mod minimap;
@@ -30,6 +31,7 @@ fn main() {
         cx.bind_keys(editor::key_bindings());
         cx.bind_keys(workspace::key_bindings());
         cx.bind_keys(sidebar::key_bindings());
+        cx.bind_keys(findbar::key_bindings());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
