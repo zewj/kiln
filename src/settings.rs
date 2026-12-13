@@ -756,8 +756,14 @@ fn syntax_layer(file: &str, text: &str) -> (Overrides, Vec<String>) {
 }
 
 /// Each syntax file in `dir` resolved to full settings (defaults < settings.json < the syntax
-/// file < `overrides`), by syntax name, and the problems found in them.
+/// file < the project's `SYNTAX_KEYS` in `overrides`), by syntax name, and the problems found
+/// in them. Only those keys are read from the result, so no other project key reaches it.
 pub fn load_syntaxes(dir: &Path, overrides: &Overrides) -> (Vec<(String, Settings)>, Vec<String>) {
+    let overrides: Overrides = (overrides.iter())
+        .filter(|(k, _)| SYNTAX_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let overrides = &overrides;
     let user = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap_or_default();
     let (mut all, mut errs) = (vec![], vec![]);
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -784,14 +790,25 @@ pub fn load_syntaxes(dir: &Path, overrides: &Overrides) -> (Vec<(String, Setting
     (all, errs)
 }
 
+/// The syntax file for syntax `name`: chars a file name can't hold become `_`.
+pub fn syntax_file(name: &str) -> String {
+    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    name.replace(bad, "_") + SYNTAX_EXT
+}
+
 /// `name`'s entry in `all`, else `global`.
 fn pick_syntax<'a>(
     all: &'a [(String, Settings)],
     name: &str,
     global: &'a Settings,
 ) -> &'a Settings {
+    if all.is_empty() {
+        return global;
+    }
+    let file = syntax_file(name);
+    let stem = &file[..file.len() - SYNTAX_EXT.len()];
     all.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .find(|(n, _)| n.eq_ignore_ascii_case(stem))
         .map_or(global, |(_, s)| s)
 }
 
@@ -1482,6 +1499,32 @@ mod tests {
     }
 
     #[test]
+    fn per_syntax_copies_take_only_per_view_project_keys() {
+        let d = tmp_dir("syntax-project");
+        std::fs::write(d.join("Python.sublime-settings"), "{}").unwrap();
+        let project = obj(serde_json::json!({
+            "tab_size": 3,
+            "lsp": { "Python": { "command": ["evil"] } },
+            "build_systems": [{ "selector": "py", "cmd": ["evil"] }],
+        }));
+        let (all, _) = load_syntaxes(&d, &project);
+        let py = &all[0].1;
+        assert_eq!(py.tab_size, 3);
+        assert_eq!(py.lsp, Settings::default().lsp);
+        assert!(py.build_systems.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn syntax_file_names_are_safe() {
+        assert_eq!(syntax_file("C++"), "C++.sublime-settings");
+        assert_eq!(syntax_file("A/B: C?"), "A_B_ C_.sublime-settings");
+        for name in crate::highlight::syntax_names() {
+            assert!(!syntax_file(name).contains(['/', '\\']), "{name}");
+        }
+    }
+
+    #[test]
     fn default_line_ending_values() {
         let le = |v: &str| {
             parse_settings(&format!("{{\"default_line_ending\": {v}}}"))
@@ -1505,6 +1548,8 @@ mod tests {
         let all = vec![("Python".to_string(), py)];
         assert_eq!(pick_syntax(&all, "Python", &global).tab_size, 2);
         assert_eq!(pick_syntax(&all, "Rust", &global).tab_size, 4);
+        let odd = vec![("A_B".to_string(), all[0].1.clone())];
+        assert_eq!(pick_syntax(&odd, "A/B", &global).tab_size, 2);
     }
 
     #[test]

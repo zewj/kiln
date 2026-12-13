@@ -986,7 +986,10 @@ impl Buffer {
                     let (t, off) = self.line_break(end..end);
                     (end..end, t, off)
                 } else {
-                    let indent = self.indent_of(l);
+                    let indent = match self.prefs.auto_indent {
+                        true => self.indent_of(l),
+                        false => String::new(),
+                    };
                     let n = indent.chars().count();
                     let start = self.line_start(l);
                     (start..start, indent + "\n", n)
@@ -4178,6 +4181,9 @@ mod tests {
         let mut b = buf("  x {}", 5);
         b.prefs.auto_indent = false;
         assert_eq!(one_step(b, Buffer::newline).text(), "  x {\n}");
+        let mut b = buf("  ab", 3);
+        b.prefs.auto_indent = false;
+        assert_eq!(one_step(b, Buffer::insert_line_before).text(), "\n  ab");
     }
 
     #[test]

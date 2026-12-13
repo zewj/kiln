@@ -301,9 +301,10 @@ pub fn ask_discard(
 }
 
 /// `close_windows_when_empty`: whether a window left with `tabs_left` tabs closes. As in
-/// Sublime, not while a folder is open in it, here: while its sidebar is shown.
-fn closes_when_empty(setting: bool, tabs_left: usize, sidebar_shown: bool) -> bool {
-    setting && tabs_left == 0 && !sidebar_shown
+/// Sublime, not while a folder is open in it; kiln always has a root folder, so that is taken
+/// as: a project is open or the sidebar is shown.
+fn closes_when_empty(setting: bool, tabs_left: usize, folder_open: bool) -> bool {
+    setting && tabs_left == 0 && !folder_open
 }
 
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
@@ -1164,7 +1165,8 @@ impl Workspace {
         let i = self.tabs().active().unwrap_or(0);
         self.activate(i, window, cx);
         let on = crate::settings::get(cx).close_windows_when_empty;
-        if closes_when_empty(on, left, self.show_sidebar) {
+        let folder_open = self.show_sidebar || self.project.is_some();
+        if closes_when_empty(on, left, folder_open) {
             self.close_window(&CloseWindow, window, cx);
         }
     }
@@ -3262,7 +3264,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSyntaxSettings, window, cx| {
                 let syntax = this.active_editor().read(cx).syntax_name();
-                let name = format!("{syntax}{}", crate::settings::SYNTAX_EXT);
+                let name = crate::settings::syntax_file(syntax);
                 this.open_config(&name, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenKeyBindings, window, cx| {
