@@ -742,12 +742,14 @@ impl Workspace {
     /// `session` without copying any text, cheap enough for autosave to take on a timer.
     pub fn snapshot(&self, cx: &gpui::App) -> session::Snapshot {
         let (mut marks, mut texts) = (vec![], vec![]);
+        // Goto Anything's preview tab is dropped unless picked, so it isn't restored either.
+        let preview = self.transient.as_ref().and_then(|t| t.opened.as_ref());
         let panes = self.panes.items().iter().map(|tabs| {
             let mut out = session::Pane::default();
             for (i, e) in tabs.items().iter().enumerate() {
                 let ed = e.read(cx);
                 let (path, dirty, b) = (ed.path(), ed.is_dirty(), ed.buffer());
-                if path.is_none() && !dirty {
+                if path.is_none() && !dirty || preview == Some(e) {
                     continue;
                 }
                 if tabs.active().is_some_and(|a| i <= a) {
@@ -2223,6 +2225,14 @@ impl Workspace {
             return;
         };
         if let Some(ed) = t.opened {
+            // The lone untitled stand-in it was opened beside gives way, as in `place`.
+            let beside_stand_in = (self.find(|e| *e == ed))
+                .and_then(|(p, _)| self.panes.get(p))
+                .is_some_and(|tabs| matches!(tabs.items(), [a, b] if *a == t.back || *b == t.back));
+            if t.back != ed && beside_stand_in && placeholder(&t.back, cx) {
+                self.drop_tab(&t.back);
+                self.show_tab(&ed);
+            }
             self.watch(&ed, window, cx);
             crate::recent::update(cx, |r| r.add_file(&t.path));
             crate::plugin_glue::opened(&ed, cx);
@@ -2800,8 +2810,23 @@ impl Workspace {
             }
             PickerKind::ProjectSymbols(entries) => self.open_entry(&entries[i], window, cx),
             PickerKind::Menu(..) | PickerKind::Name(..) => {} // handled above
-            PickerKind::Setting(keys, _) => {
-                if let Err(e) = crate::settings::write_value(keys, p.picker.item(i), cx) {
+            PickerKind::Setting(keys, before) => {
+                // Writing the file under a dirty tab of it would lose one change or the other.
+                let file = (cx.try_global::<crate::settings::Config>())
+                    .and_then(|c| c.dir.as_ref())
+                    .map(|d| canonical(&d.join(crate::settings::SETTINGS_FILE)));
+                let dirty = file.is_some_and(|f| {
+                    self.find(|e| {
+                        let e = e.read(cx);
+                        e.is_dirty() && e.path().is_some_and(|q| canonical(q) == f)
+                    })
+                    .is_some()
+                });
+                if dirty {
+                    crate::settings::preview(keys, &before, cx);
+                    let msg = format!("Save or close {} first", crate::settings::SETTINGS_FILE);
+                    self.set_status(msg, cx);
+                } else if let Err(e) = crate::settings::write_value(keys, p.picker.item(i), cx) {
                     self.set_status(e, cx);
                 }
             }
@@ -3596,6 +3621,16 @@ impl Workspace {
 
     fn add_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if let Some(path) = self.project_path().map(Path::to_path_buf) {
+            // Writing the file under a dirty tab of it would lose one change or the other.
+            let want = canonical(&path);
+            let open_dirty = self.find(|e| {
+                let e = e.read(cx);
+                e.is_dirty() && e.path().is_some_and(|q| canonical(q) == want)
+            });
+            if open_dirty.is_some() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                return self.set_status(format!("Save or close {name} first"), cx);
+            }
             // Only a missing file starts afresh: an unreadable one must not be overwritten.
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,

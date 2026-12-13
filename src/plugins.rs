@@ -19,10 +19,19 @@
 //!
 //! Sandbox: only the `string`, `table`, `math`, `utf8` libs plus `os.time/date/clock`; no `io`,
 //! `require`, `dofile`/`loadfile` or binary chunks. Each load or callback may run about 10M VM
-//! instructions and the whole state may use 64 MB.
+//! instructions (and 2 s) and the whole state may use 64 MB.
 
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, VmState};
-use std::{cell::Cell, ops::Range, path::Path, rc::Rc};
+use std::{
+    ops::Range,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        mpsc,
+    },
+    time::Duration,
+};
 
 /// The buffer a command or hook runs against.
 pub trait PluginHost {
@@ -50,10 +59,27 @@ pub enum Event {
 const TICK: u32 = 10_000;
 const MAX_TICKS: u32 = 1_000; // 10M instructions
 const TOO_LONG: &str = "plugin ran too long (over 10M instructions)";
+/// How long the UI waits for a Lua call. The instruction limit can't stop one long C call (a
+/// backtracking `string.find`), so every call runs on a worker thread and is given up on after
+/// this; the worker then stops at its next instruction.
+const WAIT: Duration = Duration::from_secs(2);
+const TOO_SLOW: &str = "plugin ran too long (over 2 s)";
+const BUSY: &str = "Lua is still busy with a call that ran too long";
 
 pub struct Plugins {
     lua: Lua,
-    ticks: Rc<Cell<u32>>,
+    ticks: Arc<AtomicU32>,
+    /// A worker is running (or stuck) in `lua`; touching it now would block the UI thread.
+    busy: Arc<AtomicBool>,
+}
+
+/// Clears `busy` when the worker ends, even by panic.
+struct Done(Arc<AtomicBool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
 }
 
 /// What plugins registered.
@@ -81,15 +107,14 @@ impl Plugins {
         let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::OS;
         let lua = Lua::new_with(libs, LuaOptions::default()).expect("Lua state");
         lua.set_memory_limit(64 << 20).ok();
-        let ticks = Rc::new(Cell::new(0));
+        let ticks = Arc::new(AtomicU32::new(0));
         let t = ticks.clone();
-        // shortcut: one long C call (a huge string.rep, a slow pattern) is not interrupted;
-        // only the 64 MB memory limit bounds it.
+        // One long C call (a huge string.rep, a slow pattern) is not interrupted by this; `WAIT`
+        // keeps it off the UI thread.
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(TICK),
             move |_, _| {
-                t.set(t.get() + 1);
-                if t.get() > MAX_TICKS {
+                if t.fetch_add(1, SeqCst) >= MAX_TICKS {
                     return Err(mlua::Error::runtime(TOO_LONG));
                 }
                 Ok(VmState::Continue)
@@ -97,7 +122,11 @@ impl Plugins {
         )
         .expect("Lua hook");
         lua.set_app_data(Registry::default());
-        let p = Self { lua, ticks };
+        let p = Self {
+            lua,
+            ticks,
+            busy: Arc::new(AtomicBool::new(false)),
+        };
         p.setup().expect("kiln Lua API");
         p
     }
@@ -105,7 +134,7 @@ impl Plugins {
     fn setup(&self) -> mlua::Result<()> {
         let lua = &self.lua;
         let ticks = self.ticks.clone();
-        let exhausted = lua.create_function(move |_, ()| Ok(ticks.get() > MAX_TICKS))?;
+        let exhausted = lua.create_function(move |_, ()| Ok(ticks.load(SeqCst) > MAX_TICKS))?;
         lua.load(
             r#"
             local exhausted, too_long = ...
@@ -249,64 +278,60 @@ impl Plugins {
 
     /// Run one plugin file's source.
     pub fn load_source(&self, name: &str, src: &str) -> Result<(), String> {
-        self.ticks.set(0);
-        self.lua
-            .load(src)
-            .set_name(format!("={name}"))
-            .set_mode(mlua::chunk::ChunkMode::Text)
-            .exec()
-            .map_err(short)
+        let (name, src) = (format!("={name}"), src.to_string());
+        self.off_thread(move |lua| {
+            lua.load(src)
+                .set_name(name)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .exec()
+                .map_err(short)
+        })?
     }
 
     /// Run console input: an expression whose values are printed, or else a statement.
     pub fn eval(&self, src: &str, host: &dyn PluginHost) -> Result<Outcome, String> {
-        let chunk = |code: &str| {
-            self.lua
-                .load(code)
-                .set_name("=console")
-                .set_mode(mlua::chunk::ChunkMode::Text)
-                .into_function()
-        };
-        let f = chunk(&format!("return {src}"))
-            .or_else(|_| chunk(src))
-            .map_err(short)?;
-        self.run(host, |_| {
+        let src = src.to_string();
+        self.run(host, move |lua, _| {
+            let chunk = |code: &str| {
+                lua.load(code)
+                    .set_name("=console")
+                    .set_mode(mlua::chunk::ChunkMode::Text)
+                    .into_function()
+            };
+            let f = chunk(&format!("return {src}")).or_else(|_| chunk(&src))?;
             let values: mlua::MultiValue = f.call(())?;
             if !values.is_empty() {
-                let line = self.show(values)?;
-                session(&self.lua)?.printed.push(line);
+                let line = show(lua, values)?;
+                session(lua)?.printed.push(line);
             }
             Ok(())
         })
     }
 
-    /// Values as `print` shows them: `tostring` of each, tab-separated.
-    fn show(&self, values: mlua::MultiValue) -> mlua::Result<String> {
-        let tostring: Function = self.lua.globals().get("tostring")?;
-        let parts = values
-            .into_iter()
-            .map(|v| tostring.call::<String>(v))
-            .collect::<mlua::Result<Vec<_>>>()?;
-        Ok(parts.join("\t"))
-    }
-
     pub fn command_names(&self) -> Vec<String> {
+        if self.busy.load(SeqCst) {
+            return Vec::new();
+        }
         let reg = registry(&self.lua);
         reg.commands.iter().map(|(n, _)| n.clone()).collect()
     }
 
     pub fn run_command(&self, name: &str, host: &dyn PluginHost) -> Result<Outcome, String> {
-        let f = registry(&self.lua)
-            .commands
-            .iter()
+        if self.busy.load(SeqCst) {
+            return Err(BUSY.into());
+        }
+        let f = (registry(&self.lua).commands.iter())
             .find(|(n, _)| n == name)
             .map(|(_, f)| f.clone())
             .ok_or_else(|| format!("no plugin command {name:?}"))?;
-        self.run(host, |_| f.call::<()>(()))
+        self.run(host, move |_, _| f.call::<()>(()))
     }
 
     /// Run every hook for `event`, with the host's path as argument; their edits form one batch.
     pub fn fire(&self, event: Event, host: &dyn PluginHost) -> Result<Outcome, String> {
+        if self.busy.load(SeqCst) {
+            return Err(BUSY.into());
+        }
         let hooks = {
             let reg = registry(&self.lua);
             match event {
@@ -317,7 +342,7 @@ impl Plugins {
         if hooks.is_empty() {
             return Ok(Outcome::default());
         }
-        self.run(host, |path| {
+        self.run(host, move |_, path| {
             hooks.iter().try_for_each(|f| f.call::<()>(path.clone()))
         })
     }
@@ -326,28 +351,65 @@ impl Plugins {
     fn run(
         &self,
         host: &dyn PluginHost,
-        f: impl FnOnce(Option<String>) -> mlua::Result<()>,
+        f: impl FnOnce(&Lua, Option<String>) -> mlua::Result<()> + Send + 'static,
     ) -> Result<Outcome, String> {
         let text = host.text();
         let len = text.chars().count();
         let path = host.path();
-        self.lua.set_app_data(Session {
+        let session = Session {
             text,
             selections: host.selections(),
             path: path.clone(),
             edits: Vec::new(),
             status: None,
             printed: Vec::new(),
-        });
-        self.ticks.set(0);
-        let result = f(path);
-        let s = self.lua.remove_app_data::<Session>().expect("session");
+        };
+        let (result, s) = self.off_thread(move |lua| {
+            lua.set_app_data(session);
+            let result = f(lua, path);
+            let s = lua.remove_app_data::<Session>().expect("session");
+            (result, s)
+        })?;
         result.map_err(short)?;
         Ok(Outcome {
             edits: normalize(s.edits, len)?,
             status: s.status,
             printed: s.printed,
         })
+    }
+
+    /// Run `job` on a worker thread with a fresh instruction budget, waiting at most `WAIT`.
+    fn off_thread<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Lua) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        if self.busy.swap(true, SeqCst) {
+            return Err(BUSY.into());
+        }
+        self.ticks.store(0, SeqCst);
+        let (lua, done) = (self.lua.clone(), Done(self.busy.clone()));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let out = job(&lua);
+            drop(done);
+            tx.send(out).ok();
+        });
+        rx.recv_timeout(WAIT).map_err(|_| {
+            // Out of budget, so the worker errors at its next instruction.
+            self.ticks.store(MAX_TICKS * 2, SeqCst);
+            TOO_SLOW.to_string()
+        })
+    }
+}
+
+impl Drop for Plugins {
+    fn drop(&mut self) {
+        // Dropping the first `Lua` handle collects garbage under the lock a stuck worker holds;
+        // leave the state to that worker instead.
+        if self.busy.load(SeqCst) {
+            let handle = self.lua.clone();
+            std::mem::forget(std::mem::replace(&mut self.lua, handle));
+        }
     }
 }
 
@@ -365,6 +427,16 @@ fn session(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Session>> {
     lua.app_data_mut::<Session>().ok_or_else(|| {
         mlua::Error::runtime("kiln.buffer and kiln.status only work inside a command or hook")
     })
+}
+
+/// Values as `print` shows them: `tostring` of each, tab-separated.
+fn show(lua: &Lua, values: mlua::MultiValue) -> mlua::Result<String> {
+    let tostring: Function = lua.globals().get("tostring")?;
+    let parts = values
+        .into_iter()
+        .map(|v| tostring.call::<String>(v))
+        .collect::<mlua::Result<Vec<_>>>()?;
+    Ok(parts.join("\t"))
 }
 
 /// The first line of a Lua error (the rest is a traceback).
@@ -430,6 +502,35 @@ mod tests {
         let p = Plugins::new();
         p.load_source("test.lua", src).unwrap();
         p
+    }
+
+    /// Review 7: the instruction limit can't stop one long C call, and console input reaches
+    /// it directly: a backtracking pattern freezes the UI thread.
+    #[test]
+    fn review7_console_eval_cannot_freeze_in_a_pattern() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let p = Plugins::new();
+            let r = p.eval(r#"("a"):rep(2000):find(".-.-.-b")"#, &fake("", &[]));
+            tx.send(r.is_err()).ok();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(done.is_ok(), "eval still running after 5 s");
+    }
+
+    /// While a given-up call still holds the Lua state, later calls fail at once instead of
+    /// waiting on it.
+    #[test]
+    fn calls_after_a_stuck_one_fail_fast() {
+        let p = Plugins::new();
+        let err = (p.eval(r#"("a"):rep(2000):find(".-.-.-b")"#, &fake("", &[]))).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        let t = std::time::Instant::now();
+        let err = p.eval("1", &fake("", &[])).unwrap_err();
+        assert!(err.contains("busy"), "{err}");
+        assert!(p.command_names().is_empty());
+        assert!(p.fire(Event::Save, &fake("", &[])).is_err());
+        assert!(t.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
