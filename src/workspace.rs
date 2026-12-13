@@ -263,7 +263,7 @@ impl Workspace {
         let ed = self.active_editor().clone();
         window.focus(&ed.focus_handle(cx), cx);
         if let Some(p) = ed.read(cx).path().map(Path::to_path_buf) {
-            self.sidebar.update(cx, |s, cx| s.reveal(&p, cx));
+            self.sidebar.update(cx, |s, cx| s.reveal(&p, true, cx));
         }
         cx.notify();
     }

@@ -68,10 +68,18 @@ impl Sidebar {
         }
     }
 
-    /// Expands the ancestors of `path`, selects it and scrolls to it.
-    pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.tree.reveal(path);
+    /// Selects `path` and scrolls to it. `expand`: open collapsed ancestors (a newly opened
+    /// file); otherwise a row not visible now only clears the highlight (a tab switch).
+    pub fn reveal(&mut self, path: &Path, expand: bool, cx: &mut Context<Self>) {
+        self.tree.reveal(path, expand);
         self.scroll_to_selected(cx);
+    }
+
+    /// Drops the highlight, e.g. when the active tab has no file.
+    #[allow(dead_code)] // shortcut: Workspace wires this on main
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.tree.clear_selection();
+        cx.notify();
     }
 
     /// Re-reads the tree from disk.
@@ -189,10 +197,16 @@ impl Render for Sidebar {
                                     .cursor_pointer()
                                     .when(selected == Some(i), |d| d.bg(selection))
                                     .when(selected != Some(i), |d| d.hover(|s| s.bg(hover)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle, cx);
-                                        this.activate(i, cx);
-                                    }))
+                                    .on_click({
+                                        // a refresh between render and click can shift rows
+                                        let path = row.path.clone();
+                                        cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle, cx);
+                                            if let Some(i) = this.tree.index_of(&path) {
+                                                this.activate(i, cx);
+                                            }
+                                        })
+                                    })
                                     .child(div().w(px(10.)).text_color(dim).child(chevron))
                                     .child(row.name.clone())
                             })
