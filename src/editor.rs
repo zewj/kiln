@@ -306,15 +306,20 @@ impl Editor {
         let lh = window.line_height();
         let dy = ev.delta.pixel_delta(lh).y;
         let max = lh * self.buffer.len_lines().saturating_sub(1) as f32;
+        if dy == px(0.) {
+            return; // e.g. a touchpad gesture ending; must not cancel a glide
+        }
         if ev.delta.precise() {
             // Touchpads already send smooth pixel deltas.
             self.scroll_y = (self.scroll_y - dy).clamp(px(0.), max);
             self.scroll_target = None;
         } else {
             // Wheel notches: glide there over the next frames (see prepaint).
-            let from = self.scroll_target.unwrap_or(self.scroll_y);
+            let from = self.scroll_target.unwrap_or_else(|| {
+                self.last_frame = std::time::Instant::now(); // only when a glide starts
+                self.scroll_y
+            });
             self.scroll_target = Some((from - dy).clamp(px(0.), max));
-            self.last_frame = std::time::Instant::now();
         }
         self.autoscroll = false;
         cx.notify();
@@ -850,12 +855,17 @@ impl Element for TextArea {
             }
             if ed.autoscroll {
                 ed.autoscroll = false;
-                ed.scroll_target = None; // keyboard moves scroll instantly
                 let caret_y = lh * ed.buffer.line_of(ed.buffer.sel.head) as f32;
-                if caret_y < ed.scroll_y {
-                    ed.scroll_y = caret_y;
+                let fit = if caret_y < ed.scroll_y {
+                    Some(caret_y)
                 } else if caret_y + lh > ed.scroll_y + bounds.size.height {
-                    ed.scroll_y = caret_y + lh - bounds.size.height;
+                    Some(caret_y + lh - bounds.size.height)
+                } else {
+                    None // caret visible: let any wheel glide finish
+                };
+                if let Some(y) = fit {
+                    ed.scroll_y = y; // caret moves scroll instantly
+                    ed.scroll_target = None;
                 }
             }
             ed.scroll_y = ed.scroll_y.clamp(px(0.), max);
