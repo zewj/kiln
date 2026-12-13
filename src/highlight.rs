@@ -33,7 +33,11 @@ pub type Span = (usize, Style);
 /// Parser state at the start of a line.
 type State = (ParseState, HighlightState);
 
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    let set = SyntaxSet::load_defaults_newlines();
+    crate::timings::mark("syntect SyntaxSet loaded");
+    set
+});
 
 /// The theme used when settings name none or an unknown one.
 pub const DEFAULT_THEME: &str = "base16-ocean.dark";
@@ -56,13 +60,16 @@ static THEMES: LazyLock<Vec<(String, Theme, Ui)>> = LazyLock::new(|| {
         }
     }
     all.sort_by_key(|(n, _)| n.to_lowercase());
-    all.into_iter()
+    let themes = all
+        .into_iter()
         .map(|(name, mut t)| {
             complete_colours(&mut t.settings);
             let ui = derive_ui(&t.settings);
             (name, t, ui)
         })
-        .collect()
+        .collect();
+    crate::timings::mark("themes loaded (bundled + user)");
+    themes
 });
 
 /// The `.tmTheme` files in `dir`, named by file name, and why each other one failed to load.
@@ -205,6 +212,19 @@ pub fn ui() -> &'static Ui {
     &THEMES[current_index()].2
 }
 
+/// Start loading the bundled themes (plus the user's) and syntaxes, each on its own thread.
+/// Called first thing in `main`, so they load while the platform starts; whoever needs one
+/// first waits for that load instead of doing it again.
+pub fn preload() {
+    let spawn = |name: &str, f: fn()| std::thread::Builder::new().name(name.into()).spawn(f);
+    let _ = spawn("load-themes", || {
+        LazyLock::force(&THEMES);
+    });
+    let _ = spawn("load-syntaxes", || {
+        LazyLock::force(&SYNTAXES);
+    });
+}
+
 /// Lines of each file `warm` parses: more than a first screen.
 const WARM_LINES: usize = 100;
 
@@ -234,6 +254,7 @@ pub fn warm(paths: Vec<PathBuf>) -> Option<JoinHandle<()>> {
             for line in std::iter::once(first).chain(lines).take(WARM_LINES) {
                 parse_line(&line, &mut state, &styler);
             }
+            crate::timings::mark(&format!("warm: first screen of {} parsed", path.display()));
         }
         LazyLock::force(&SYNTAXES); // for an empty `paths`
     };
@@ -405,6 +426,8 @@ pub struct Highlighter {
     shared: Shared,
     /// The background parser; `None` when there is none (`for_path`, huge files).
     worker: Option<JoinHandle<()>>,
+    /// The background parser starts at the first `line_within` (`for_buffer_lazy`).
+    lazy: bool,
     /// The last `line_within` call ran out of budget or waited on the background parser.
     ran_out: bool,
     syntax: &'static SyntaxReference,
@@ -456,11 +479,17 @@ impl Budget {
 impl Highlighter {
     /// Highlighter for a buffer, with a background parser unless the file is huge (plain text).
     pub fn for_buffer(b: &Buffer) -> Self {
-        Self::for_buffer_as(b, None)
+        Self::for_buffer_as(b, None, false)
+    }
+
+    /// `for_buffer` whose background parser waits for the first `line_within`: a restored tab
+    /// costs no parse until it is shown, and leaves the CPU to the one that is.
+    pub fn for_buffer_lazy(b: &Buffer) -> Self {
+        Self::for_buffer_as(b, None, true)
     }
 
     /// `for_buffer` with `syntax` instead of the one the path or first line picks.
-    fn for_buffer_as(b: &Buffer, syntax: Option<&'static SyntaxReference>) -> Self {
+    fn for_buffer_as(b: &Buffer, syntax: Option<&'static SyntaxReference>, lazy: bool) -> Self {
         if b.len_chars() > MAX_FILE_CHARS {
             Self::for_path(None, "")
         } else {
@@ -469,7 +498,10 @@ impl Highlighter {
                 None => Self::for_path(b.path.as_deref(), &b.line_text(0)),
             };
             lock(&h.shared).spans = vec![Vec::new(); b.len_lines()];
-            h.spawn_worker(b);
+            h.lazy = lazy;
+            if !lazy {
+                h.spawn_worker(b);
+            }
             h
         }
     }
@@ -477,10 +509,15 @@ impl Highlighter {
     /// Highlight `b` as the syntax called `name` (one of `syntax_names`), until `rebuild` sees
     /// the buffer under another path. None for an unknown name, or a file too big to highlight.
     pub fn forced(b: &Buffer, name: &str) -> Option<Self> {
+        Self::forced_as(b, name, false)
+    }
+
+    /// `forced`, its background parser waiting for the first `line_within` if `lazy`.
+    pub fn forced_as(b: &Buffer, name: &str, lazy: bool) -> Option<Self> {
         if b.len_chars() > MAX_FILE_CHARS {
             return None;
         }
-        let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?));
+        let mut h = Self::for_buffer_as(b, Some(find_syntax(name)?), lazy);
         h.forced = Some(b.path.clone());
         Some(h)
     }
@@ -498,6 +535,11 @@ impl Highlighter {
     /// Set Syntax's choice, if one is in force.
     pub fn forced_syntax(&self) -> Option<&'static str> {
         self.forced.as_ref().map(|_| self.syntax_name())
+    }
+
+    /// Whether the background parser is still waiting for the first `line_within`.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
     }
 
     /// Name of the syntax this highlights as, e.g. "Rust" or "Plain Text".
@@ -543,6 +585,7 @@ impl Highlighter {
                 stop_at: usize::MAX,
             })),
             worker: None,
+            lazy: false,
             ran_out: false,
             syntax,
             forced: None,
@@ -552,6 +595,7 @@ impl Highlighter {
 
     /// Start a background parser for the current generation from the last checkpoint.
     fn spawn_worker(&mut self, b: &Buffer) {
+        self.lazy = false;
         let shared = self.shared.clone();
         let generation = lock(&shared).generation;
         let rope = b.rope().clone(); // O(1): shares the tree
@@ -656,6 +700,9 @@ impl Highlighter {
         budget: &mut Budget,
     ) -> Option<&[Span]> {
         self.ran_out = false;
+        if self.lazy {
+            self.spawn_worker(buf);
+        }
         if line >= buf.len_lines() {
             return Some(&[]);
         }
@@ -1456,6 +1503,21 @@ mod tests {
         let h = Highlighter::for_buffer(&b);
         wait_for_worker(&h, &b);
         assert_eq!(checkpoints(&h), 1_000_usize.div_ceil(CHECKPOINT_LINES));
+    }
+
+    #[test]
+    fn test_lazy_worker_starts_at_first_line_within() {
+        let mut b = rust_buffer(include_str!("editor.rs"));
+        let mut h = Highlighter::for_buffer_lazy(&b);
+        // An edit before it is shown keeps it lazy.
+        b.move_to(b.line_start(10), false);
+        b.insert("/*");
+        h.invalidate(b.take_edited_line().unwrap(), &b);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(h.worker.is_none() && checkpoints(&h) == 1);
+        h.line(&b, 0);
+        wait_for_worker(&h, &b);
+        assert_matches_sequential(&mut h, &b);
     }
 
     #[test]

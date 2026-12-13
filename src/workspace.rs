@@ -528,6 +528,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::timings::mark("window open, building workspace");
         // A project named on the command line, or the one the session had open.
         let (path, project) = match path {
             Some(p) if crate::project::is_project_file(&p) => (None, Some(p)),
@@ -553,6 +554,7 @@ impl Workspace {
         })
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(root.clone(), cx));
+        crate::timings::mark("sidebar tree listed");
         cx.subscribe_in(
             &sidebar,
             window,
@@ -664,6 +666,7 @@ impl Workspace {
         .detach();
         if let Some(s) = session {
             ws.restore(s, window, cx);
+            crate::timings::mark("session tabs restored");
         }
         if ws.tabs().items().is_empty() {
             // A file named on the command line counts as opened.
@@ -677,17 +680,26 @@ impl Workspace {
         if let Some(p) = project.filter(|p| p.is_file()) {
             ws.open_project(p, cx);
         }
+        crate::timings::mark("workspace built");
         ws
     }
 
     /// Reopen a session's layout, groups and tabs into a fresh workspace. Tabs that fail to open
     /// are skipped. Groups left with none get an untitled tab, or go in a session from before
     /// layouts were stored (side-by-side columns then).
-    fn restore(&mut self, s: Session, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore(&mut self, mut s: Session, window: &mut Window, cx: &mut Context<Self>) {
+        // Read the files on several threads: the window waits for the slowest, not their sum.
+        let mut tabs: Vec<&mut session::Tab> = (s.panes.iter_mut())
+            .flat_map(|p| p.tabs.iter_mut())
+            .collect();
+        let mut buffers = par_map(&mut tabs, tab_buffer).into_iter();
         let mut groups: Vec<Vec<(bool, Entity<Editor>)>> = (s.panes.into_iter())
             .map(|pane| {
                 (pane.tabs.into_iter().enumerate())
-                    .filter_map(|(i, t)| Some((i == pane.active, restore_tab(t, cx)?)))
+                    .filter_map(|(i, t)| {
+                        let b = buffers.next().flatten()?;
+                        Some((i == pane.active, restore_tab(t, b, cx)))
+                    })
                     .collect()
             })
             .collect();
@@ -846,7 +858,19 @@ impl Workspace {
             cx.notify()
         })
         .detach();
-        crate::lsp::sync(editor, &self.root, cx);
+        // Starting a server spawns a process: not before the window has shown a frame.
+        let (this, ed) = (cx.weak_entity(), editor.downgrade());
+        window.on_next_frame(move |_, cx| {
+            // Next-frame callbacks run before that frame is presented; a task runs after it.
+            cx.spawn(async move |cx| {
+                this.update(cx, |this, cx| {
+                    if let Some(ed) = ed.upgrade() {
+                        crate::lsp::sync(&ed, &this.root, cx);
+                    }
+                })
+            })
+            .detach();
+        });
         let (ws, me) = (cx.entity().downgrade(), editor.entity_id());
         editor.update(cx, |ed, _| {
             ed.path_taken = Some(std::rc::Rc::new(move |path, cx| {
@@ -3131,6 +3155,17 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static RENDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !RENDERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::timings::mark("first render");
+            // The first draw is built now; next-frame callbacks run before a frame's present.
+            window.on_next_frame(|window, _| {
+                crate::timings::mark("first platform frame begins");
+                window.on_next_frame(|_, _| {
+                    crate::timings::mark("first frame presented (second frame begins)")
+                });
+            });
+        }
         let ed = self.active_editor().read(cx);
         let project = match self.project.as_ref().map(Project::name) {
             Some(n) if !n.is_empty() => format!(" ({n})"),
@@ -4799,22 +4834,46 @@ fn spot(ed: &Entity<Editor>, at: usize, cx: &gpui::App) -> Spot {
 
 /// An editor for a session tab: its unsaved text as a dirty buffer, else the file from disk.
 /// None if there is neither or the file can't be read.
-fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
-    let buffer = match (t.text, &t.path) {
+/// A session tab's text: its unsaved text, else its file; None if that can't be read.
+fn tab_buffer(t: &mut &mut session::Tab) -> Option<Buffer> {
+    match (t.text.take(), &t.path) {
         (Some(text), _) => {
-            let mut b = Buffer::unsaved(&text, t.path, t.crlf, t.mtime);
+            let mut b = Buffer::unsaved(&text, t.path.clone(), t.crlf, t.mtime);
             (b.cr, b.encoding) = (t.cr && !t.crlf, t.encoding);
-            b
+            Some(b)
         }
-        (None, Some(p)) => Buffer::open(p).ok()?,
-        (None, None) => return None,
-    };
+        (None, Some(p)) => Buffer::open(p).ok(),
+        (None, None) => None,
+    }
+}
+
+/// `f` of each item, in order, on up to one thread per core.
+pub(crate) fn par_map<T: Send, R: Send>(items: &mut [T], f: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if items.len() < 2 || threads < 2 {
+        return items.iter_mut().map(f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        let chunks = items.chunks_mut(items.len().div_ceil(threads));
+        let handles: Vec<_> = chunks
+            .map(|c| s.spawn(move || c.iter_mut().map(f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// The editor for a session tab whose text is `buffer`.
+fn restore_tab(t: session::Tab, buffer: Buffer, cx: &mut gpui::App) -> Entity<Editor> {
     let sels = t
         .sels
         .iter()
         .map(|&(anchor, head)| Selection { anchor, head });
     let view = ViewState::from_parts(SavedSelections::new(sels.collect()), t.scroll_y);
-    Some(cx.new(|cx| {
+    cx.new(|cx| {
         let mut ed = Editor::with_buffer(buffer, cx);
         ed.restore_view(&view, cx);
         ed.restore_layout(&t.folds, t.wrap, t.top, cx);
@@ -4823,7 +4882,7 @@ fn restore_tab(t: session::Tab, cx: &mut gpui::App) -> Option<Entity<Editor>> {
             ed.set_syntax(name, cx);
         }
         ed
-    }))
+    })
 }
 
 /// Tabs Close Other Tabs (or, `right_only`, Close Tabs to the Right) closes, of `len` with

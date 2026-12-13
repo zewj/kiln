@@ -20,6 +20,7 @@ impl Global for Loaded {}
 pub fn load(cx: &mut App) -> Option<String> {
     let dir = crate::settings::config_dir()?.join("plugins");
     let (plugins, errors) = Plugins::load(&dir);
+    crate::timings::mark("plugins (Lua) loaded");
     cx.set_global(Loaded(plugins));
     for e in &errors {
         crate::console::log(format!("Plugin error: {e}"));

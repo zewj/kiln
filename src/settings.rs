@@ -910,6 +910,7 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
             Err(e) => errors.push(format!("{KEYMAP_FILE}: {e}")),
         }
     }
+    crate::timings::mark("settings + keymap read");
     if !crate::highlight::set_theme(&settings.theme) {
         errors.push(format!(
             "{SETTINGS_FILE}: unknown theme {:?}, using {}; themes: {}",
@@ -943,6 +944,7 @@ pub fn reload(dir: Option<PathBuf>, cx: &mut App) -> Option<String> {
     for e in &errors {
         crate::console::log(format!("Settings error: {e}"));
     }
+    crate::timings::mark("settings applied (theme, key bindings)");
     (!errors.is_empty()).then(|| errors.join("; "))
 }
 

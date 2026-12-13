@@ -113,6 +113,7 @@ impl Sidebar {
                         .collect()
                 })
                 .await;
+            crate::timings::mark("git status read");
             this.update(cx, |s, cx| {
                 let (fresh, again) = s.git_sync.finish(generation);
                 if fresh {
