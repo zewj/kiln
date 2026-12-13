@@ -101,7 +101,8 @@ impl Scroll {
         };
         let before = self.y;
         self.reveal(caret_x - m, cw + 2. * m, width, kind);
-        if self.y != before && caret_x + cw + m <= width {
+        // Not while dragging: the view jumping under the pointer would yank the selection.
+        if kind != Reveal::Drag && self.y != before && caret_x + cw + m <= width {
             self.set_y(0.);
         }
     }
@@ -411,6 +412,16 @@ mod tests {
         };
         s.reveal_x(200., CW, W, Reveal::Keyboard); // fits in the first screen
         assert_eq!(s.y, 0.);
+    }
+
+    #[test]
+    fn test_reveal_x_drag_nudges_without_snapping_home() {
+        let mut s = Scroll {
+            y: 300.,
+            ..Default::default()
+        };
+        s.reveal_x(250., CW, W, Reveal::Drag);
+        assert_eq!(s.y, 250. - MARGIN_COLS * CW);
     }
 
     #[test]

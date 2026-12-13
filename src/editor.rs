@@ -1115,13 +1115,7 @@ impl Element for TextArea {
             let head_line = b.line_of(b.sel.head);
             let line_cols = |l| {
                 let (s, e) = (b.line_start(l), b.line_end(l));
-                // shortcut: a long line counts chars, not tab stops, so text past its tabs'
-                // extra width can stay out of reach; walk it if that ever matters.
-                if e - s > WINDOW_FROM {
-                    e - s
-                } else {
-                    cols(b.rope().chars_at(s).take(e - s), tab_size)
-                }
+                cols(b.rope().chars_at(s).take(e - s), tab_size)
             };
             let longest = (first..last).chain([head_line]).map(line_cols).max();
             let mx = max_x(longest.unwrap_or(0), cw, text_w);
