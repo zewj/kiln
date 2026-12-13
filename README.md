@@ -8,13 +8,17 @@ A fast text editor written in Rust on [GPUI](https://crates.io/crates/gpui).
 cargo run --release -- path/to/file
 ```
 
+`KILN_TIMINGS=1` writes a start-up phase log to `kiln-timings.txt` in the temp folder (any
+other value is the file to write instead).
+
 Windows needs the MSVC build tools and the Windows SDK.
 
 ## Features
 
 Tabs and split panes, a folder sidebar, a minimap, multiple cursors and column selection,
 Goto Anything, Goto Definition and project-wide symbols, Find in Files, syntax highlighting
-on a background thread (smooth on 100k-line files), code folding, word wrap, word completion,
+on a background thread (smooth on 100k-line files), code folding (by indentation, brackets,
+comment blocks and Markdown headings), word wrap, word completion,
 build systems with an output panel, bookmarks, macros, themes, Lua plugins, snippets
 (Tab triggers with fields, plus your own `.sublime-snippet` files in `%APPDATA%\kiln\Snippets`),
 marks for lines changed since the last save (or since the last git commit, with
@@ -29,8 +33,40 @@ hot exit:
 closing with unsaved changes keeps them for the next launch, and the session is also saved
 every 10 seconds so a crash loses little (`"hot_exit": false` turns that off).
 
+A menu bar with Sublime's menus: Alt or F10 focuses it, Alt+F / E / I / V / G / T / P / N / H
+open File, Edit, Find, View, Goto, Tools, Project, Preferences, Help (`"menu_visible": false`
+hides it; View: Toggle Menu flips it, and Alt or F10 shows it meanwhile). Incremental find
+(Ctrl+I) searches as you type from the caret.
+
+Color schemes: UI: Select Color Scheme previews each one live, and your own `.tmTheme` files
+go in `%APPDATA%\kiln\Themes`. UI: Select Font picks the font (`font_family`, or its alias
+`font_face`).
+
+HTML and XML: Close Tag (Alt+.), typing `</` completes the closing tag
+(`"auto_close_tags"`), Expand Selection to Tag (Ctrl+Shift+A), Wrap Selection With Tag (command
+palette), and Toggle Block Comment (Ctrl+Shift+/) in any language with block comments.
+
+Resting the mouse on a symbol shows its definition (`"show_definitions": false` turns that
+off); Goto Reference (Shift+F12) lists where a symbol is used. Ctrl+click or Shift+click tabs
+selects several, which show side by side.
+
+Command line, like `subl`: `kiln [options] [file[:line[:col]] | folder | -]...`. Files open in
+the most recently used window, folders in a new one, and a second launch hands its files to the
+running kiln. `-n` opens a new window, `-a` adds folders to the current one, `-w` waits until
+the files' tabs are closed, `-` reads stdin into a new tab, `-h` / `-v` print help / version. To
+use it for commit messages: `git config --global core.editor "kiln -w"`.
+
 Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.json`
 (Preferences: Settings / Key Bindings in the command palette); saving either applies it.
+
+Other settings, all in the commented default `settings.json`: `save_on_focus_lost`,
+`draw_white_space` (`none`, `selection`, `all`, or a list with `leading` and `trailing`),
+`word_separators`, `auto_match_enabled`, `line_padding_top` / `line_padding_bottom`,
+`caret_extra_width`, `scroll_past_end`, `gutter` and `line_numbers`, `match_brackets`,
+`match_selection`, `copy_with_empty_selection`, `show_full_path`, `highlight_line`, and
+`vintage_use_clipboard`. A `.sublime-project` can override settings, except `lsp`: a project
+file can't choose a program kiln runs, so language servers come from your own settings. git
+runs with `core.fsmonitor=false`.
 
 ## Keys
 
@@ -43,9 +79,11 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+P | Goto Anything (`:` line, `@` symbol) |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+G / Ctrl+R | Goto line / symbol |
-| Ctrl+Shift+R / F12 | Goto symbol in project / definition |
+| Ctrl+Shift+R / F12 / Shift+F12 | Goto symbol in project / definition / reference |
 | Alt+- / Alt+Shift+- | Jump back / forward |
 | Ctrl+F / Ctrl+H / F3 | Find / replace / next match |
+| Ctrl+I | Incremental find |
+| Alt / F10, Alt+letter | Menu bar, open a menu |
 | Ctrl+Shift+F | Find in Files |
 | Alt+S / Alt+A (find bar) | In selection / preserve case |
 | Ctrl+B / Ctrl+Shift+B | Build / Build With... |
@@ -63,7 +101,8 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+Shift+D / Ctrl+Shift+K | Duplicate / delete line |
 | Ctrl+Shift+Up/Down | Move line |
 | Ctrl+] / Ctrl+[ (Shift+Tab) | Indent / outdent |
-| Ctrl+/ | Toggle comment |
+| Ctrl+/ / Ctrl+Shift+/ | Toggle comment / block comment |
+| Alt+. / Ctrl+Shift+A | Close tag / expand selection to tag (HTML, XML) |
 | Ctrl+J | Join lines |
 | Ctrl+Enter / Ctrl+Shift+Enter | Insert line after / before |
 | Ctrl+Backspace / Ctrl+Delete | Delete word |
