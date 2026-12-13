@@ -136,7 +136,7 @@ pub fn tab_bar(
                 .bg(if is_active {
                     ui(|u| u.bg)
                 } else if is_selected {
-                    ui(|u| u.hover)
+                    ui(|u| u.selection)
                 } else {
                     ui(|u| u.chrome)
                 })
