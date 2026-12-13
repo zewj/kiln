@@ -1,0 +1,174 @@
+//! Syntax highlighting with syntect, cached per line. No UI code lives here.
+
+use crate::buffer::Buffer;
+use std::{path::Path, sync::LazyLock};
+use syntect::{
+    highlighting::{
+        HighlightState, Highlighter as Styler, RangedHighlightIterator, Style, Theme, ThemeSet,
+    },
+    parsing::{ParseState, ScopeStack, SyntaxSet},
+};
+
+/// A run of `len` bytes drawn in one style.
+pub type Span = (usize, Style);
+
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
+    ThemeSet::load_defaults()
+        .themes
+        .remove("base16-ocean.dark")
+        .expect("bundled theme")
+});
+
+// shortcut: keeps parser state for every line up to the last one shown, so jumping to the end of
+// a huge file parses all of it at once and memory grows with file size; checkpoint every N lines
+// and highlight in the background if large files get slow.
+pub struct Highlighter {
+    styler: Styler<'static>,
+    /// `states[i]` is the parser state at the start of line `i`; always `spans.len() + 1` long.
+    states: Vec<(ParseState, HighlightState)>,
+    spans: Vec<Vec<Span>>,
+}
+
+/// Longer lines are drawn as plain text (minified files).
+pub const MAX_LINE_BYTES: usize = 4096;
+/// Bigger files are drawn as plain text.
+pub const MAX_FILE_CHARS: usize = 5_000_000;
+
+impl Highlighter {
+    pub fn for_buffer(b: &Buffer) -> Self {
+        if b.len_chars() > MAX_FILE_CHARS {
+            Self::for_path(None, "")
+        } else {
+            Self::for_path(b.path.as_deref(), &b.line_text(0))
+        }
+    }
+
+    pub fn for_path(path: Option<&Path>, first_line: &str) -> Self {
+        let ext = path
+            .and_then(|p| p.extension())
+            .map(|e| e.to_string_lossy());
+        let syntax = ext
+            .and_then(|e| SYNTAXES.find_syntax_by_extension(&e))
+            .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
+            .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        let styler = Styler::new(&THEME);
+        let start = (
+            ParseState::new(syntax),
+            HighlightState::new(&styler, ScopeStack::new()),
+        );
+        Self {
+            styler,
+            states: vec![start],
+            spans: vec![],
+        }
+    }
+
+    /// Forget everything from `line` on; call after an edit touching `line`.
+    pub fn invalidate(&mut self, line: usize) {
+        self.spans.truncate(line);
+        self.states.truncate(line + 1);
+    }
+
+    pub fn line(&mut self, buf: &Buffer, line: usize) -> &[Span] {
+        if line >= buf.len_lines() {
+            return &[];
+        }
+        while self.spans.len() <= line {
+            let i = self.spans.len();
+            let text = buf.line_text(i);
+            let line_len = text.len();
+            let (mut ps, mut hs) = self.states[i].clone();
+            if line_len > MAX_LINE_BYTES {
+                // Too slow to parse on every keystroke: draw plain, carry the state past it.
+                self.spans.push(vec![(line_len, self.styler.get_default())]);
+                self.states.push((ps, hs));
+                continue;
+            }
+            let with_nl = text + "\n"; // the newline syntax set expects it
+            let ops = ps.parse_line(&with_nl, &SYNTAXES).unwrap_or_default();
+            let spans = RangedHighlightIterator::new(&mut hs, &ops, &with_nl, &self.styler)
+                .filter_map(|(style, _, r)| {
+                    let len = r.end.min(line_len).saturating_sub(r.start);
+                    (len > 0).then_some((len, style))
+                })
+                .collect();
+            self.spans.push(spans);
+            self.states.push((ps, hs));
+        }
+        &self.spans[line]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hl(name: &str, text: &str) -> (Highlighter, Buffer) {
+        let b = Buffer::from_str(text);
+        (
+            Highlighter::for_path(Some(Path::new(name)), &b.line_text(0)),
+            b,
+        )
+    }
+
+    fn colors(spans: &[Span]) -> Vec<syntect::highlighting::Color> {
+        spans.iter().map(|s| s.1.foreground).collect()
+    }
+
+    #[test]
+    fn test_line_spans_cover_line_bytes() {
+        let text = "let s = \"e\u{1F642}\u{6F22}\"; // \u{6F22}\t";
+        let (mut h, b) = hl("a.rs", text);
+        let total: usize = h.line(&b, 0).iter().map(|s| s.0).sum();
+        assert_eq!(total, text.len());
+        assert!(h.line(&b, 0).iter().all(|s| s.0 > 0));
+    }
+
+    #[test]
+    fn test_line_block_comment_spans_lines() {
+        let (mut h, b) = hl("a.rs", "/*\nhello\n*/\nfn x() {}");
+        let comment = colors(h.line(&b, 0))[0];
+        assert_eq!(colors(h.line(&b, 1)), vec![comment]);
+        assert_ne!(colors(h.line(&b, 3))[0], comment);
+    }
+
+    #[test]
+    fn test_invalidate_rehighlights_later_lines() {
+        let (mut h, mut b) = hl("a.rs", "fn a() {}\nfn b() {}");
+        let before = colors(h.line(&b, 1));
+        b.insert("/*");
+        h.invalidate(b.take_edited_line().unwrap());
+        let comment = colors(h.line(&b, 0))[0];
+        assert_ne!(colors(h.line(&b, 1)), before);
+        assert_eq!(colors(h.line(&b, 1)), vec![comment]);
+    }
+
+    #[test]
+    fn test_unknown_extension_is_one_plain_span() {
+        let (mut h, b) = hl("notes.zzz", "just some words");
+        assert_eq!(h.line(&b, 0).len(), 1);
+    }
+
+    #[test]
+    fn test_line_too_long_is_plain_and_next_line_still_highlights() {
+        let long = format!("let x = \"{}\";", "a".repeat(MAX_LINE_BYTES));
+        let (mut h, b) = hl("a.rs", &format!("{long}\nfn x() {{}}"));
+        assert_eq!(h.line(&b, 0).len(), 1);
+        assert_eq!(h.line(&b, 0)[0].0, long.len());
+        assert!(h.line(&b, 1).len() > 1);
+    }
+
+    #[test]
+    fn test_for_buffer_huge_file_is_plain() {
+        let mut b = Buffer::from_str(&format!("fn x() {{}}\n{}", "a".repeat(MAX_FILE_CHARS)));
+        b.path = Some("big.rs".into());
+        assert_eq!(Highlighter::for_buffer(&b).line(&b, 0).len(), 1);
+    }
+
+    #[test]
+    fn test_line_past_end_is_empty() {
+        let (mut h, b) = hl("a.rs", "x");
+        assert!(h.line(&b, 5).is_empty());
+    }
+}

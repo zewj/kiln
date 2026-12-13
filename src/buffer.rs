@@ -53,6 +53,8 @@ pub struct Buffer {
     pub path: Option<PathBuf>,
     pub crlf: bool,
     pub dirty: bool,
+    /// Lowest line changed since the last `take_edited_line`.
+    edited_from: Option<usize>,
 }
 
 fn is_word(c: char) -> bool {
@@ -161,6 +163,7 @@ impl Buffer {
             && !text.chars().next().unwrap().is_whitespace();
         let after = Selection::caret(range.start + text.chars().count());
 
+        self.mark_edited(range.start);
         self.rope.remove(range.clone());
         self.rope.insert(range.start, text);
 
@@ -233,6 +236,7 @@ impl Buffer {
     pub fn undo(&mut self) {
         let Some(e) = self.undo.pop() else { return };
         let end = e.at + e.inserted.chars().count();
+        self.mark_edited(e.at);
         self.rope.remove(e.at..end);
         self.rope.insert(e.at, &e.removed);
         self.sel = e.before;
@@ -243,11 +247,21 @@ impl Buffer {
     pub fn redo(&mut self) {
         let Some(e) = self.redo.pop() else { return };
         let end = e.at + e.removed.chars().count();
+        self.mark_edited(e.at);
         self.rope.remove(e.at..end);
         self.rope.insert(e.at, &e.inserted);
         self.sel = e.after;
         self.undo.push(e);
         self.after_history();
+    }
+
+    fn mark_edited(&mut self, char_idx: usize) {
+        let line = self.line_of(char_idx);
+        self.edited_from = Some(self.edited_from.map_or(line, |l| l.min(line)));
+    }
+
+    pub fn take_edited_line(&mut self) -> Option<usize> {
+        self.edited_from.take()
     }
 
     fn after_history(&mut self) {
@@ -574,6 +588,20 @@ mod tests {
         assert_eq!(b.len_utf16(), 4);
         assert_eq!(b.char_to_utf16(2), 3);
         assert_eq!(b.utf16_to_char(3), 2);
+    }
+
+    #[test]
+    fn test_take_edited_line_reports_lowest_line_once() {
+        let mut b = buf("a\nb\nc", 4);
+        b.insert("x");
+        b.set_selection(Selection::caret(2));
+        b.insert("y");
+        assert_eq!(b.take_edited_line(), Some(1));
+        assert_eq!(b.take_edited_line(), None);
+        b.undo();
+        assert_eq!(b.take_edited_line(), Some(1));
+        b.redo();
+        assert_eq!(b.take_edited_line(), Some(1));
     }
 
     #[test]

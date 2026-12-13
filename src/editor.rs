@@ -1,6 +1,7 @@
 //! The editor view: draws a Buffer with GPUI and routes input into it.
 
 use crate::buffer::{Buffer, Selection};
+use crate::highlight::{Highlighter, Span, THEME};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId, MouseButton,
@@ -9,6 +10,7 @@ use gpui::{
     fill, point, prelude::*, px, relative, rgb, size,
 };
 use std::{ops::Range, path::PathBuf};
+use syntect::highlighting::{Color as SynColor, FontStyle as SynFontStyle, ThemeSettings};
 
 actions!(
     editor,
@@ -109,6 +111,49 @@ const CARET: u32 = 0xaeafad;
 const STATUS_BG: u32 = 0x18191c;
 const TAB: &str = "    ";
 
+fn to_hsla(c: SynColor) -> Hsla {
+    gpui::Rgba {
+        r: c.r as f32 / 255.,
+        g: c.g as f32 / 255.,
+        b: c.b as f32 / 255.,
+        a: c.a as f32 / 255.,
+    }
+    .into()
+}
+
+/// A colour from the syntax theme, or `fallback` if the theme leaves it out.
+fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
+    pick(&THEME.settings).map_or_else(|| rgb(fallback).into(), to_hsla)
+}
+
+/// Text runs for one line from its highlight spans; plain text if they don't add up.
+fn runs_for(spans: &[Span], text_len: usize, window: &Window) -> Vec<TextRun> {
+    let base = window.text_style().font();
+    if spans.iter().map(|s| s.0).sum::<usize>() != text_len {
+        return vec![run(text_len, themed(|s| s.foreground, TEXT_FG), window)];
+    }
+    spans
+        .iter()
+        .map(|(len, style)| {
+            let mut font = base.clone();
+            if style.font_style.contains(SynFontStyle::BOLD) {
+                font.weight = gpui::FontWeight::BOLD;
+            }
+            if style.font_style.contains(SynFontStyle::ITALIC) {
+                font.style = gpui::FontStyle::Italic;
+            }
+            TextRun {
+                len: *len,
+                font,
+                color: to_hsla(style.foreground),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }
+        })
+        .collect()
+}
+
 /// What the last paint produced, used for mouse hit-testing and IME placement.
 struct Layout {
     text_origin: Point<Pixels>,
@@ -128,6 +173,7 @@ pub struct Editor {
     selecting: bool,
     status: Option<SharedString>,
     title: String,
+    highlighter: Highlighter,
 }
 
 /// Byte offset of char `c` in `s`.
@@ -160,6 +206,7 @@ impl Editor {
             None => Buffer::default(),
         };
         Self {
+            highlighter: Highlighter::for_buffer(&buffer),
             buffer,
             focus_handle: cx.focus_handle(),
             scroll_y: px(0.),
@@ -170,6 +217,10 @@ impl Editor {
             status,
             title: String::new(),
         }
+    }
+
+    fn reset_highlighter(&mut self) {
+        self.highlighter = Highlighter::for_buffer(&self.buffer);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -314,6 +365,7 @@ impl Editor {
                 match Buffer::open(&path) {
                     Ok(b) => {
                         this.buffer = b;
+                        this.reset_highlighter();
                         this.scroll_y = px(0.);
                         this.marked = None;
                         this.status = None;
@@ -383,6 +435,7 @@ impl Editor {
             let Ok(Ok(Some(path))) = rx.await else { return };
             this.update(cx, |this, cx| {
                 let result = this.buffer.save_as(&path);
+                this.reset_highlighter(); // the new extension may mean a new language
                 this.report_save(result, cx);
             })
             .ok();
@@ -448,8 +501,8 @@ impl Render for Editor {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT_FG))
+            .bg(themed(|s| s.background, BG))
+            .text_color(themed(|s| s.foreground, TEXT_FG))
             .font_family("Consolas")
             .text_size(px(15.))
             .line_height(px(22.))
@@ -691,6 +744,16 @@ struct Prepaint {
     caret: Option<gpui::PaintQuad>,
 }
 
+fn visible_lines(
+    scroll_y: Pixels,
+    lh: Pixels,
+    viewport_lines: usize,
+    total: usize,
+) -> (usize, usize) {
+    let first = ((scroll_y / lh).floor() as usize).min(total.saturating_sub(1));
+    (first, (first + viewport_lines + 1).min(total))
+}
+
 fn run(len: usize, color: Hsla, window: &Window) -> TextRun {
     TextRun {
         len,
@@ -740,8 +803,11 @@ impl Element for TextArea {
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let viewport_lines = (bounds.size.height / lh).ceil() as usize;
 
-        // Keep the caret on screen after keyboard moves.
-        self.editor.update(cx, |ed, _| {
+        // Keep the caret on screen after keyboard moves, and highlight what is visible.
+        let spans: Vec<Vec<Span>> = self.editor.update(cx, |ed, _| {
+            if let Some(line) = ed.buffer.take_edited_line() {
+                ed.highlighter.invalidate(line);
+            }
             let max = lh * ed.buffer.len_lines().saturating_sub(1) as f32;
             if ed.autoscroll {
                 ed.autoscroll = false;
@@ -753,13 +819,17 @@ impl Element for TextArea {
                 }
             }
             ed.scroll_y = ed.scroll_y.clamp(px(0.), max);
+            let (first, last) =
+                visible_lines(ed.scroll_y, lh, viewport_lines, ed.buffer.len_lines());
+            (first..last)
+                .map(|l| ed.highlighter.line(&ed.buffer, l).to_vec())
+                .collect()
         });
 
         let ed = self.editor.read(cx);
         let b = &ed.buffer;
         let total = b.len_lines();
-        let first = ((ed.scroll_y / lh).floor() as usize).min(total.saturating_sub(1));
-        let last = (first + viewport_lines + 1).min(total);
+        let (first, last) = visible_lines(ed.scroll_y, lh, viewport_lines, total);
         let offset_y = bounds.top() - (ed.scroll_y - lh * first as f32);
 
         let ts = window.text_system().clone();
@@ -794,27 +864,27 @@ impl Element for TextArea {
             let shaped = ts.shape_line(
                 text.clone(),
                 font_size,
-                &[run(text.len(), rgb(TEXT_FG).into(), window)],
+                &runs_for(&spans[row], text.len(), window),
                 None,
             );
 
             if line == cur_line && sel.is_empty() {
                 out.quads.push(fill(
                     Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)),
-                    rgb(CURRENT_LINE),
+                    themed(|s| s.line_highlight, CURRENT_LINE),
                 ));
             }
 
             let num: SharedString = (line + 1).to_string().into();
             let color = if line == cur_line {
-                GUTTER_ACTIVE
+                themed(|s| s.foreground, GUTTER_ACTIVE)
             } else {
-                GUTTER_FG
+                themed(|s| s.gutter_foreground, GUTTER_FG)
             };
             let num_shaped = ts.shape_line(
                 num.clone(),
                 font_size,
-                &[run(num.len(), rgb(color).into(), window)],
+                &[run(num.len(), color, window)],
                 None,
             );
             out.gutter
@@ -834,7 +904,7 @@ impl Element for TextArea {
                 if x1 > x0 {
                     out.quads.push(fill(
                         Bounds::from_corners(point(text_x + x0, y), point(text_x + x1, y + lh)),
-                        rgb(SELECTION),
+                        themed(|s| s.selection, SELECTION),
                     ));
                 }
             }
@@ -844,7 +914,7 @@ impl Element for TextArea {
                 let x = shaped.x_for_index(byte_of(&text, col));
                 out.caret = Some(fill(
                     Bounds::new(point(text_x + x, y), size(px(2.), lh)),
-                    rgb(CARET),
+                    themed(|s| s.caret, CARET),
                 ));
             }
 
@@ -860,7 +930,7 @@ impl Element for TextArea {
                         point(text_x + x0, y + lh - px(2.)),
                         point(text_x + x1, y + lh - px(1.)),
                     ),
-                    rgb(TEXT_FG),
+                    themed(|s| s.foreground, TEXT_FG),
                 ));
             }
 

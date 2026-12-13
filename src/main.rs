@@ -2,6 +2,7 @@
 
 mod buffer;
 mod editor;
+mod highlight;
 
 use editor::Editor;
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
