@@ -972,6 +972,9 @@ impl Workspace {
     fn edit_query(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut String)) {
         let Some(p) = &mut self.palette else { return };
         let mut q = format!("{}{}", p.prefix(), p.picker.query());
+        if std::mem::take(&mut p.picker.replace) {
+            q.truncate(p.prefix().len());
+        }
         f(&mut q);
         if matches!(p.kind, PickerKind::FindInFiles(..)) {
             return self.find_in_files_query(q, cx);
@@ -1129,11 +1132,14 @@ impl Workspace {
                                 .px_2()
                                 .mb_1()
                                 .bg(themed(|s| s.background, BG))
+                                .flex()
                                 .when(query.is_empty(), |d| d.text_color(rgb(GUTTER_FG)))
                                 .child(if query.is_empty() {
-                                    prompt.to_string()
+                                    div().child(prompt.to_string())
+                                } else if p.picker.replace {
+                                    div().bg(rgb(SELECTION)).child(query.clone())
                                 } else {
-                                    format!("{query}\u{2502}")
+                                    div().child(format!("{query}\u{2502}"))
                                 })
                                 .child(input),
                         )
@@ -1360,7 +1366,11 @@ impl Workspace {
             anything: false,
         };
         self.show_palette(palette, window, cx);
-        self.find_in_files_query(if text.contains('\n') { "" } else { &text }.into(), cx);
+        let text = if text.contains('\n') { "" } else { &text };
+        self.find_in_files_query(text.into(), cx);
+        if let Some(p) = &mut self.palette {
+            p.picker.replace = !text.is_empty();
+        }
     }
 
     /// Set the query and search for it off the UI thread, superseding any running search.
@@ -1392,8 +1402,10 @@ impl Workspace {
                     && matches!(p.kind, PickerKind::FindInFiles(..))
                     && this.fif.is_current(n)
                 {
+                    let replace = p.picker.replace;
                     p.picker = Picker::fixed(hits.iter().map(Hit::label).collect());
                     p.picker.set_query(&q.text);
+                    p.picker.replace = replace;
                     p.kind = PickerKind::FindInFiles(hits, capped);
                     cx.notify();
                 }

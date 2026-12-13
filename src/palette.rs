@@ -8,6 +8,8 @@ pub struct Picker {
     selected: usize,
     /// Every item stays listed whatever the query (the query made the items, e.g. a search).
     fixed: bool,
+    /// The query was prefilled and shows selected: the next edit replaces it.
+    pub replace: bool,
 }
 
 impl Picker {
@@ -18,6 +20,7 @@ impl Picker {
             matches: vec![],
             selected: 0,
             fixed: false,
+            replace: false,
         };
         p.set_query("");
         p
