@@ -13,12 +13,12 @@ pub enum Reveal {
 pub struct Scroll {
     pub y: f32,
     target: Option<f32>,
-    last: f32,
+    last: f64, // seconds; f64 so frame times stay distinct after days of uptime
 }
 
 impl Scroll {
     /// A mouse-wheel notch: glide toward the accumulated target.
-    pub fn wheel(&mut self, dy: f32, max: f32, now: f32) {
+    pub fn wheel(&mut self, dy: f32, max: f32, now: f64) {
         if dy == 0. {
             return;
         }
@@ -39,13 +39,14 @@ impl Scroll {
     }
 
     /// Advance a glide; returns true while it needs more frames.
-    pub fn tick(&mut self, now: f32, max: f32) -> bool {
+    pub fn tick(&mut self, now: f64, max: f32) -> bool {
         self.y = self.y.clamp(0., max);
         let Some(target) = self.target.map(|t| t.clamp(0., max)) else {
             return false;
         };
-        self.y = step(self.y, target, now - self.last);
+        self.y = step(self.y, target, (now - self.last) as f32);
         self.last = now;
+        self.target = Some(target); // keep the clamp, or reverse notches are spent past the end
         if self.y == target {
             self.target = None;
         }
@@ -95,7 +96,7 @@ mod tests {
     const H: f32 = 200.;
     const MAX: f32 = 10_000.;
 
-    fn run(s: &mut Scroll, from: f32) -> f32 {
+    fn run(s: &mut Scroll, from: f64) -> f64 {
         let mut t = from;
         while s.tick(t, MAX) {
             t += 0.016;
@@ -175,6 +176,30 @@ mod tests {
         s.pixels(-10., MAX);
         assert_eq!(s.y, 10.);
         assert!(!s.tick(0.016, MAX));
+    }
+
+    #[test]
+    fn test_reverse_wheel_after_overshoot_scrolls_back_from_real_end() {
+        let mut s = Scroll::default();
+        s.wheel(-500., MAX, 0.);
+        s.tick(0.016, 100.); // real end is 100: the stored target must shrink to it
+        s.wheel(50., MAX, 0.020);
+        let mut t = 0.032;
+        while s.tick(t, 100.) {
+            t += 0.016;
+        }
+        assert_eq!(s.y, 50.);
+    }
+
+    #[test]
+    fn test_clock_late_in_a_long_session_still_steps() {
+        let day = 86_400.0 * 7.0;
+        let mut s = Scroll::default();
+        s.wheel(-100., MAX, day);
+        s.tick(day + 0.016, MAX);
+        let a = s.y;
+        s.tick(day + 0.032, MAX);
+        assert!(a > 0. && s.y > a, "{a} then {}", s.y);
     }
 
     #[test]

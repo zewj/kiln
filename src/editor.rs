@@ -304,11 +304,13 @@ impl Editor {
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let lh = window.line_height();
         let dy = ev.delta.pixel_delta(lh).y;
-        let max = (lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
+        // The end of the file in the line height the text is drawn with, not the window default.
+        let drawn_lh = self.layout.as_ref().map_or(lh, |l| l.line_height);
+        let max = (drawn_lh * self.buffer.len_lines().saturating_sub(1) as f32) / px(1.);
         if ev.delta.precise() {
             self.scroll.pixels(dy / px(1.), max);
         } else {
-            let now = self.epoch.elapsed().as_secs_f32();
+            let now = self.epoch.elapsed().as_secs_f64();
             self.scroll.wheel(dy / px(1.), max, now);
         }
         self.autoscroll = None;
@@ -821,14 +823,15 @@ impl Element for TextArea {
             }
             let lh_f = lh / px(1.);
             let max = lh_f * ed.buffer.len_lines().saturating_sub(1) as f32;
-            if ed.scroll.tick(ed.epoch.elapsed().as_secs_f32(), max) {
-                let e = self.editor.clone();
-                window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
-            }
+            // Reveal before the glide steps: a dragged caret was hit-tested in the last frame's view.
             if let Some(kind) = ed.autoscroll.take() {
                 let caret_y = ed.buffer.line_of(ed.buffer.sel.head) as f32 * lh_f;
                 ed.scroll
                     .reveal(caret_y, lh_f, bounds.size.height / px(1.), kind);
+            }
+            if ed.scroll.tick(ed.epoch.elapsed().as_secs_f64(), max) {
+                let e = self.editor.clone();
+                window.on_next_frame(move |_, cx| e.update(cx, |_, cx| cx.notify()));
             }
             let (first, last) =
                 visible_lines(px(ed.scroll.y), lh, viewport_lines, ed.buffer.len_lines());
