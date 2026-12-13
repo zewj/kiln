@@ -881,11 +881,6 @@ impl Buffer {
         self.edited_from = Some(self.edited_from.map_or(line, |l| l.min(line)));
     }
 
-    /// Changes on every text edit; for caches built from the text.
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
     pub fn take_edited_line(&mut self) -> Option<usize> {
         self.edited_from.take()
     }
