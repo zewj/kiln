@@ -195,17 +195,8 @@ pub fn should_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut 
     let id = window.window_handle().window_id();
     let open = cx.global::<Open>();
     let last = open.windows.iter().all(|(w, _)| *w == id);
-    let saver = open.saver.clone();
-    if let Some(saver) =
-        saver.filter(|_| close_step(settings::get(cx).hot_exit, last) == CloseStep::SaveSession)
-    {
-        let s = session::Windows::from_snapshots(snapshots(cx));
-        match saver.save(saver.ticket(), &s) {
-            Ok(_) => return true,
-            Err(e) => ws.update(cx, |w, cx| {
-                w.set_status(format!("Could not save the session: {e}"), cx)
-            }),
-        }
+    if close_step(settings::get(cx).hot_exit, last) == CloseStep::SaveSession && save_all(ws, cx) {
+        return true;
     }
     let Some(rx) = ws.update(cx, |w, cx| w.ask_close(window, cx)) else {
         return true;
@@ -218,6 +209,49 @@ pub fn should_close(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut 
         })
         .detach();
     false
+}
+
+/// Exit: quit with every window. With hot exit, all of them go into the session unasked;
+/// without (or if that write fails), ask once about the unsaved changes of every window.
+pub fn exit(ws: &gpui::Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    if settings::get(cx).hot_exit && save_all(ws, cx) {
+        return cx.quit();
+    }
+    let open = cx.global::<Open>();
+    let live: Vec<_> = open
+        .windows
+        .iter()
+        .filter_map(|(_, w)| w.upgrade())
+        .collect();
+    let n = live.iter().map(|w| w.read(cx).dirty_count(cx)).sum();
+    let Some(rx) = workspace::ask_discard(n, window, cx) else {
+        return cx.quit();
+    };
+    window
+        .spawn(cx, async move |cx| {
+            if rx.await == Ok(0) {
+                cx.update(|_, cx| cx.quit()).ok();
+            }
+        })
+        .detach();
+}
+
+/// Write every window's session now. False if hot exit doesn't own the session this run, or
+/// the write failed (said in `ws`'s status bar).
+fn save_all(ws: &gpui::Entity<Workspace>, cx: &mut App) -> bool {
+    let Some(saver) = cx.global::<Open>().saver.clone() else {
+        return false;
+    };
+    let s = session::Windows::from_snapshots(snapshots(cx));
+    match saver.save(saver.ticket(), &s) {
+        Ok(_) => true,
+        Err(e) => {
+            ws.update(cx, |w, cx| {
+                w.set_status(format!("Could not save the session: {e}"), cx)
+            });
+            false
+        }
+    }
 }
 
 /// Every open window's session, without copying text, in the order the windows were opened.

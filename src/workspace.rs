@@ -78,6 +78,7 @@ actions!(
         ToggleFullScreen,
         ToggleDistractionFree,
         NewWindow,
+        Exit,
         CloseWindow,
     ]
 );
@@ -172,6 +173,20 @@ enum Step {
 
 /// Gap between split panes, also the divider's grab area.
 const DIVIDER: f32 = 4.;
+
+/// Ask to discard unsaved changes in `n` editors, if any. 0 from the receiver means "discard".
+pub fn ask_discard(
+    n: usize,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Option<futures::channel::oneshot::Receiver<usize>> {
+    let msg = if n > 1 {
+        format!("Discard unsaved changes in {n} files?")
+    } else {
+        "Discard unsaved changes?".into()
+    };
+    (n > 0).then(|| window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx))
+}
 
 /// Where `window` is, for the session: its normal bounds and whether it is maximized.
 fn placement(window: &Window) -> session::Placement {
@@ -1464,19 +1479,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        let n = self
-            .panes
+        ask_discard(self.dirty_count(cx), window, cx)
+    }
+
+    /// How many editors have unsaved changes.
+    pub fn dirty_count(&self, cx: &gpui::App) -> usize {
+        self.panes
             .items()
             .iter()
             .flat_map(|t| t.items())
             .filter(|e| e.read(cx).is_dirty())
-            .count();
-        let msg = if n > 1 {
-            format!("Discard unsaved changes in {n} files?")
-        } else {
-            "Discard unsaved changes?".into()
-        };
-        (n > 0).then(|| window.prompt(PromptLevel::Warning, &msg, None, &["Discard", "Cancel"], cx))
+            .count()
     }
 
     /// Ctrl+Shift+N: another window on the same folder with one untitled tab, offset a little
@@ -1487,13 +1500,24 @@ impl Workspace {
             sidebar: self.show_sidebar,
             ..Default::default()
         };
-        let mut b = window.bounds();
-        b.origin += gpui::point(px(30.), px(30.));
+        let offset = |mut b: gpui::Bounds<Pixels>| {
+            b.origin += gpui::point(px(30.), px(30.));
+            b
+        };
         let bounds = match window.window_bounds() {
-            gpui::WindowBounds::Maximized(_) => gpui::WindowBounds::Maximized(b),
-            _ => gpui::WindowBounds::Windowed(b),
+            gpui::WindowBounds::Maximized(b) => gpui::WindowBounds::Maximized(offset(b)),
+            gpui::WindowBounds::Windowed(b) | gpui::WindowBounds::Fullscreen(b) => {
+                gpui::WindowBounds::Windowed(offset(b))
+            }
         };
         cx.defer(move |cx| crate::open_window(None, Some(s), Some(bounds), None, cx));
+    }
+
+    /// Exit (palette): close every window and quit, a hot exit of all of them if it is on.
+    fn exit(&mut self, _: &Exit, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.entity();
+        // `crate::exit` reads every workspace, this one too, so run it once this update is over.
+        window.defer(cx, move |window, cx| crate::exit(&ws, window, cx));
     }
 
     /// Ctrl+Shift+W: close this window as its close button does.
@@ -2020,6 +2044,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::exit))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
