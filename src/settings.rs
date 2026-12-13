@@ -70,6 +70,35 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Resting the mouse on a symbol shows a popup of its definitions.
     pub show_definitions: bool,
+    /// Underline the bracket pair around a lone caret.
+    pub match_brackets: bool,
+    /// Outline other copies of the word at the caret or of the selection.
+    pub match_selection: bool,
+    /// Line numbers in the gutter.
+    pub line_numbers: bool,
+    /// The gutter: line numbers, fold arrows, bookmarks and change marks.
+    pub gutter: bool,
+    /// Caret width in pixels beyond 1.
+    pub caret_extra_width: f32,
+    /// Copy and cut with only carets take their whole lines; off, they do nothing.
+    pub copy_with_empty_selection: bool,
+    /// The file's full path in the title bar, not just its name.
+    pub show_full_path: bool,
+    /// Typing a bracket or quote adds its closer, typing the closer steps over it, and
+    /// Backspace between an empty pair deletes both.
+    pub auto_match_enabled: bool,
+    /// Scroll until the last line is at the top; off, only until it is at the bottom.
+    pub scroll_past_end: bool,
+    /// Extra pixels above and below each line of text.
+    pub line_padding_top: f32,
+    pub line_padding_bottom: f32,
+    /// Chars that end a word, besides white space: double-click, Ctrl+Left/Right, Ctrl+D,
+    /// the word highlight and completion.
+    pub word_separators: String,
+    /// Dots for spaces and arrows for tabs.
+    pub draw_white_space: DrawWhiteSpace,
+    /// Save a file when its tab or the window loses focus (not untitled or deleted files).
+    pub save_on_focus_lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -162,6 +191,20 @@ impl Default for Settings {
             menu_visible: true,
             show_git_status: true,
             show_definitions: true,
+            match_brackets: true,
+            match_selection: true,
+            line_numbers: true,
+            gutter: true,
+            caret_extra_width: 1.,
+            copy_with_empty_selection: true,
+            show_full_path: false,
+            auto_match_enabled: true,
+            scroll_past_end: true,
+            line_padding_top: 0.,
+            line_padding_bottom: 0.,
+            word_separators: WORD_SEPARATORS.into(),
+            draw_white_space: DrawWhiteSpace::default(),
+            save_on_focus_lost: false,
         }
     }
 }
@@ -190,6 +233,57 @@ impl TryFrom<serde_json::Value> for MiniDiff {
     }
 }
 
+/// Sublime's default `word_separators`.
+pub const WORD_SEPARATORS: &str = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?";
+
+/// Where `draw_white_space` marks spaces and tabs: "none", "selection", "all", or Sublime 4's
+/// list of "selection", "leading", "trailing" and "all".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct DrawWhiteSpace {
+    pub selection: bool,
+    pub leading: bool,
+    pub trailing: bool,
+    pub all: bool,
+}
+
+impl DrawWhiteSpace {
+    pub fn none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl TryFrom<serde_json::Value> for DrawWhiteSpace {
+    type Error = String;
+    fn try_from(v: serde_json::Value) -> Result<Self, String> {
+        use serde_json::Value;
+        let words = match &v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|w| w.as_str().unwrap_or("?")).collect(),
+            _ => vec!["?"],
+        };
+        let mut d = Self::default();
+        for w in words {
+            match w {
+                "none" => {}
+                "selection" => d.selection = true,
+                "leading" => d.leading = true,
+                "trailing" => d.trailing = true,
+                "all" => d.all = true,
+                // Sublime 4's white space between words: not drawn here.
+                "isolated" | "enclosed" => {}
+                _ => {
+                    return Err(format!(
+                        "draw_white_space: expected \"none\", \"selection\", \"all\" or a list \
+                         of \"selection\", \"leading\", \"trailing\", \"all\", got {v}"
+                    ));
+                }
+            }
+        }
+        Ok(d)
+    }
+}
+
 impl Settings {
     /// Pull numbers into ranges the editor can draw, so a half-typed value can't break layout.
     fn sanitized(mut self) -> Self {
@@ -198,6 +292,9 @@ impl Settings {
         self.font_size = num(self.font_size, 6., 72., 15.);
         self.line_height = num(self.line_height, self.font_size, 200., 22.);
         self.tab_size = self.tab_size.clamp(1, 16);
+        self.caret_extra_width = num(self.caret_extra_width, 0., 10., 1.);
+        self.line_padding_top = num(self.line_padding_top, 0., 50., 0.);
+        self.line_padding_bottom = num(self.line_padding_bottom, 0., 50., 0.);
         if self.font_family.trim().is_empty() {
             self.font_family = Settings::default().font_family;
         }
@@ -318,6 +415,24 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "font_family": "Consolas",
     "font_size": 15,
     "line_height": 22,
+    // Extra pixels above and below each line of text.
+    "line_padding_top": 0,
+    "line_padding_bottom": 0,
+    // Caret width in pixels beyond 1.
+    "caret_extra_width": 1,
+    // Line numbers in the gutter.
+    "line_numbers": true,
+    // The gutter: line numbers, fold arrows, bookmarks and change marks. false hides it all.
+    "gutter": true,
+    // Dots for spaces and arrows for tabs: "none", "selection" (inside selections), "all",
+    // or a list of "selection", "leading" (indentation), "trailing" and "all".
+    "draw_white_space": "none",
+    // Scroll until the last line is at the top of the view. false: only until it is at the bottom.
+    "scroll_past_end": true,
+    // Underline the bracket pair around the caret.
+    "match_brackets": true,
+    // Outline other copies of the word at the caret, or of the selected text.
+    "match_selection": true,
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
@@ -327,6 +442,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // The git branch in the status bar, and modified, new, staged and ignored files marked in
     // the sidebar. false: git is never run.
     "show_git_status": true,
+    // The file's full path in the title bar. false: just its name.
+    "show_full_path": false,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
     // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
     // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
@@ -341,6 +458,16 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "detect_indentation": true,
     "trim_trailing_white_space_on_save": false,
     "ensure_newline_at_eof_on_save": false,
+    // Save a file when its tab or the window loses focus. Untitled and deleted files are skipped.
+    "save_on_focus_lost": false,
+    // Copy and cut with nothing selected take the caret's whole line. false: they do nothing.
+    "copy_with_empty_selection": true,
+    // Typing a bracket or quote adds its closer, typing the closer steps over it, and Backspace
+    // between an empty pair deletes both.
+    "auto_match_enabled": true,
+    // Chars that end a word, besides white space: for double-click, Ctrl+Left/Right, Ctrl+D,
+    // the word highlight and completion.
+    "word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
     // Closing the window keeps unsaved changes without asking, and the next launch without a
     // file argument reopens the files, panes and unsaved text. false: ask, and don't restore.
     "hot_exit": true,
@@ -1513,5 +1640,54 @@ mod tests {
             b.undo();
             assert_eq!(b.text(), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn draw_white_space_takes_a_word_or_sublime_4s_list() {
+        let ws = |json: &str| parse_settings(&format!("{{\"draw_white_space\": {json}}}"));
+        let d = |selection, leading, trailing, all| DrawWhiteSpace {
+            selection,
+            leading,
+            trailing,
+            all,
+        };
+        assert_eq!(
+            ws("\"none\"").unwrap().draw_white_space,
+            d(false, false, false, false)
+        );
+        assert!(ws("\"none\"").unwrap().draw_white_space.none());
+        assert_eq!(
+            ws("\"selection\"").unwrap().draw_white_space,
+            d(true, false, false, false)
+        );
+        assert_eq!(
+            ws("\"all\"").unwrap().draw_white_space,
+            d(false, false, false, true)
+        );
+        assert_eq!(
+            ws(r#"["selection", "leading", "trailing", "isolated"]"#)
+                .unwrap()
+                .draw_white_space,
+            d(true, true, true, false)
+        );
+        assert!(ws("\"some\"").is_err());
+        assert!(ws("[1]").is_err());
+        assert!(ws("true").is_err());
+    }
+
+    #[test]
+    fn padding_and_caret_width_are_kept_in_range() {
+        let s = parse_settings(
+            r#"{"line_padding_top": -3, "line_padding_bottom": 500, "caret_extra_width": 99}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.line_padding_top,
+                s.line_padding_bottom,
+                s.caret_extra_width
+            ),
+            (0., 50., 10.)
+        );
     }
 }

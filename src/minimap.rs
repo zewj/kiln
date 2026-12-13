@@ -16,12 +16,19 @@ pub struct Minimap {
     pub lh: f32,
     pub view_h: f32,
     pub mini_h: f32,
+    /// `scroll_past_end`: the last line can scroll to the top, not just the bottom.
+    pub past_end: bool,
 }
 
 impl Minimap {
-    /// Editor max scroll: the last line can reach the top of the viewport.
+    /// Editor max scroll: the last line can reach the top of the viewport, or the bottom
+    /// without `past_end`.
     fn max_scroll(&self) -> f32 {
-        (self.lh * self.total_lines.saturating_sub(1) as f32).max(0.)
+        if self.past_end {
+            (self.lh * self.total_lines.saturating_sub(1) as f32).max(0.)
+        } else {
+            (self.lh * self.total_lines as f32 - self.view_h).max(0.)
+        }
     }
 
     /// Scroll position as 0..=1 of max scroll.
@@ -43,16 +50,24 @@ impl Minimap {
         h.clamp(0., self.mini_h.max(0.))
     }
 
+    /// Minimap y of the top line in view at max scroll.
+    fn span(&self) -> f32 {
+        if self.lh > 0. {
+            self.max_scroll() / self.lh * MINI_LH
+        } else {
+            self.total_lines.saturating_sub(1) as f32 * MINI_LH
+        }
+    }
+
     /// How far the thumb top travels from scroll 0 to max scroll.
     fn travel(&self) -> f32 {
-        let lines = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
-        lines.min(self.mini_h - self.thumb_h()).max(0.)
+        self.span().min(self.mini_h - self.thumb_h()).max(0.)
     }
 
     /// How far the minimap content is scrolled up. Chosen so the thumb top (frac * travel)
     /// always equals the minimap y of the top visible line minus this offset.
     pub fn offset(&self, scroll_y: f32) -> f32 {
-        let full = self.total_lines.saturating_sub(1) as f32 * MINI_LH;
+        let full = self.span();
         let room = (self.mini_h - self.thumb_h()).max(0.);
         (self.frac(scroll_y) * (full - room)).max(0.)
     }
@@ -174,11 +189,34 @@ mod tests {
             lh: LH,
             view_h: 600.,
             mini_h: 400.,
+            past_end: true,
         }
     }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn without_past_end_the_thumb_follows_the_view_to_the_last_line() {
+        let m = Minimap {
+            past_end: false,
+            ..map(1000)
+        };
+        let max = m.max_scroll();
+        for scroll in [0., max / 3., max] {
+            let (top, h) = m.thumb(scroll);
+            let top_line_y = scroll / LH * MINI_LH;
+            assert!(close(top, top_line_y - m.offset(scroll)), "{scroll}");
+            assert!(
+                close(top + h, top_line_y + h - m.offset(scroll)),
+                "{scroll}"
+            );
+        }
+        // At the end the thumb's bottom is the last line's bottom, at the minimap's bottom.
+        let (top, h) = m.thumb(max);
+        assert!(close(top + h, 1000. * MINI_LH - m.offset(max)));
+        assert!(close(top + h, 400.));
     }
 
     #[test]
@@ -279,6 +317,7 @@ mod tests {
             lh: LH,
             view_h: 10_000.,
             mini_h: 400.,
+            past_end: true,
         };
         let (top, h) = m.thumb(0.);
         assert_eq!(h, 400.);
@@ -354,18 +393,21 @@ mod tests {
                 lh: 0.,
                 view_h: 600.,
                 mini_h: 400.,
+                past_end: true,
             },
             Minimap {
                 total_lines: 50,
                 lh: LH,
                 view_h: 600.,
                 mini_h: 0.,
+                past_end: true,
             },
             Minimap {
                 total_lines: 50,
                 lh: LH,
                 view_h: 0.,
                 mini_h: 400.,
+                past_end: true,
             },
         ];
         for m in cases {
