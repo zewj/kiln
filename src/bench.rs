@@ -1211,6 +1211,17 @@ fn bench_big_find_step() {
         })
         .1
     });
+    report(
+        "goto symbol '@' symbols of the buffer, lines borrowed",
+        3,
+        || {
+            timed(|| {
+                let lines = b.rope().lines().map(std::borrow::Cow::from).enumerate();
+                black_box(crate::symbols::symbols(lines, "rs"))
+            })
+            .1
+        },
+    );
 }
 
 #[test]

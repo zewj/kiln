@@ -2276,11 +2276,12 @@ impl Workspace {
     fn buffer_symbols(&self, cx: &Context<Self>) -> Vec<Symbol> {
         let ed = self.active_editor().read(cx);
         let ext = ed.path().and_then(Path::extension).unwrap_or_default();
+        // Lines borrowed from the rope unless split across its chunks.
         let lines = ed
             .buffer()
             .rope()
             .lines()
-            .map(|l| l.to_string())
+            .map(std::borrow::Cow::from)
             .enumerate();
         symbols::symbols(lines, &ext.to_string_lossy())
     }
