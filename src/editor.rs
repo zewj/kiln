@@ -399,6 +399,68 @@ fn wrap_of(b: &Buffer, line: usize, tab: usize, cols: usize) -> Wrap {
     }
 }
 
+/// The regions `level` deep (1: the outermost), for Fold Level.
+fn level_regions(b: &Buffer, tab: usize, level: usize) -> Vec<Region> {
+    // One walk down the rope rather than a lookup per line.
+    let indents: Vec<Option<usize>> = (b.rope().lines())
+        .map(|l| leading_cols(l.chars(), tab, GUIDE_SCAN))
+        .collect();
+    crate::fold::regions_at_depth(
+        level - 1,
+        b.len_lines(),
+        |l| indents[l],
+        |l| closer_of(b, l),
+    )
+}
+
+/// Bring the highlighter, folds and row layout up to date with the buffer's edits since the
+/// last call, and unfold folds hiding a caret.
+fn sync_edits(
+    buffer: &mut Buffer,
+    highlighter: &mut Highlighter,
+    folds: &mut FoldSet,
+    wrap: Option<&mut WrapView>,
+    tab: usize,
+) {
+    let edited = buffer.take_edited_line();
+    let tail = buffer.take_edited_tail().unwrap_or(0);
+    let mut from = edited;
+    if let Some(line) = edited {
+        highlighter.invalidate(line, buffer);
+        let parts = buffer.take_line_edits();
+        let b = &*buffer;
+        let at = |l| region(b, tab, l);
+        let low = match parts {
+            Some(p) => folds.map_edits(&p, b.len_lines(), at),
+            None => folds.map_edit(line, tail, b.len_lines(), at),
+        };
+        from = low.map_or(from, |l| Some(l.min(line)));
+    }
+    if !folds.is_empty() {
+        for s in buffer.selections() {
+            if let Some(h) = folds.reveal(buffer.line_of(s.head)) {
+                from = Some(from.map_or(h, |l| l.min(h)));
+            }
+        }
+    }
+    if let Some(w) = wrap
+        && (from.is_some() || w.version != buffer.version())
+    {
+        w.edited(buffer, from.unwrap_or(0));
+    }
+}
+
+/// Display columns of `line`, tabs expanded.
+fn line_cols(b: &Buffer, line: usize, tab: usize) -> usize {
+    cols(line_chars(b, line), tab)
+}
+
+/// Display column of char `at` within its line.
+fn col_of(b: &Buffer, at: usize, tab: usize) -> usize {
+    let s = b.line_start(b.line_of(at));
+    cols(b.rope().chars_at(s).take(at - s), tab)
+}
+
 /// The end of the last line not folded away: where a move past the last row stops.
 fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
     let last = b.len_lines() - 1;
@@ -883,32 +945,13 @@ impl Editor {
     /// Apply edits made since the last look to the highlighter, the folds and the wrap rows,
     /// and unfold any fold a caret moved into.
     fn sync_edits(&mut self) {
-        let edited = self.buffer.take_edited_line();
-        let tail = self.buffer.take_edited_tail().unwrap_or(0);
-        let mut from = edited;
-        if let Some(line) = edited {
-            self.highlighter.invalidate(line, &self.buffer);
-            let parts = self.buffer.take_line_edits();
-            let (b, tab, f) = (&self.buffer, self.tab, &mut self.folds);
-            let at = |l| region(b, tab, l);
-            let low = match parts {
-                Some(p) => f.map_edits(&p, b.len_lines(), at),
-                None => f.map_edit(line, tail, b.len_lines(), at),
-            };
-            from = low.map_or(from, |l| Some(l.min(line)));
-        }
-        if !self.folds.is_empty() {
-            for s in self.buffer.selections() {
-                if let Some(h) = self.folds.reveal(self.buffer.line_of(s.head)) {
-                    from = Some(from.map_or(h, |l| l.min(h)));
-                }
-            }
-        }
-        if let Some(w) = &mut self.wrap
-            && (from.is_some() || w.version != self.buffer.version())
-        {
-            w.edited(&self.buffer, from.unwrap_or(0));
-        }
+        sync_edits(
+            &mut self.buffer,
+            &mut self.highlighter,
+            &mut self.folds,
+            self.wrap.as_mut(),
+            self.tab,
+        );
     }
 
     /// Visual rows in the document: lines, or wrapped rows.
@@ -998,17 +1041,7 @@ impl Editor {
     /// Fold everything `level` regions deep (1: the outermost), unfolding the rest.
     fn fold_level(&mut self, level: usize, cx: &mut Context<Self>) {
         self.refold(cx, |ed| {
-            let (b, tab) = (&ed.buffer, ed.tab);
-            // One walk down the rope rather than a lookup per line.
-            let indents: Vec<Option<usize>> = (b.rope().lines())
-                .map(|l| leading_cols(l.chars(), tab, GUIDE_SCAN))
-                .collect();
-            let regions = crate::fold::regions_at_depth(
-                level - 1,
-                b.len_lines(),
-                |l| indents[l],
-                |l| closer_of(b, l),
-            );
+            let regions = level_regions(&ed.buffer, ed.tab, level);
             let low = [ed.folds.folds().first(), regions.first()]
                 .into_iter()
                 .flatten()
@@ -2415,11 +2448,10 @@ impl Element for TextArea {
                     .iter()
                     .copied()
                     .chain([head_line])
-                    .map(|l| cols(line_chars(b, l), tab_size))
+                    .map(|l| line_cols(b, l, tab_size))
                     .max();
                 if let Some(kind) = reveal {
-                    let s = b.line_start(head_line);
-                    let caret_col = cols(b.rope().chars_at(s).take(b.sel.head - s), tab_size);
+                    let caret_col = col_of(b, b.sel.head, tab_size);
                     ed.hscroll.reveal_x(caret_col as f32 * cw, cw, text_w, kind);
                 }
                 max_x(longest.unwrap_or(0), cw, text_w)
@@ -2824,6 +2856,277 @@ impl Element for TextArea {
                     .ok();
             }
         });
+    }
+}
+
+/// The CPU work of one editor frame outside GPUI (render, minimap, prepaint without shaping),
+/// on the same data paths, for `bench.rs`.
+#[cfg(test)]
+pub(crate) struct FrameSim {
+    pub buffer: Buffer,
+    pub highlighter: Highlighter,
+    pub folds: FoldSet,
+    wrap: Option<WrapView>,
+    pub tab: usize,
+    pub wrap_on: bool,
+    /// Wrap width in columns, and lines in view.
+    pub cols: usize,
+    pub view_lines: usize,
+    /// First visual row in view.
+    pub top_row: usize,
+    /// Scroll the primary caret into the middle of the view on the next frame.
+    pub reveal: bool,
+    /// Horizontal scroll in px (8 px columns, 1200 px wide view).
+    scroll_x: f32,
+    /// The last frame left lines to highlight: the real one asks for another frame.
+    pub pending: bool,
+}
+
+#[cfg(test)]
+impl FrameSim {
+    pub fn new(buffer: Buffer) -> Self {
+        Self {
+            highlighter: Highlighter::for_buffer(&buffer),
+            buffer,
+            folds: FoldSet::default(),
+            wrap: None,
+            tab: 4,
+            wrap_on: false,
+            cols: 150,
+            view_lines: 40,
+            top_row: 0,
+            reveal: false,
+            scroll_x: 0.,
+            pending: false,
+        }
+    }
+
+    /// Fold Level `level`, as `Editor::fold_level`.
+    pub fn fold_level(&mut self, level: usize) {
+        sync_edits(
+            &mut self.buffer,
+            &mut self.highlighter,
+            &mut self.folds,
+            self.wrap.as_mut(),
+            self.tab,
+        );
+        let regions = level_regions(&self.buffer, self.tab, level);
+        self.folds.set_lines(self.buffer.len_lines());
+        self.folds.clear();
+        self.folds.add_all(regions);
+        if let Some(w) = &mut self.wrap {
+            w.edited(&self.buffer, 0);
+        }
+    }
+
+    /// One frame; returns the rows drawn.
+    pub fn frame(&mut self) -> usize {
+        use std::hint::black_box;
+        let (tab, cw, text_w) = (self.tab, 8f32, 1200f32);
+        self.pending = false;
+        // render()
+        let (line, col) = self.buffer.cursor_pos();
+        black_box((self.buffer.selections().len(), line, col));
+        // minimap()
+        sync_edits(
+            &mut self.buffer,
+            &mut self.highlighter,
+            &mut self.folds,
+            self.wrap.as_mut(),
+            tab,
+        );
+        let lines = self.buffer.len_lines();
+        let total = lines - self.folds.hidden_in(0..lines);
+        let top = self.top_line();
+        let first_mini = self.folds.visible_index(top).min(total - 1);
+        let mut l = self.folds.nth_visible(first_mini.saturating_sub(190));
+        for _ in 0..380 {
+            if l >= lines {
+                break;
+            }
+            let spans: Option<Vec<(usize, Hsla)>> = self.highlighter.cached(l).map(|sp| {
+                sp.iter()
+                    .map(|(n, st)| (*n, to_hsla(st.foreground)))
+                    .collect()
+            });
+            black_box(colored_blocks(
+                &self.buffer.line_prefix(l, MINI_COLS),
+                spans.as_deref(),
+                to_hsla(SynColor::WHITE),
+                MINI_COLS,
+            ));
+            l = self.folds.next_visible(l + 1);
+        }
+        // prepaint(), first half
+        sync_edits(
+            &mut self.buffer,
+            &mut self.highlighter,
+            &mut self.folds,
+            self.wrap.as_mut(),
+            tab,
+        );
+        let want_rows = self.wrap_on || !self.folds.is_empty();
+        let stale = match &self.wrap {
+            Some(w) => {
+                !want_rows || w.wraps != self.wrap_on || (self.wrap_on && w.cols != self.cols)
+            }
+            None => want_rows,
+        };
+        if stale {
+            self.wrap =
+                want_rows.then(|| WrapView::new(&self.buffer, self.wrap_on, self.cols, tab));
+        }
+        let b = &self.buffer;
+        let total_rows = self
+            .wrap
+            .as_ref()
+            .map_or(b.len_lines(), |w| w.total(b, &self.folds));
+        let reveal = std::mem::take(&mut self.reveal);
+        if reveal {
+            let row = match &mut self.wrap {
+                Some(w) => w.row_of_char(b, &self.folds, b.sel.head),
+                None => b.line_of(b.sel.head),
+            };
+            self.top_row = row.saturating_sub(self.view_lines / 2);
+        }
+        let first_row = self.top_row.min(total_rows.saturating_sub(1));
+        let folds = &self.folds;
+        let rows: Vec<(usize, usize, Option<Rc<Wrap>>)> = match &mut self.wrap {
+            Some(w) => {
+                let (mut line, mut r) = w.locate(b, folds, first_row);
+                let mut v = Vec::with_capacity(self.view_lines + 1);
+                while v.len() <= self.view_lines && line < b.len_lines() {
+                    let lw = w.wrap(b, line);
+                    let n = lw.rows();
+                    v.push((line, r, w.wraps.then_some(lw)));
+                    r += 1;
+                    if r >= n {
+                        (line, r) = (folds.next_visible(line + 1), 0);
+                    }
+                }
+                v
+            }
+            None => (first_row..(first_row + self.view_lines + 1).min(b.len_lines()))
+                .map(|l| (l, 0, None))
+                .collect(),
+        };
+        let mut shown: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        shown.dedup();
+        if !self.wrap.as_ref().is_some_and(|w| w.wraps) {
+            let head_line = b.line_of(b.sel.head);
+            let longest = shown
+                .iter()
+                .copied()
+                .chain([head_line])
+                .map(|l| line_cols(b, l, tab))
+                .max();
+            if reveal {
+                let caret_col = col_of(b, b.sel.head, tab) as f32 * cw;
+                self.scroll_x = (caret_col - text_w / 2.).max(0.);
+            }
+            black_box(max_x(longest.unwrap_or(0), cw, text_w));
+        }
+        let mut budget = FRAME_BUDGET;
+        let spans: Vec<Vec<Span>> = shown
+            .iter()
+            .map(|&l| match self.highlighter.line_within(b, l, &mut budget) {
+                Some(s) => s.to_vec(),
+                None => {
+                    self.pending = true;
+                    self.highlighter.cached(l).unwrap_or_default()
+                }
+            })
+            .collect();
+        // prepaint(), second half
+        let sels = b.selections();
+        let pair: Vec<usize> = match sels.as_slice() {
+            [s] if s.is_empty() => crate::brackets::matching(b.rope(), s.head)
+                .map(|(a, z)| vec![a, z])
+                .unwrap_or_default(),
+            _ => vec![],
+        };
+        let carets: Vec<(usize, usize)> = sels
+            .iter()
+            .map(|s| {
+                let l = b.line_of(s.head);
+                (l, s.head - b.line_start(l))
+            })
+            .collect();
+        let word = b.highlight_word();
+        let first = rows.first().map_or(0, |r| r.0);
+        let last = rows.last().map_or(0, |r| r.0 + 1);
+        let guide_lines: Vec<usize> = (first.saturating_sub(GUIDE_LOOK)..first)
+            .chain(shown.iter().copied())
+            .chain(last..(last + GUIDE_LOOK).min(b.len_lines()))
+            .filter(|&l| !folds.is_hidden(l))
+            .collect();
+        black_box(guide_indents(
+            &guide_lines
+                .iter()
+                .map(|&l| indent_of(b, tab, l))
+                .collect::<Vec<_>>(),
+        ));
+        let n = rows.len();
+        for (line, r, wrap) in rows {
+            let ls = b.line_start(line);
+            let le = b.line_end(line);
+            let (rs, re, dl) = match &wrap {
+                Some(w) => {
+                    let (cs, col) = w.row_start(r);
+                    let last_row = r + 1 == w.rows();
+                    let ce = if last_row { le - ls } else { w.breaks[r].0 };
+                    let byte = b.rope().char_to_byte(ls + cs) - b.rope().char_to_byte(ls);
+                    let chars = b.rope().chars_at(ls + cs).take(ce - cs);
+                    (
+                        ls + cs,
+                        ls + ce,
+                        expand_row(chars, tab, (cs, byte, col), !last_row),
+                    )
+                }
+                None => {
+                    let window_cols = if le - ls > WINDOW_FROM {
+                        col_window(self.scroll_x, cw, text_w)
+                    } else {
+                        0..usize::MAX
+                    };
+                    (ls, le, expand_cols(line_chars(b, line), tab, window_cols))
+                }
+            };
+            let line_bytes = b.rope().char_to_byte(le) - b.rope().char_to_byte(ls);
+            let row_spans = match &spans[shown.binary_search(&line).unwrap_or(0)] {
+                s if s.iter().map(|s| s.0).sum::<usize>() == line_bytes => dl.spans(s),
+                _ => vec![],
+            };
+            black_box(row_spans);
+            for h in word
+                .as_deref()
+                .map(|w| word_hits(&dl.text, w))
+                .unwrap_or_default()
+            {
+                black_box(dl.char_for_byte(h.start));
+            }
+            for sel in sels.iter().map(|s| s.range()) {
+                if sel.is_empty() || sel.start > re || sel.end < rs {
+                    continue;
+                }
+                black_box(dl.byte_for_char(sel.start.max(rs) - ls));
+            }
+            for &p in pair.iter().filter(|p| (rs..re).contains(*p)) {
+                black_box(dl.byte_for_char(p - ls));
+            }
+            for &(_, col) in carets.iter().filter(|c| c.0 == line) {
+                black_box(dl.byte_for_char(col));
+            }
+            black_box(folds.at(line));
+        }
+        n
+    }
+
+    fn top_line(&mut self) -> usize {
+        match &mut self.wrap {
+            Some(w) => w.locate(&self.buffer, &self.folds, self.top_row).0,
+            None => self.top_row.min(self.buffer.len_lines() - 1),
+        }
     }
 }
 
