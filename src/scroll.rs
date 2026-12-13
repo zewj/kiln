@@ -44,8 +44,12 @@ impl Scroll {
         let Some(target) = self.target.map(|t| t.clamp(0., max)) else {
             return false;
         };
-        self.y = step(self.y, target, (now - self.last) as f32);
-        self.last = now;
+        let next = step(self.y, target, (now - self.last) as f32);
+        // No progress: keep the clock so elapsed time adds up until a step or the stall snap lands.
+        if next != self.y {
+            self.last = now;
+        }
+        self.y = next;
         self.target = Some(target); // keep the clamp, or reverse notches are spent past the end
         if self.y == target {
             self.target = None;
@@ -251,6 +255,26 @@ mod tests {
             "glide was dropped: ended at {}",
             s.y
         );
+    }
+
+    #[test]
+    fn test_many_ticks_per_frame_far_down_still_finish() {
+        // Ticks 0.2 ms apart each move < half an ulp at 8e6, so progress needs elapsed time.
+        let max = 9_000_000.;
+        let mut s = Scroll {
+            y: 8_000_000.,
+            ..Default::default()
+        };
+        s.wheel(-60., max, 0.);
+        let mut t = 0.;
+        for _ in 0..10_000 {
+            t += 0.0002;
+            if !s.tick(t, max) {
+                break;
+            }
+        }
+        assert_eq!(s.y, 8_000_060., "glide stalled");
+        assert!(s.target.is_none());
     }
 
     #[test]
