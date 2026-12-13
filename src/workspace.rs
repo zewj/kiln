@@ -4,6 +4,7 @@ use crate::buffer::Buffer;
 use crate::editor::{ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, themed};
 use crate::files::list_files;
 use crate::palette::{Picker, humanize};
+use crate::sidebar::{Sidebar, SidebarEvent};
 use gpui::{
     Action, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, HighlightStyle, PathPromptOptions, Pixels, Point, PromptLevel,
@@ -25,6 +26,7 @@ actions!(
         PickerConfirm,
         PickerClose,
         PickerBackspace,
+        ToggleSidebar,
     ]
 );
 
@@ -35,6 +37,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         K::new("ctrl-o", Open, c),
         K::new("ctrl-p", GotoAnything, c),
         K::new("ctrl-shift-p", CommandPalette, c),
+        K::new("ctrl-k ctrl-b", ToggleSidebar, c),
         K::new("up", PickerUp, p),
         K::new("down", PickerDown, p),
         K::new("enter", PickerConfirm, p),
@@ -60,6 +63,8 @@ pub struct Workspace {
     root: PathBuf,
     editors: Vec<Entity<Editor>>,
     active: usize,
+    sidebar: Entity<Sidebar>,
+    show_sidebar: bool,
     palette: Option<Palette>,
     /// Focused while a picker is open, so keys and typed text never reach an editor.
     palette_focus: FocusHandle,
@@ -87,7 +92,25 @@ impl Workspace {
             }
         })
         .detach();
+        let sidebar = cx.new(|cx| Sidebar::new(root.clone(), cx));
+        cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, ev: &SidebarEvent, window, cx| match ev {
+                SidebarEvent::Open(p) => this.open_path(p.clone(), window, cx),
+            },
+        )
+        .detach();
+        // Pick up files changed outside kiln when the window comes back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.sidebar.update(cx, |s, cx| s.refresh(cx));
+            }
+        })
+        .detach();
         let mut ws = Self {
+            sidebar,
+            show_sidebar: true,
             root,
             editors: vec![],
             active: 0,
@@ -115,6 +138,9 @@ impl Workspace {
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = i;
         window.focus(&self.editors[i].focus_handle(cx), cx);
+        if let Some(p) = self.editors[i].read(cx).path().map(Path::to_path_buf) {
+            self.sidebar.update(cx, |s, cx| s.reveal(&p, cx));
+        }
         cx.notify();
     }
 
@@ -407,7 +433,19 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
-            .child(self.active_editor().clone())
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.show_sidebar = !this.show_sidebar;
+                cx.notify();
+            }))
+            .flex()
+            .when(self.show_sidebar, |d| d.child(self.sidebar.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.active_editor().clone()),
+            )
             .children(self.render_palette(cx))
     }
 }
