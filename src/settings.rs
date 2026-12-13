@@ -81,6 +81,8 @@ pub struct Settings {
     /// Chars that end a word, besides white space: double-click, Ctrl+Left/Right, Ctrl+D,
     /// the word highlight and completion.
     pub word_separators: String,
+    /// Dots for spaces and arrows for tabs.
+    pub draw_white_space: DrawWhiteSpace,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -178,6 +180,7 @@ impl Default for Settings {
             line_padding_top: 0.,
             line_padding_bottom: 0.,
             word_separators: WORD_SEPARATORS.into(),
+            draw_white_space: DrawWhiteSpace::default(),
         }
     }
 }
@@ -208,6 +211,54 @@ impl TryFrom<serde_json::Value> for MiniDiff {
 
 /// Sublime's default `word_separators`.
 pub const WORD_SEPARATORS: &str = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?";
+
+/// Where `draw_white_space` marks spaces and tabs: "none", "selection", "all", or Sublime 4's
+/// list of "selection", "leading", "trailing" and "all".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct DrawWhiteSpace {
+    pub selection: bool,
+    pub leading: bool,
+    pub trailing: bool,
+    pub all: bool,
+}
+
+impl DrawWhiteSpace {
+    pub fn none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl TryFrom<serde_json::Value> for DrawWhiteSpace {
+    type Error = String;
+    fn try_from(v: serde_json::Value) -> Result<Self, String> {
+        use serde_json::Value;
+        let words = match &v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|w| w.as_str().unwrap_or("?")).collect(),
+            _ => vec!["?"],
+        };
+        let mut d = Self::default();
+        for w in words {
+            match w {
+                "none" => {}
+                "selection" => d.selection = true,
+                "leading" => d.leading = true,
+                "trailing" => d.trailing = true,
+                "all" => d.all = true,
+                // Sublime 4's white space between words: not drawn here.
+                "isolated" | "enclosed" => {}
+                _ => {
+                    return Err(format!(
+                        "draw_white_space: expected \"none\", \"selection\", \"all\" or a list \
+                         of \"selection\", \"leading\", \"trailing\", \"all\", got {v}"
+                    ));
+                }
+            }
+        }
+        Ok(d)
+    }
+}
 
 impl Settings {
     /// Pull numbers into ranges the editor can draw, so a half-typed value can't break layout.
@@ -345,6 +396,9 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "line_padding_bottom": 0,
     // Caret width in pixels beyond 1.
     "caret_extra_width": 1,
+    // Dots for spaces and arrows for tabs: "none", "selection" (inside selections), "all",
+    // or a list of "selection", "leading" (indentation), "trailing" and "all".
+    "draw_white_space": "none",
     "minimap": true,
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
@@ -1546,6 +1600,39 @@ mod tests {
             b.undo();
             assert_eq!(b.text(), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn draw_white_space_takes_a_word_or_sublime_4s_list() {
+        let ws = |json: &str| parse_settings(&format!("{{\"draw_white_space\": {json}}}"));
+        let d = |selection, leading, trailing, all| DrawWhiteSpace {
+            selection,
+            leading,
+            trailing,
+            all,
+        };
+        assert_eq!(
+            ws("\"none\"").unwrap().draw_white_space,
+            d(false, false, false, false)
+        );
+        assert!(ws("\"none\"").unwrap().draw_white_space.none());
+        assert_eq!(
+            ws("\"selection\"").unwrap().draw_white_space,
+            d(true, false, false, false)
+        );
+        assert_eq!(
+            ws("\"all\"").unwrap().draw_white_space,
+            d(false, false, false, true)
+        );
+        assert_eq!(
+            ws(r#"["selection", "leading", "trailing", "isolated"]"#)
+                .unwrap()
+                .draw_white_space,
+            d(true, true, true, false)
+        );
+        assert!(ws("\"some\"").is_err());
+        assert!(ws("[1]").is_err());
+        assert!(ws("true").is_err());
     }
 
     #[test]

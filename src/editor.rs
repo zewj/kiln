@@ -516,6 +516,54 @@ fn expand_line(b: &Buffer, line: usize, tab: usize, window: Range<usize>) -> Dis
     expand_cols(line_chars(b, line), tab, window)
 }
 
+/// The spaces and tabs `mode` marks on the row of `line` covering chars `row` (`dl` drawn from
+/// it), as (line char, is a tab). Only drawn chars are looked at, so a long line costs a window.
+fn row_white_space(
+    b: &Buffer,
+    line: usize,
+    row: Range<usize>,
+    dl: &DisplayLine,
+    sels: &[Selection],
+    mode: crate::settings::DrawWhiteSpace,
+) -> Vec<(usize, bool)> {
+    let (ls, le) = (b.line_start(line), b.line_end(line));
+    let blank = |c: &char| *c == ' ' || *c == '\t';
+    let lead_end = match mode.leading {
+        true => b
+            .rope()
+            .chars_at(ls)
+            .take(le - ls)
+            .take_while(blank)
+            .count(),
+        false => 0,
+    };
+    let trail_start = match mode.trailing {
+        true => {
+            le - ls
+                - b.rope()
+                    .chars_at(le)
+                    .reversed()
+                    .take(le - ls)
+                    .take_while(blank)
+                    .count()
+        }
+        false => usize::MAX,
+    };
+    let sels: Vec<Range<usize>> = (sels.iter().map(|s| s.range()))
+        .filter(|r| mode.selection && r.start < le && r.end > ls)
+        .map(|r| r.start.max(ls) - ls..r.end.min(le) - ls)
+        .collect();
+    let drawn = dl.drawn();
+    let (lo, hi) = (drawn.start.max(row.start - ls), drawn.end.min(row.end - ls));
+    let chars = (b
+        .rope()
+        .chars_at(ls + lo)
+        .take(hi.saturating_sub(lo))
+        .enumerate())
+    .map(|(i, c)| (lo + i, c));
+    crate::display::white_space_marks(chars, lead_end, trail_start, &sels, mode)
+}
+
 /// The end of the last line not folded away: where a move past the last row stops.
 fn doc_end_shown(b: &Buffer, f: &FoldSet) -> usize {
     let last = b.len_lines() - 1;
@@ -2969,6 +3017,7 @@ impl Element for TextArea {
         // Line padding: text sits `text_dy` below the middle of its taller row.
         let text_dy = px((prefs.line_padding_top - prefs.line_padding_bottom) / 2.);
         let caret_w = px(1. + prefs.caret_extra_width);
+        let white_space = prefs.draw_white_space;
         let space_w = digit_w / digits as f32;
         let (cw, text_w) = (space_w / px(1.), (bounds.size.width - gutter_w) / px(1.));
 
@@ -3172,6 +3221,7 @@ impl Element for TextArea {
             )
         };
         let guide = themed(|s| s.guide, GUTTER_FG).opacity(0.5);
+        let (draw_ws, ws_color) = (!white_space.none(), guide);
         // Rulers, full height behind the text; the text mask clips any scrolled into the gutter.
         let rulers: Vec<_> = (crate::settings::get(cx).rulers.iter())
             .map(|&col| {
@@ -3383,6 +3433,31 @@ impl Element for TextArea {
                         Bounds::from_corners(point(ox + x0, y), point(ox + x1, y + lh)),
                         themed(|s| s.selection, SELECTION),
                     ));
+                }
+            }
+
+            if draw_ws {
+                let mid = y + lh / 2. + text_dy;
+                for (c, tab) in row_white_space(b, line, rs..re, &dl, &sels, white_space) {
+                    let x0 = ox + shaped.x_for_index(dl.byte_for_char(c));
+                    let x1 = ox + shaped.x_for_index(dl.byte_for_char(c + 1));
+                    if tab {
+                        // An arrow: a shaft and a head.
+                        let shaft = Bounds::from_corners(
+                            point(x0 + px(2.), mid),
+                            point(x1 - px(2.), mid + px(1.)),
+                        );
+                        out.quads.push(fill(shaft, ws_color));
+                        let head =
+                            Bounds::new(point(x1 - px(4.), mid - px(2.)), size(px(2.), px(5.)));
+                        out.quads.push(fill(head, ws_color));
+                    } else {
+                        let dot = Bounds::new(
+                            point((x0 + x1) / 2. - px(1.), mid - px(1.)),
+                            size(px(2.), px(2.)),
+                        );
+                        out.quads.push(fill(dot, ws_color));
+                    }
                 }
             }
 
@@ -3626,6 +3701,7 @@ pub(crate) struct FrameSim {
     pub hunks: Arc<Vec<Hunk>>,
     pub spell: bool,
     pub rulers: Vec<usize>,
+    pub white_space: crate::settings::DrawWhiteSpace,
 }
 
 #[cfg(test)]
@@ -3648,6 +3724,7 @@ impl FrameSim {
             hunks: Arc::default(),
             spell: false,
             rulers: vec![],
+            white_space: Default::default(),
         }
     }
 
@@ -3889,6 +3966,11 @@ impl FrameSim {
             }
             for &p in pair.iter().filter(|p| (rs..re).contains(*p)) {
                 black_box(dl.byte_for_char(p - ls));
+            }
+            if !self.white_space.none() {
+                for (c, _) in row_white_space(b, line, rs..re, &dl, &sels, self.white_space) {
+                    black_box((dl.byte_for_char(c), dl.byte_for_char(c + 1)));
+                }
             }
             for &(_, col) in carets.iter().filter(|c| c.0 == line) {
                 black_box(dl.byte_for_char(col));

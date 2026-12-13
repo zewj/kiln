@@ -1148,6 +1148,28 @@ fn bench_big_marks() {
         })
         .1
     });
+    // draw_white_space "all": the same frames with every space and tab in view marked.
+    let all = settings::DrawWhiteSpace {
+        all: true,
+        ..Default::default()
+    };
+    s.white_space = all;
+    s.frame();
+    report("white space all: frame, caret mid-line", 7, || {
+        timed(|| s.frame()).1
+    });
+    println!("\n== marks, 2M lines, 10 diags, draw_white_space all");
+    let mut s = marked(huge(), 200_000);
+    s.white_space = all;
+    s.buffer
+        .set_selection(Selection::caret(s.buffer.line_start(1_000_000)));
+    s.reveal = true;
+    s.frame();
+    report("frame, nothing changed", 7, || timed(|| s.frame()).1);
+    report("scroll 1 row + frame", 7, || {
+        s.top_row += 1;
+        timed(|| s.frame()).1
+    });
 }
 
 #[test]
