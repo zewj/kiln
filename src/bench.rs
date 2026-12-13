@@ -940,6 +940,19 @@ fn bench_big_edit() {
     });
     drop(s);
 
+    // Vintage: Esc after typing "a b" in insert mode joins its undo steps into one.
+    let mut b = huge();
+    let mid = b.line_start(1_000_000);
+    report("insert 'a b' + Esc (group_undo)", 7, || {
+        b.set_selection(Selection::caret(mid));
+        let mark = b.undo_mark();
+        for t in ["a", " ", "b"] {
+            b.type_text(t);
+        }
+        timed(|| b.group_undo(mark)).1
+    });
+    drop(b);
+
     // 10k cursors: select 10k lines, Ctrl+Shift+L, then type.
     let ten_k = |s: &mut FrameSim| {
         let (a, z) = (s.buffer.line_start(500_000), s.buffer.line_end(510_000 - 1));
@@ -989,6 +1002,75 @@ fn bench_big_edit() {
         med(&mut undo),
         med(&mut undo_frame)
     );
+}
+
+/// Frames with the per-frame marks on: LSP diagnostics, mini_diff hunks, spell check, rulers.
+#[test]
+#[ignore]
+fn bench_big_marks() {
+    let _s = serial();
+    // A diagnostic every `every` lines, a hunk every 50 lines.
+    let marked = |b: Buffer, every: usize| {
+        let lines = b.len_lines();
+        let mut s = FrameSim::new(b);
+        s.lsp.diags = (0..lines)
+            .step_by(every)
+            .map(|l| crate::lsp::Diag {
+                start: (l as u32, 4),
+                end: (l as u32, 10),
+                severity: 2,
+                message: "unused".into(),
+            })
+            .collect();
+        s.hunks = std::sync::Arc::new(
+            (0..lines)
+                .step_by(50)
+                .map(|l| crate::diff::Hunk {
+                    old: l..l + 1,
+                    new: l..l + 1,
+                })
+                .collect(),
+        );
+        s.spell = true;
+        s.rulers = vec![80, 100];
+        s.frame();
+        s
+    };
+    for (label, every) in [("10 diags", 200_000), ("2k diags", 1_000)] {
+        println!("\n== marks, 2M lines, {label}");
+        let mut s = marked(huge(), every);
+        let mid = s.buffer.line_start(1_000_000);
+        s.buffer.set_selection(Selection::caret(mid));
+        s.reveal = true;
+        s.frame();
+        report("frame, nothing changed", 7, || timed(|| s.frame()).1);
+        report("scroll 1 row + frame", 7, || {
+            s.top_row += 1;
+            timed(|| s.frame()).1
+        });
+        report("type 'a' mid-file + frame", 7, || {
+            timed(|| {
+                s.buffer.type_text("a");
+                s.reveal = true;
+                s.frame()
+            })
+            .1
+        });
+    }
+    println!("\n== marks, 20 MB line, 1 diag");
+    let mut s = marked(Buffer::from_str(&long_line()), 1);
+    s.buffer.set_selection(Selection::caret(10_000_000));
+    s.reveal = true;
+    s.frame();
+    report("frame, caret mid-line", 7, || timed(|| s.frame()).1);
+    report("type 'x' mid-line + frame", 7, || {
+        timed(|| {
+            s.buffer.type_text("x");
+            s.reveal = true;
+            s.frame()
+        })
+        .1
+    });
 }
 
 #[test]

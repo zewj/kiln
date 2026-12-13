@@ -5,9 +5,11 @@
 use ropey::Rope;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::HashMap,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 // ---- Framing ----
@@ -87,11 +89,14 @@ impl Framer {
 
 /// Whether `s` holds a line break ropey counts but LSP doesn't (VT, FF, NEL, U+2028,
 /// U+2029). A byte scan first: only chunks with a possible lead byte decode their chars.
-fn odd_breaks(s: ropey::RopeSlice) -> bool {
-    s.chunks().any(|c| {
-        c.bytes().any(|b| matches!(b, 0x0b | 0x0c | 0xc2 | 0xe2))
-            && c.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
-    })
+pub fn odd_breaks(s: ropey::RopeSlice) -> bool {
+    s.chunks().any(has_odd_break)
+}
+
+/// `odd_breaks` for one piece of text.
+pub fn has_odd_break(c: &str) -> bool {
+    c.bytes().any(|b| matches!(b, 0x0b | 0x0c | 0xc2 | 0xe2))
+        && c.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
 /// Whether the char at `i` ends an LSP line: `\n`, or `\r` not followed by `\n`.
@@ -127,7 +132,7 @@ pub fn from_lsp(rope: &Rope, pos: (u32, u32)) -> usize {
 /// count runs once, and only a text that has some lists its line starts.
 pub struct LspLines<'a> {
     rope: &'a Rope,
-    starts: Option<Vec<usize>>,
+    starts: Option<Arc<Vec<usize>>>,
 }
 
 impl<'a> LspLines<'a> {
@@ -139,9 +144,20 @@ impl<'a> LspLines<'a> {
                     starts.push(i + 1);
                 }
             }
-            starts
+            Arc::new(starts)
         });
         Self { rope, starts }
+    }
+
+    /// Whether `d` may mark any of buffer lines `lines` (it may if unsure): without odd breaks
+    /// LSP lines are the buffer's, and positions past the text clamp onto its last line.
+    pub fn may_touch(&self, d: &Diag, lines: &RangeInclusive<usize>) -> bool {
+        if self.starts.is_some() {
+            return true;
+        }
+        let last = self.rope.len_lines().saturating_sub(1);
+        let (s, e) = (d.start.0 as usize, d.end.0 as usize);
+        s.min(last) <= *lines.end() && (s.max(e) + 1).min(last) >= *lines.start()
     }
 
     /// Char offset of an LSP position, clamped into the text.
@@ -270,6 +286,7 @@ pub struct Diag {
 
 impl Diag {
     /// Its char range in `rope`, clamped.
+    #[cfg(test)]
     pub fn range(&self, rope: &Rope) -> Range<usize> {
         self.range_in(&LspLines::new(rope))
     }
@@ -304,11 +321,15 @@ pub fn parse_diagnostics(params: &Value) -> Option<(String, Option<i64>, Vec<Dia
 }
 
 /// The diagnostic under char `at` (errors first), for the status bar.
-pub fn diag_at<'a>(diags: &'a [Diag], rope: &Rope, at: usize) -> Option<&'a Diag> {
+pub fn diag_at<'a>(
+    diags: impl IntoIterator<Item = &'a Diag>,
+    lines: &LspLines,
+    at: usize,
+) -> Option<&'a Diag> {
     diags
-        .iter()
+        .into_iter()
         .filter(|d| {
-            let r = d.range(rope);
+            let r = d.range_in(lines);
             r.contains(&at) || r.start == at
         })
         .min_by_key(|d| d.severity)
@@ -316,7 +337,8 @@ pub fn diag_at<'a>(diags: &'a [Diag], rope: &Rope, at: usize) -> Option<&'a Diag
 
 /// Start of the next (or previous) diagnostic from `at`, wrapping around.
 pub fn step(diags: &[Diag], rope: &Rope, at: usize, forward: bool) -> Option<usize> {
-    let starts: Vec<usize> = diags.iter().map(|d| d.range(rope).start).collect();
+    let lines = LspLines::new(rope);
+    let starts: Vec<usize> = diags.iter().map(|d| d.range_in(&lines).start).collect();
     if forward {
         starts.iter().find(|&&s| s > at).or(starts.first()).copied()
     } else {
@@ -636,6 +658,63 @@ pub struct View {
     pub diags: Vec<Diag>,
     /// Hover text with the caret and buffer version it was asked at; it shows while they hold.
     pub hover: Option<(String, usize, u64)>,
+    lines: RefCell<Option<LinesCache>>,
+}
+
+/// The last `View::lines` scan.
+struct LinesCache {
+    /// Buffer version, first chunk's address and chars of its text.
+    key: (u64, usize, usize),
+    /// The text, held so that no other text can reuse that address.
+    _text: Rope,
+    starts: Option<Arc<Vec<usize>>>,
+}
+
+impl View {
+    /// New diagnostics; with none, the text held for `lines` goes too.
+    pub fn set_diags(&mut self, diags: Vec<Diag>) {
+        if diags.is_empty() {
+            *self.lines.get_mut() = None;
+        }
+        self.diags = diags;
+    }
+
+    /// `LspLines::new` for the buffer's text, without its whole-text scan: the buffer knows
+    /// whether it has odd breaks, and the line starts of a text that has are kept until it
+    /// changes.
+    pub fn lines<'a>(&self, b: &'a crate::buffer::Buffer) -> LspLines<'a> {
+        let (rope, version) = (b.rope(), b.version());
+        if !b.odd_breaks() {
+            return LspLines { rope, starts: None };
+        }
+        let first = rope.chunks().next().map_or(0, |c| c.as_ptr() as usize);
+        let key = (version, first, rope.len_chars());
+        let mut cache = self.lines.borrow_mut();
+        let starts = match &*cache {
+            Some(c) if c.key == key => c.starts.clone(),
+            _ => {
+                let starts = LspLines::new(rope).starts;
+                *cache = Some(LinesCache {
+                    key,
+                    _text: rope.clone(),
+                    starts: starts.clone(),
+                });
+                starts
+            }
+        };
+        LspLines { rope, starts }
+    }
+
+    /// The diagnostic under the caret, for the status bar.
+    pub fn caret_diag(&self, b: &crate::buffer::Buffer) -> Option<&Diag> {
+        if self.diags.is_empty() {
+            return None;
+        }
+        let (lines, at) = (self.lines(b), b.sel.head);
+        let line = b.line_of(at);
+        let near = (self.diags.iter()).filter(|d| lines.may_touch(d, &(line..=line)));
+        diag_at(near, &lines, at)
+    }
 }
 
 /// (command, root folder): one server for each.
@@ -833,7 +912,7 @@ impl Lsp {
         );
         if !known.is_empty() {
             editor.update(cx, |ed, cx| {
-                ed.lsp.diags = known;
+                ed.lsp.set_diags(known);
                 cx.notify();
             });
         }
@@ -990,7 +1069,7 @@ impl Lsp {
                         let diags = diags.clone();
                         d.editor
                             .update(cx, |ed, cx| {
-                                ed.lsp.diags = diags;
+                                ed.lsp.set_diags(diags);
                                 cx.notify();
                             })
                             .ok();
@@ -1144,7 +1223,7 @@ pub fn shown_hover(ed: &Editor) -> Option<&str> {
 /// The status-bar message of the diagnostic under the caret.
 pub fn caret_message(ed: &Editor) -> Option<String> {
     let b = ed.buffer();
-    let d = diag_at(&ed.lsp.diags, b.rope(), b.sel.head)?;
+    let d = ed.lsp.caret_diag(b)?;
     let first = d.message.lines().next().unwrap_or("");
     Some(format!("{}: {first}", severity_name(d.severity)))
 }
@@ -1288,6 +1367,27 @@ mod tests {
     }
 
     #[test]
+    fn may_touch_keeps_every_diagnostic_drawn_on_the_lines() {
+        let r = Rope::from_str("ab\ncd\n\nef");
+        let lines = LspLines::new(&r);
+        let n = r.len_lines();
+        for d in (0..6).flat_map(|s| (0..6).map(move |e| diag((s, 1), (e, 0), 1))) {
+            let m = d.range_in(&lines);
+            let m = m.start..m.end.max(m.start + 1);
+            for l in 0..n {
+                // A row draws the mark's chars inside the line, as prepaint does.
+                let (ls, le) = (r.line_to_char(l), r.line_to_char(l) + r.line(l).len_chars());
+                let le = if l + 1 < n { le - 1 } else { le };
+                let drawn = m.start.max(ls) < m.end.min(le);
+                let caret = (ls..=le).any(|at| m.contains(&at) || m.start == at);
+                if drawn || caret {
+                    assert!(lines.may_touch(&d, &(l..=l)), "{d:?} on line {l}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn diagnostic_at_caret_and_stepping() {
         let r = Rope::from_str("0123456789\nabcdef\n");
         let d = vec![
@@ -1295,10 +1395,10 @@ mod tests {
             diag((0, 4), (0, 6), 1),
             diag((1, 1), (1, 1), 2),
         ];
-        assert_eq!(diag_at(&d, &r, 4).unwrap().severity, 1); // errors win
-        assert_eq!(diag_at(&d, &r, 2).unwrap().severity, 2);
-        assert!(diag_at(&d, &r, 7).is_none());
-        assert_eq!(diag_at(&d, &r, 12).unwrap().start, (1, 1)); // zero-width: at its start
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 4).unwrap().severity, 1); // errors win
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 2).unwrap().severity, 2);
+        assert!(diag_at(&d, &LspLines::new(&r), 7).is_none());
+        assert_eq!(diag_at(&d, &LspLines::new(&r), 12).unwrap().start, (1, 1)); // zero-width: at its start
         assert_eq!(step(&d, &r, 0, true), Some(2));
         assert_eq!(step(&d, &r, 2, true), Some(4));
         assert_eq!(step(&d, &r, 4, true), Some(12));

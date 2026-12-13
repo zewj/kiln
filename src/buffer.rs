@@ -1,9 +1,9 @@
 //! Text buffer: rope storage, multiple selections, undo/redo, load/save.
 //! All positions are char indices into the rope. No UI code lives here.
 
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -149,6 +149,9 @@ impl<'a> Shift<'a> {
 #[derive(Default)]
 pub struct Buffer {
     rope: Rope,
+    /// Whether the text holds a line break LSP doesn't count (`lsp::odd_breaks`); None until
+    /// scanned, and again after an edit removes text from one that has some.
+    odd_breaks: Cell<Option<bool>>,
     /// Primary selection.
     pub sel: Selection,
     /// Other cursors; kept disjoint from `sel` and each other.
@@ -206,6 +209,79 @@ pub struct Buffer {
     /// While `Some`, every splice as `(at, removed chars, inserted chars)`, in the order
     /// applied: snippet fields follow edits through it.
     edit_log: Option<Vec<(usize, usize, usize)>>,
+}
+
+/// How many bytes `a` and `b` (chunks of two texts, from the start, or from the end if `rev`)
+/// have in common. Chunks the texts share are skipped by address, the rest compared whole.
+fn common_bytes<'a>(
+    mut a: impl Iterator<Item = &'a str>,
+    mut b: impl Iterator<Item = &'a str>,
+    rev: bool,
+) -> usize {
+    let (mut x, mut y, mut n): (&[u8], &[u8], usize) = (&[], &[], 0);
+    loop {
+        if x.is_empty() {
+            match a.next() {
+                Some(c) => x = c.as_bytes(),
+                None => return n,
+            }
+            continue;
+        }
+        if y.is_empty() {
+            match b.next() {
+                Some(c) => y = c.as_bytes(),
+                None => return n,
+            }
+            continue;
+        }
+        let k = x.len().min(y.len());
+        let (p, q) = if rev {
+            (&x[x.len() - k..], &y[y.len() - k..])
+        } else {
+            (&x[..k], &y[..k])
+        };
+        if p.as_ptr() != q.as_ptr() && p != q {
+            let same = if rev {
+                p.iter()
+                    .rev()
+                    .zip(q.iter().rev())
+                    .take_while(|(c, d)| c == d)
+                    .count()
+            } else {
+                p.iter().zip(q).take_while(|(c, d)| c == d).count()
+            };
+            return n + same;
+        }
+        n += k;
+        if rev {
+            (x, y) = (&x[..x.len() - k], &y[..y.len() - k]);
+        } else {
+            (x, y) = (&x[k..], &y[k..]);
+        }
+    }
+}
+
+/// How many chars `old` and `new` share at the start, then at the end of the rest, given that
+/// they share at least their first `head` and last `tail`. Found a chunk at a time: equal bytes
+/// up to a char boundary are equal chars.
+fn common_ends(old: &Rope, new: &Rope, head: usize, tail: usize) -> (usize, usize) {
+    let (ol, nl) = (old.len_chars(), new.len_chars());
+    let head = head.min(ol.min(nl));
+    let (o, n) = (old.slice(head..), new.slice(head..));
+    let pre = head + o.byte_to_char(common_bytes(o.chunks(), n.chunks(), false));
+    let most = ol.min(nl) - pre;
+    if tail >= most {
+        return (pre, most);
+    }
+    // The rest between the shared start and the known shared end, compared from its end.
+    let (o, n) = (old.slice(pre..ol - tail), new.slice(pre..nl - tail));
+    fn back(r: RopeSlice<'_>) -> ropey::iter::Chunks<'_> {
+        r.chunks_at_byte(r.len_bytes()).0.reversed()
+    }
+    let at = o.len_bytes() - common_bytes(back(o), back(n), true);
+    let first = o.byte_to_char(at);
+    let first = first + usize::from(o.char_to_byte(first) < at);
+    (pre, tail + o.len_chars() - first)
 }
 
 /// Where an undo group starts; see `Buffer::group_undo`.
@@ -585,6 +661,11 @@ impl Buffer {
     fn splice(&mut self, at: usize, n: usize, text: &str) {
         self.rope.remove(at..at + n);
         self.rope.insert(at, text);
+        match self.odd_breaks.get() {
+            Some(false) if crate::lsp::has_odd_break(text) => self.odd_breaks.set(Some(true)),
+            Some(true) if n > 0 => self.odd_breaks.set(None),
+            _ => {}
+        }
         if let Some(log) = &mut self.edit_log {
             log.push((at, n, text.chars().count()));
         }
@@ -1012,6 +1093,18 @@ impl Buffer {
     /// Bumped on every text change (restarts at 0 on reload).
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whether the text holds a line break LSP doesn't count; the whole text is scanned only
+    /// the first time, and after removing text from one that has some.
+    pub fn odd_breaks(&self) -> bool {
+        let odd = self.odd_breaks.get().unwrap_or_else(|| {
+            let odd = crate::lsp::odd_breaks(self.rope.slice(..));
+            self.odd_breaks.set(Some(odd));
+            odd
+        });
+        debug_assert_eq!(odd, crate::lsp::odd_breaks(self.rope.slice(..)));
+        odd
     }
 
     fn mark_edited(&mut self, char_idx: usize) {
@@ -2526,18 +2619,24 @@ impl Buffer {
         let steps = self.undo.split_off(n);
         let (old, new) = (&mark.rope, &self.rope);
         let (ol, nl) = (old.len_chars(), new.len_chars());
-        let pre = old
-            .chars()
-            .zip(new.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suf = old
-            .chars_at(ol)
-            .reversed()
-            .zip(new.chars_at(nl).reversed())
-            .take(ol.min(nl) - pre)
-            .take_while(|(a, b)| a == b)
-            .count();
+        // The steps leave the text before their first part and after their last alone, so
+        // only the span between is compared.
+        let (mut head, mut tail, mut len) = (usize::MAX, usize::MAX, ol);
+        for e in &steps {
+            let (Some(first), Some(last)) = (e.parts.first(), e.parts.last()) else {
+                continue;
+            };
+            head = head.min(first.at);
+            tail = tail.min(len.saturating_sub(last.at + last.removed.chars().count()));
+            for p in &e.parts {
+                len = (len + p.inserted.chars().count()).saturating_sub(p.removed.chars().count());
+            }
+        }
+        if len != nl {
+            (head, tail) = (0, 0);
+        }
+        let (pre, suf) = common_ends(old, new, head, tail);
+        debug_assert_eq!((pre, suf), common_ends(old, new, 0, 0));
         let changed = pre + suf < ol.max(nl);
         if self.saved_at > n {
             if self.saved_at == n + steps.len() {
@@ -2565,6 +2664,93 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_undo_joins_multi_cursor_steps() {
+        let text = "one\ntwo\nthree\nfour\n";
+        let mut b = Buffer::from_str(text);
+        b.select_ranges(&[1..1, 5..5, 13..13]);
+        let mark = b.undo_mark();
+        for t in ["a", " ", "b", "\n", "c"] {
+            b.type_text(t);
+        }
+        b.backspace();
+        let typed = b.rope().to_string();
+        b.group_undo(mark);
+        assert_eq!(b.rope().to_string(), typed);
+        b.undo();
+        assert_eq!(b.rope().to_string(), text);
+        b.redo();
+        assert_eq!(b.rope().to_string(), typed);
+    }
+
+    #[test]
+    fn odd_breaks_follow_edits() {
+        let mut b = Buffer::from_str("ab\ncd");
+        assert!(!b.odd_breaks());
+        b.type_text("\u{2028}");
+        assert!(b.odd_breaks());
+        b.type_text("x");
+        assert!(b.odd_breaks());
+        b.undo();
+        b.undo();
+        assert!(!b.odd_breaks());
+        b.redo();
+        assert!(b.odd_breaks());
+        b.select_all();
+        b.type_text("\u{c}");
+        assert!(b.odd_breaks());
+    }
+
+    #[test]
+    fn common_ends_match_a_char_by_char_scan() {
+        let naive = |a: &Rope, b: &Rope| {
+            let pre = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+            let (al, bl) = (a.len_chars(), b.len_chars());
+            let suf = (a.chars_at(al).reversed())
+                .zip(b.chars_at(bl).reversed())
+                .take(al.min(bl) - pre)
+                .take_while(|(x, y)| x == y)
+                .count();
+            (pre, suf)
+        };
+        let long = "é😀 line\n".repeat(3000);
+        let pairs = [
+            ("", ""),
+            ("", "é"),
+            ("abc", "abc"),
+            ("aé", "aè"),
+            ("éa", "èa"),
+            ("x😀y", "x😁y"),
+            ("ééé", "éé"),
+            ("aaa", "aaaa"),
+            ("é", "ũ"),
+            ("éz", "ũz"),
+            ("aéz", "bũz"),
+            ("héllo wörld", "héllo, wörld"),
+        ];
+        for (a, b) in pairs {
+            let (a, b) = (Rope::from_str(a), Rope::from_str(b));
+            assert_eq!(common_ends(&a, &b, 0, 0), naive(&a, &b));
+            assert_eq!(common_ends(&b, &a, 0, 0), naive(&b, &a));
+        }
+        // Many chunks, some shared with the clone.
+        let a = Rope::from_str(&long);
+        for at in [0, 1, 5000, 20000, a.len_chars()] {
+            for ins in ["", "ü", "😀x"] {
+                let mut b = a.clone();
+                b.insert(at, ins);
+                if at < b.len_chars() {
+                    b.remove(at..at + 1);
+                }
+                assert_eq!(common_ends(&a, &b, 0, 0), naive(&a, &b));
+                assert_eq!(common_ends(&b, &a, 0, 0), naive(&b, &a));
+                // Known shared ends, as an edit at `at` gives them.
+                let (h, t) = (at.saturating_sub(1), a.len_chars().saturating_sub(at + 2));
+                assert_eq!(common_ends(&a, &b, h, t), naive(&a, &b));
+            }
+        }
+    }
 
     #[test]
     fn toggle_comment_comments_then_uncomments_keeping_cursor() {
