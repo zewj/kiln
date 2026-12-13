@@ -2042,6 +2042,14 @@ impl Render for Editor {
                 ConvertToCamelCase => |b| b.convert_case(camel_case),
                 ConvertToPascalCase => |b| b.convert_case(pascal_case),
                 ConvertToKebabCase => |b| b.convert_case(kebab_case),
+                SortLinesCaseInsensitive => |b| b.permute_lines(|v| sort_ci(v)),
+                PermuteLinesReverse => |b| b.permute_lines(|v| v.reverse()),
+                PermuteLinesUnique => |b| b.permute_lines(unique),
+                PermuteLinesShuffle => |b| b.permute_lines(|v| shuffle(v, clock_seed())),
+                PermuteSelectionsSort => |b| b.permute_selections(|v| sort_ci(v)),
+                PermuteSelectionsReverse => |b| b.permute_selections(|v| v.reverse()),
+                PermuteSelectionsUnique => |b| b.permute_selections(unique),
+                PermuteSelectionsShuffle => |b| b.permute_selections(|v| shuffle(v, clock_seed())),
             )
         };
         let el =

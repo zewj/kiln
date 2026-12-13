@@ -158,6 +158,15 @@ fn command_label(name: &str) -> String {
         "editor::ConvertToCamelCase" => "Convert Case: camelCase".into(),
         "editor::ConvertToPascalCase" => "Convert Case: PascalCase".into(),
         "editor::ConvertToKebabCase" => "Convert Case: kebab-case".into(),
+        "editor::SortLines" => "Sort Lines (Case Sensitive)".into(),
+        "editor::SortLinesCaseInsensitive" => "Sort Lines (Case Insensitive)".into(),
+        "editor::PermuteLinesReverse" => "Permute Lines: Reverse".into(),
+        "editor::PermuteLinesUnique" => "Permute Lines: Unique".into(),
+        "editor::PermuteLinesShuffle" => "Permute Lines: Shuffle".into(),
+        "editor::PermuteSelectionsSort" => "Permute Selections: Sort".into(),
+        "editor::PermuteSelectionsReverse" => "Permute Selections: Reverse".into(),
+        "editor::PermuteSelectionsUnique" => "Permute Selections: Unique".into(),
+        "editor::PermuteSelectionsShuffle" => "Permute Selections: Shuffle".into(),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);

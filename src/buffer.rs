@@ -1924,7 +1924,12 @@ impl Buffer {
             })
             .filter(|(r, t)| self.slice(r.clone()) != *t)
             .collect();
-        // A position inside a changed part keeps its offset, clamped; its end stays the end.
+        self.commit_clamped(all, parts);
+    }
+
+    /// Commit `parts`, where a position inside a changed part keeps its offset, clamped, and
+    /// its end stays the end.
+    fn commit_clamped(&mut self, all: Vec<Selection>, parts: Vec<(Range<usize>, String)>) {
         let map = |p: usize| {
             for (r, t) in &parts {
                 if r.contains(&p) || p == r.end {
@@ -2116,6 +2121,55 @@ impl Buffer {
     /// Convert Case (snake_case, camelCase, ...) on each selection, or the word at a caret.
     pub fn convert_case(&mut self, f: fn(&str) -> String) {
         self.map_text(f);
+    }
+
+    /// Permute Lines: reorder or drop, through `f`, the lines each selection covers, or the
+    /// whole buffer's when nothing is selected.
+    pub fn permute_lines(&mut self, f: impl Fn(&mut Vec<String>)) {
+        let all = self.all();
+        let blocks = if all.iter().all(|s| s.is_empty()) {
+            let n = self.len_lines();
+            // As sort_lines: a trailing newline's empty last line stays last.
+            let last = n - 1 - usize::from(n > 1 && self.line_text(n - 1).is_empty());
+            vec![(0, last)]
+        } else {
+            self.line_blocks(&all).0
+        };
+        let parts: Vec<_> = blocks
+            .into_iter()
+            .filter_map(|(first, last)| {
+                let r = self.line_start(first)..self.line_end(last);
+                let old = self.slice(r.clone());
+                let mut lines: Vec<String> = old.split('\n').map(String::from).collect();
+                f(&mut lines);
+                let new = lines.join("\n");
+                (new != old).then_some((r, new))
+            })
+            .collect();
+        self.commit_clamped(all, parts);
+    }
+
+    /// Permute Selections: reorder the texts of the non-empty selections through `f`; any
+    /// selections left over (Unique dropped their text) are emptied.
+    pub fn permute_selections(&mut self, f: impl Fn(&mut Vec<String>)) {
+        let all = self.all();
+        let picked: Vec<Range<usize>> = all
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(Selection::range)
+            .collect();
+        if picked.len() < 2 {
+            return;
+        }
+        let mut texts: Vec<String> = picked.iter().map(|r| self.slice(r.clone())).collect();
+        f(&mut texts);
+        texts.resize(picked.len(), String::new());
+        let parts = picked
+            .into_iter()
+            .zip(texts)
+            .filter(|(r, t)| self.slice(r.clone()) != *t)
+            .collect();
+        self.commit_clamped(all, parts);
     }
 
     /// Ctrl+T: with only carets, swap the chars around each (the two before it at a line
