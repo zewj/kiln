@@ -208,6 +208,70 @@ pub struct Buffer {
     edit_log: Option<Vec<(usize, usize, usize)>>,
 }
 
+/// How many bytes `a` and `b` (chunks of two texts, from the start, or from the end if `rev`)
+/// have in common. Chunks the texts share are skipped by address, the rest compared whole.
+fn common_bytes<'a>(
+    mut a: impl Iterator<Item = &'a str>,
+    mut b: impl Iterator<Item = &'a str>,
+    rev: bool,
+) -> usize {
+    let (mut x, mut y, mut n): (&[u8], &[u8], usize) = (&[], &[], 0);
+    loop {
+        if x.is_empty() {
+            match a.next() {
+                Some(c) => x = c.as_bytes(),
+                None => return n,
+            }
+            continue;
+        }
+        if y.is_empty() {
+            match b.next() {
+                Some(c) => y = c.as_bytes(),
+                None => return n,
+            }
+            continue;
+        }
+        let k = x.len().min(y.len());
+        let (p, q) = if rev {
+            (&x[x.len() - k..], &y[y.len() - k..])
+        } else {
+            (&x[..k], &y[..k])
+        };
+        if p.as_ptr() != q.as_ptr() && p != q {
+            let same = if rev {
+                p.iter()
+                    .rev()
+                    .zip(q.iter().rev())
+                    .take_while(|(c, d)| c == d)
+                    .count()
+            } else {
+                p.iter().zip(q).take_while(|(c, d)| c == d).count()
+            };
+            return n + same;
+        }
+        n += k;
+        if rev {
+            (x, y) = (&x[..x.len() - k], &y[..y.len() - k]);
+        } else {
+            (x, y) = (&x[k..], &y[k..]);
+        }
+    }
+}
+
+/// How many chars `old` and `new` share at the start, then at the end of the rest. Found a
+/// chunk at a time: equal bytes up to a char boundary are equal chars.
+fn common_ends(old: &Rope, new: &Rope) -> (usize, usize) {
+    let (ol, nl) = (old.len_chars(), new.len_chars());
+    let pre = old.byte_to_char(common_bytes(old.chunks(), new.chunks(), false));
+    fn back(r: &Rope) -> ropey::iter::Chunks<'_> {
+        r.chunks_at_byte(r.len_bytes()).0.reversed()
+    }
+    let tail = old.len_bytes() - common_bytes(back(old), back(new), true);
+    let first = old.byte_to_char(tail);
+    let first = first + usize::from(old.char_to_byte(first) < tail);
+    (pre, (ol - first).min(ol.min(nl) - pre))
+}
+
 /// Where an undo group starts; see `Buffer::group_undo`.
 pub struct UndoMark {
     steps: usize,
@@ -2526,18 +2590,7 @@ impl Buffer {
         let steps = self.undo.split_off(n);
         let (old, new) = (&mark.rope, &self.rope);
         let (ol, nl) = (old.len_chars(), new.len_chars());
-        let pre = old
-            .chars()
-            .zip(new.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suf = old
-            .chars_at(ol)
-            .reversed()
-            .zip(new.chars_at(nl).reversed())
-            .take(ol.min(nl) - pre)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let (pre, suf) = common_ends(old, new);
         let changed = pre + suf < ol.max(nl);
         if self.saved_at > n {
             if self.saved_at == n + steps.len() {
@@ -2565,6 +2618,50 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_ends_match_a_char_by_char_scan() {
+        let naive = |a: &Rope, b: &Rope| {
+            let pre = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+            let (al, bl) = (a.len_chars(), b.len_chars());
+            let suf = (a.chars_at(al).reversed())
+                .zip(b.chars_at(bl).reversed())
+                .take(al.min(bl) - pre)
+                .take_while(|(x, y)| x == y)
+                .count();
+            (pre, suf)
+        };
+        let long = "é😀 line\n".repeat(3000);
+        let pairs = [
+            ("", ""),
+            ("", "é"),
+            ("abc", "abc"),
+            ("aé", "aè"),
+            ("éa", "èa"),
+            ("x😀y", "x😁y"),
+            ("ééé", "éé"),
+            ("aaa", "aaaa"),
+            ("héllo wörld", "héllo, wörld"),
+        ];
+        for (a, b) in pairs {
+            let (a, b) = (Rope::from_str(a), Rope::from_str(b));
+            assert_eq!(common_ends(&a, &b), naive(&a, &b));
+            assert_eq!(common_ends(&b, &a), naive(&b, &a));
+        }
+        // Many chunks, some shared with the clone.
+        let a = Rope::from_str(&long);
+        for at in [0, 1, 5000, 20000, a.len_chars()] {
+            for ins in ["", "ü", "😀x"] {
+                let mut b = a.clone();
+                b.insert(at, ins);
+                if at < b.len_chars() {
+                    b.remove(at..at + 1);
+                }
+                assert_eq!(common_ends(&a, &b), naive(&a, &b));
+                assert_eq!(common_ends(&b, &a), naive(&b, &a));
+            }
+        }
+    }
 
     #[test]
     fn toggle_comment_comments_then_uncomments_keeping_cursor() {

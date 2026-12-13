@@ -940,6 +940,19 @@ fn bench_big_edit() {
     });
     drop(s);
 
+    // Vintage: Esc after typing "a b" in insert mode joins its undo steps into one.
+    let mut b = huge();
+    let mid = b.line_start(1_000_000);
+    report("insert 'a b' + Esc (group_undo)", 7, || {
+        b.set_selection(Selection::caret(mid));
+        let mark = b.undo_mark();
+        for t in ["a", " ", "b"] {
+            b.type_text(t);
+        }
+        timed(|| b.group_undo(mark)).1
+    });
+    drop(b);
+
     // 10k cursors: select 10k lines, Ctrl+Shift+L, then type.
     let ten_k = |s: &mut FrameSim| {
         let (a, z) = (s.buffer.line_start(500_000), s.buffer.line_end(510_000 - 1));
