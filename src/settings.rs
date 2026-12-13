@@ -28,6 +28,8 @@ pub struct Settings {
     pub minimap: bool,
     pub sidebar: bool,
     pub word_wrap: bool,
+    /// Spell check new tabs; F6 flips it per tab.
+    pub spell_check: bool,
     pub auto_complete: bool,
     pub trim_trailing_white_space_on_save: bool,
     pub ensure_newline_at_eof_on_save: bool,
@@ -49,6 +51,7 @@ impl Default for Settings {
             minimap: true,
             sidebar: true,
             word_wrap: false,
+            spell_check: false,
             auto_complete: true,
             trim_trailing_white_space_on_save: false,
             ensure_newline_at_eof_on_save: false,
@@ -192,6 +195,8 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     "auto_complete": true,
     // Wrap long lines at the window edge. Alt+Shift+W (Toggle Word Wrap) flips it per tab.
     "word_wrap": false,
+    // Underline misspelled words (comments and strings in code). F6 flips it per tab.
+    "spell_check": false,
 }
 "#;
 

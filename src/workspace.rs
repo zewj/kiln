@@ -147,6 +147,10 @@ fn command_label(name: &str) -> String {
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
         "build::BuildWith" => "Build With...".into(),
         "workspace::GotoSymbolInProject" => "Goto Symbol in Project".into(),
+        "editor::SpellingSuggestions" => "Spelling: Suggestions".into(),
+        "editor::ToggleSpellCheck" => "Spelling: Toggle Spell Check".into(),
+        "editor::NextMisspelling" => "Spelling: Next Misspelling".into(),
+        "editor::PrevMisspelling" => "Spelling: Prev Misspelling".into(),
         _ => {
             // "Fold Level2" -> "Fold Level 2"
             let s = humanize(name);
@@ -1741,6 +1745,63 @@ impl Workspace {
         self.show_palette(palette, window, cx);
     }
 
+    /// Ctrl+Shift+F6 or right-click: suggestions for the misspelled word at the caret, then
+    /// Add to Dictionary and Ignore.
+    fn spelling_suggestions(
+        &mut self,
+        _: &crate::editor::SpellingSuggestions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ed = self.active_editor().read(cx);
+        let Some((range, word)) = ed.misspelling_at_caret(cx) else {
+            return;
+        };
+        let Some(rx) = crate::spell::suggest(word.clone()) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let mut found = rx.recv().unwrap_or_default();
+                    found.truncate(crate::spell::MAX_SUGGESTIONS);
+                    found
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let mut labels = found.clone();
+                let mut cmds: Vec<(Box<dyn Action>, String)> = found
+                    .into_iter()
+                    .map(|to| {
+                        let a = crate::spell::SpellReplace {
+                            start: range.start,
+                            end: range.end,
+                            from: word.clone(),
+                            to,
+                        };
+                        (Box::new(a) as Box<dyn Action>, String::new())
+                    })
+                    .collect();
+                labels.push("Add to Dictionary".into());
+                cmds.push((
+                    Box::new(crate::spell::SpellAdd(word.clone())),
+                    String::new(),
+                ));
+                labels.push("Ignore".into());
+                cmds.push((Box::new(crate::spell::SpellIgnore(word)), String::new()));
+                let palette = Palette {
+                    picker: Picker::new(labels),
+                    kind: PickerKind::Commands(cmds),
+                    origin: None,
+                    anything: false,
+                };
+                this.show_palette(palette, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn run_plugin(
         &mut self,
         a: &crate::plugin_glue::RunPlugin,
@@ -2032,6 +2093,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::paste_from_history))
+            .on_action(cx.listener(Self::spelling_suggestions))
             .on_action(cx.listener(Self::run_plugin))
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_symbol))
