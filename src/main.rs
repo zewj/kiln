@@ -10,6 +10,7 @@ mod minimap;
 mod palette;
 mod panes;
 mod scroll;
+mod search;
 mod tabs;
 mod tree;
 mod workspace;
