@@ -1712,21 +1712,20 @@ impl Render for Editor {
                 }))
                 .children((!self.bare).then(|| self.minimap(cx)).flatten()),
         )
-        .when(!self.bare, |d| {
-            d.child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .px_3()
-                    .h(px(24.))
-                    .bg(rgb(STATUS_BG))
-                    .text_size(px(12.))
-                    .line_height(px(24.))
-                    .text_color(rgb(GUTTER_FG))
-                    .child(status_left)
-                    .child(status_right),
-            )
-        })
+        .child(
+            div()
+                .flex()
+                .when(self.bare, |d| d.hidden())
+                .justify_between()
+                .px_3()
+                .h(px(24.))
+                .bg(rgb(STATUS_BG))
+                .text_size(px(12.))
+                .line_height(px(24.))
+                .text_color(rgb(GUTTER_FG))
+                .child(status_left)
+                .child(status_right),
+        )
     }
 }
 
