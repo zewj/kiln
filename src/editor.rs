@@ -448,7 +448,8 @@ fn sync_edits(
         highlighter.invalidate(line, buffer);
         let parts = buffer.take_line_edits();
         let b = &*buffer;
-        let at = |l| region(b, tab, l);
+        // A touched fold is kept only if its region still ends by `hi`: look no further.
+        let at = |l, hi: usize| folder(b, tab).region_within(l, hi.saturating_add(1));
         let low = match parts {
             Some(p) => folds.map_edits(&p, b.len_lines(), at),
             None => folds.map_edit(line, tail, b.len_lines(), at),
@@ -1467,8 +1468,10 @@ impl Editor {
         self.refold(cx, |ed| {
             let (b, tab) = (&ed.buffer, ed.tab);
             let mut low = None;
-            for s in b.selections() {
-                let line = b.line_of(s.head);
+            let mut lines: Vec<usize> = b.selections().iter().map(|s| b.line_of(s.head)).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            for line in lines {
                 if let Some(r) = folder(b, tab).enclosing(line) {
                     ed.folds.add(r);
                     low = Some(low.map_or(r.start, |l: usize| l.min(r.start)));
@@ -4364,7 +4367,9 @@ mod tests {
     /// Feed `b`'s pending edit to `f` as `sync_edits` does.
     fn follow(b: &mut Buffer, f: &mut FoldSet) {
         let (line, tail) = (b.take_edited_line().unwrap(), b.take_edited_tail());
-        f.map_edit(line, tail.unwrap_or(0), b.len_lines(), |l| region(b, 4, l));
+        f.map_edit(line, tail.unwrap_or(0), b.len_lines(), |l, _| {
+            region(b, 4, l)
+        });
     }
 
     #[test]

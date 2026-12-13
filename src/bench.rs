@@ -1417,3 +1417,156 @@ fn bench_big_session() {
     });
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// review10: a folded header whose bracket never closes, typed on before the bracket. Every
+/// keystroke touches the fold, and `map_edits` re-runs `region_at` on its header, which lexes
+/// to the end of the file looking for the close before falling back to the (3-line) indent
+/// region. Control: the same header without the '('.
+#[test]
+#[ignore]
+fn bench_type_on_unclosed_folded_header() {
+    let _s = serial();
+    println!("\n== typing on a folded 3-line header, 2M balanced lines below");
+    let body = "    a;\n".repeat(3) + &"let value = alpha.wrapping_mul(beta);\n".repeat(2_000_000);
+    for (name, head) in [
+        ("unclosed 'call('", "call(\n"),
+        ("control 'call'", "call\n"),
+    ] {
+        let mut b = Buffer::from_str(&(head.to_string() + &body));
+        b.path = Some("huge.rs".into());
+        let mut s = FrameSim::new(b);
+        let r = crate::fold::Folder {
+            syn: crate::fold::syntax_for(Some("rs")),
+            rope: s.buffer.rope(),
+            tab: 4,
+            max: 400,
+        }
+        .region_at(0)
+        .expect("indent region");
+        assert_eq!((r.start, r.end), (0, 3));
+        s.folds.set_lines(s.buffer.len_lines());
+        s.folds.add(r);
+        s.buffer.set_selection(Selection::caret(4)); // before the '(' (or the line end)
+        s.frame();
+        report(
+            &format!("type 'a' on folded header + frame, {name}"),
+            7,
+            || {
+                timed(|| {
+                    s.buffer.type_text("a");
+                    s.frame()
+                })
+                .1
+            },
+        );
+        assert_eq!(s.folds.folds().len(), 1, "the fold is kept");
+    }
+}
+
+/// review10: word_separators "" and every ASCII char on a 20 MB line with no white space.
+#[test]
+#[ignore]
+fn bench_review10_words_no_space() {
+    let _s = serial();
+    println!("\n== review10 words, 20 MB line without white space");
+    let line = long_line().replace(' ', "_");
+    for seps in [
+        "",
+        "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    ] {
+        let mut one = Buffer::from_str(&line);
+        one.prefs.words = crate::buffer::WordSeps::new(seps);
+        let mid = one.len_chars() / 2;
+        report(&format!("double-click, {} seps", seps.len()), 3, || {
+            timed(|| one.select_word_at(mid)).1
+        });
+        one.set_selection(Selection::caret(mid));
+        report(&format!("word right, {} seps", seps.len()), 3, || {
+            one.set_selection(Selection::caret(mid));
+            timed(|| one.word_right(false)).1
+        });
+        one.set_selection(Selection::caret(mid));
+        report(&format!("Ctrl+D, {} seps", seps.len()), 3, || {
+            one.set_selection(Selection::caret(mid));
+            timed(|| one.add_next_occurrence()).1
+        });
+    }
+}
+
+/// review10: draw_white_space leading + trailing on a 20 MB line of spaces, wrapped.
+#[test]
+#[ignore]
+fn bench_review10_white_space_blank_line() {
+    let _s = serial();
+    println!("\n== review10 draw_white_space on a 20 MB blank line");
+    let mut s = FrameSim::new(Buffer::from_str(&" ".repeat(20 << 20)));
+    s.white_space = settings::DrawWhiteSpace {
+        leading: true,
+        trailing: true,
+        ..Default::default()
+    };
+    s.wrap_on = true;
+    s.frame();
+    report("frame, leading+trailing, wrapped", 3, || {
+        timed(|| s.frame()).1
+    });
+    s.wrap_on = false;
+    s.frame();
+    report("frame, leading+trailing, unwrapped", 3, || {
+        timed(|| s.frame()).1
+    });
+    s.white_space = Default::default();
+    s.frame();
+    report("control: frame, none, unwrapped", 3, || {
+        timed(|| s.frame()).1
+    });
+    s.wrap_on = true;
+    s.frame();
+    report("control: frame, none, wrapped", 3, || timed(|| s.frame()).1);
+}
+
+/// review10: other fold paths that read to the end of the file or repeat a look-back.
+#[test]
+#[ignore]
+fn bench_review10_fold_paths() {
+    let _s = serial();
+    println!("\n== review10 fold paths, 2M lines");
+    // A lone Markdown H1 over 2M lines: `region_at` on it (gutter click, or each keystroke on
+    // it while folded, via `map_edits`) reads every line.
+    let md = String::from("# Title\n")
+        + &"Some paragraph text here, nothing special.\n".repeat(2_000_000);
+    let b = Buffer::from_str(&md);
+    let f = crate::fold::Folder {
+        syn: crate::fold::syntax_for(Some("md")),
+        rope: b.rope(),
+        tab: 4,
+        max: 400,
+    };
+    report("region_at on a lone H1 (Markdown)", 5, || {
+        timed(|| black_box(f.region_at(0))).1
+    });
+    // Fold with many carets: `Editor::fold` calls `enclosing` once per caret, no dedup.
+    let h = huge();
+    let f = crate::fold::Folder {
+        syn: crate::fold::syntax_for(Some("rs")),
+        rope: h.rope(),
+        tab: 4,
+        max: 400,
+    };
+    report("Fold (enclosing) x 1,000 carets mid-file", 3, || {
+        timed(|| {
+            for i in 0..1_000 {
+                black_box(f.enclosing(1_000_000 + i * 20 + 5));
+            }
+        })
+        .1
+    });
+    // word_separators "" on a 20 MB minified line: double-click selects the whole line,
+    // a rope.char() lookup per char.
+    let mut one = Buffer::from_str(&long_line());
+    one.prefs.words = crate::buffer::WordSeps::new("");
+    let mid = one.len_chars() / 2;
+    report("double-click word, seps \"\", 20 MB line", 3, || {
+        timed(|| one.select_word_at(mid)).1
+    });
+}
