@@ -11,6 +11,7 @@ mod minimap_view;
 mod palette;
 mod panes;
 mod scroll;
+mod search;
 mod sidebar;
 mod tabbar;
 mod tabs;
