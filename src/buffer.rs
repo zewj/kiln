@@ -704,6 +704,21 @@ impl Buffer {
         self.can_merge = false;
     }
 
+    /// Char index of 0-based `line`, `col` (both clamped); no `col` means the first non-blank.
+    pub fn goto_target(&self, line: usize, col: Option<usize>) -> usize {
+        let line = line.min(self.len_lines() - 1);
+        let start = self.line_start(line);
+        start
+            + match col {
+                Some(c) => c.min(self.line_end(line) - start),
+                None => self
+                    .line_text(line)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count(),
+            }
+    }
+
     /// Every selection, for putting back later with `restore_selections` (e.g. after a preview).
     pub fn save_selections(&self) -> SavedSelections {
         let mut v = vec![self.sel];
@@ -2321,5 +2336,24 @@ mod tests {
         b.replace(0..6, "ab");
         b.restore_selections(&saved);
         assert_eq!(b.selections(), vec![c(2)]);
+    }
+
+    #[test]
+    fn goto_target_clamps_line_and_column() {
+        let b = Buffer::from_str("ab\n    cd\n");
+        assert_eq!(b.goto_target(0, Some(1)), 1);
+        assert_eq!(b.goto_target(0, Some(9)), 2);
+        assert_eq!(b.goto_target(1, Some(0)), 3);
+        assert_eq!(b.goto_target(9, Some(0)), 10);
+        assert_eq!(b.goto_target(2, Some(5)), 10);
+    }
+
+    #[test]
+    fn goto_target_without_column_is_first_non_blank() {
+        let b = Buffer::from_str("ab\n    cd\n\t\n");
+        assert_eq!(b.goto_target(0, None), 0);
+        assert_eq!(b.goto_target(1, None), 7);
+        assert_eq!(b.goto_target(2, None), 11);
+        assert_eq!(b.goto_target(3, None), 12);
     }
 }

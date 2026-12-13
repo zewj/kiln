@@ -730,6 +730,8 @@ impl Workspace {
         self.restore_origin(cx);
         let p = self.symbol_palette(false, cx);
         self.show_palette(p, window, cx);
+        // Like typing '@' in Goto Anything: land on the first symbol right away.
+        self.preview(cx);
     }
 
     fn origin(&self, cx: &Context<Self>) -> (Entity<Editor>, ViewState) {
@@ -789,17 +791,7 @@ impl Workspace {
         };
         ed.update(cx, |ed, cx| {
             ed.jump(cx, |b| {
-                let line = line.min(b.len_lines() - 1);
-                let start = b.line_start(line);
-                let col = match col {
-                    Some(c) => c.min(b.line_end(line) - start),
-                    None => b
-                        .line_text(line)
-                        .chars()
-                        .take_while(|c| c.is_whitespace())
-                        .count(),
-                };
-                b.set_selection(Selection::caret(start + col))
+                b.set_selection(Selection::caret(b.goto_target(line, col)))
             })
         });
     }
