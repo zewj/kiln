@@ -3,11 +3,11 @@
 //! Anything may `log`: plugin errors, language servers, settings. The panel takes new lines on
 //! its next tick.
 
-use crate::editor::{BG, GUTTER_FG, SELECTION, TEXT_FG, themed};
+use crate::editor::{BG, SELECTION, TEXT_FG, themed, ui};
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     Pixels, Point, ScrollStrategy, UTF16Selection, UniformListScrollHandle, Window, actions,
-    canvas, div, prelude::*, px, rgb, uniform_list,
+    canvas, div, prelude::*, px, uniform_list,
 };
 use std::{
     collections::VecDeque,
@@ -216,7 +216,7 @@ impl Render for Console {
             .w_full()
             .py_1()
             .border_t_1()
-            .border_color(rgb(GUTTER_FG))
+            .border_color(ui(|u| u.border))
             .bg(themed(|s| s.background, BG))
             .text_color(themed(|s| s.foreground, TEXT_FG))
             .font_family(font)
@@ -251,9 +251,9 @@ impl Render for Console {
                     .px_2()
                     .flex()
                     .border_t_1()
-                    .border_color(rgb(GUTTER_FG))
+                    .border_color(ui(|u| u.border))
                     .when(focused, |d| d.bg(themed(|s| s.selection, SELECTION)))
-                    .child(div().text_color(rgb(GUTTER_FG)).child("> "))
+                    .child(div().text_color(ui(|u| u.dim)).child("> "))
                     .child(if focused {
                         format!("{}\u{2502}", self.input)
                     } else if self.input.is_empty() {

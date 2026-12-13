@@ -38,17 +38,167 @@ static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_ne
 /// The theme used when settings name none or an unknown one.
 pub const DEFAULT_THEME: &str = "base16-ocean.dark";
 
-/// syntect's bundled themes by name, sorted, with missing editor colours filled in.
-static THEMES: LazyLock<Vec<(String, Theme)>> = LazyLock::new(|| {
-    ThemeSet::load_defaults()
-        .themes
-        .into_iter()
+/// syntect's bundled themes plus the user's `Themes` folder (a user theme replaces a bundled
+/// one of the same name), sorted by name, with missing editor colours filled in and the
+/// window colours derived.
+static THEMES: LazyLock<Vec<(String, Theme, Ui)>> = LazyLock::new(|| {
+    let mut all: Vec<(String, Theme)> = ThemeSet::load_defaults().themes.into_iter().collect();
+    // Tests see the bundled themes only, whatever the machine's config folder holds.
+    #[cfg(not(test))]
+    if let Some(dir) = crate::settings::config_dir() {
+        let (user, errors) = user_themes(&dir.join("Themes"));
+        for e in errors {
+            crate::console::log(format!("Theme skipped: {e}"));
+        }
+        for (name, t) in user {
+            all.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+            all.push((name, t));
+        }
+    }
+    all.sort_by_key(|(n, _)| n.to_lowercase());
+    all.into_iter()
         .map(|(name, mut t)| {
             complete_colours(&mut t.settings);
-            (name, t)
+            let ui = derive_ui(&t.settings);
+            (name, t, ui)
         })
         .collect()
 });
+
+/// The `.tmTheme` files in `dir`, named by file name, and why each other one failed to load.
+fn user_themes(dir: &Path) -> (Vec<(String, Theme)>, Vec<String>) {
+    let (mut themes, mut errors) = (vec![], vec![]);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (themes, errors);
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    paths.sort();
+    for path in paths {
+        let is_theme = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tmTheme"));
+        let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| is_theme)
+        else {
+            continue;
+        };
+        match ThemeSet::get_theme(&path) {
+            Ok(t) => themes.push((name.to_string(), t)),
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    (themes, errors)
+}
+
+/// Window colours for one scheme, derived from its editor colours the way Sublime's adaptive
+/// theme does: the chrome is a shade off the editor background, and text is pushed towards
+/// black or white until it reads at 4.5:1 on everything it is drawn on.
+#[derive(Debug, Clone, Copy)]
+pub struct Ui {
+    /// The editor background (active tab).
+    pub bg: Color,
+    /// Text on any of the backgrounds here.
+    pub fg: Color,
+    /// Sidebar, inactive tabs, status bar, panels and pickers.
+    pub chrome: Color,
+    /// The tab strip behind the tabs, a shade beyond `chrome`.
+    pub bar: Color,
+    /// A hovered row or tab.
+    pub hover: Color,
+    pub border: Color,
+    /// Secondary text: inactive tabs, key hints, placeholders.
+    pub dim: Color,
+    /// A selected row, opaque.
+    pub selection: Color,
+    /// Match marks and notices.
+    pub accent: Color,
+}
+
+const BLACK: Color = Color::BLACK;
+const WHITE: Color = Color::WHITE;
+/// kiln's accent on dark schemes; light ones get a darker shade of it.
+const ACCENT: Color = Color {
+    r: 0xe5,
+    g: 0xc0,
+    b: 0x7b,
+    a: 255,
+};
+
+/// `a` moved `t` of the way to `b`, opaque.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color {
+        r: m(a.r, b.r),
+        g: m(a.g, b.g),
+        b: m(a.b, b.b),
+        a: 255,
+    }
+}
+
+/// `c` drawn over the opaque `under`.
+fn over(c: Color, under: Color) -> Color {
+    mix(under, Color { a: 255, ..c }, c.a as f32 / 255.)
+}
+
+/// WCAG relative luminance, 0 (black) to 1 (white).
+fn luminance(c: Color) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio, 1 to 21.
+fn contrast(a: Color, b: Color) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `fg`, moved towards `to` just far enough to read at 4.5:1 on every one of `bgs`.
+fn readable(fg: Color, to: Color, bgs: &[Color]) -> Color {
+    (0..=20)
+        .map(|i| mix(fg, to, i as f32 / 20.))
+        .find(|c| bgs.iter().all(|&b| contrast(*c, b) >= 4.5))
+        .unwrap_or(to)
+}
+
+/// The window colours for a theme whose editor colours `complete_colours` has filled in.
+pub fn derive_ui(s: &ThemeSettings) -> Ui {
+    let bg = over(s.background.unwrap_or(BLACK), BLACK);
+    let light = luminance(bg) > 0.25;
+    let (shade, ink) = if light { (0.05, BLACK) } else { (0.22, WHITE) };
+    let chrome = mix(bg, BLACK, shade);
+    let bar = mix(bg, BLACK, shade * 1.8);
+    let fg0 = over(s.foreground.unwrap_or(ink), bg);
+    let hover = mix(chrome, fg0, 0.08);
+    let selection = over(s.selection.unwrap_or(mix(chrome, fg0, 0.2)), chrome);
+    let fg = readable(fg0, ink, &[bg, chrome, bar, hover, selection]);
+    let dim = readable(mix(chrome, fg, 0.55), ink, &[chrome, bar, hover]);
+    let accent = readable(ACCENT, ink, &[chrome, selection]);
+    Ui {
+        bg,
+        fg,
+        chrome,
+        bar,
+        hover,
+        border: mix(chrome, fg, 0.25),
+        dim,
+        selection,
+        accent,
+    }
+}
+
+/// The current theme's window colours.
+pub fn ui() -> &'static Ui {
+    &THEMES[current_index()].2
+}
 
 /// Lines of each file `warm` parses: more than a first screen.
 const WARM_LINES: usize = 100;
@@ -96,11 +246,26 @@ pub fn theme_index(name: &str) -> Option<usize> {
     let name = name.trim();
     THEMES
         .iter()
-        .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        .position(|(n, ..)| n.eq_ignore_ascii_case(name))
 }
 
 pub fn theme_names() -> Vec<&'static str> {
-    THEMES.iter().map(|(n, _)| n.as_str()).collect()
+    THEMES.iter().map(|(n, ..)| n.as_str()).collect()
+}
+
+/// The current theme's name.
+pub fn theme_name() -> &'static str {
+    &THEMES[current_index()].0
+}
+
+/// Index into `THEMES` of the current theme.
+fn current_index() -> usize {
+    let i = CURRENT.load(Ordering::Relaxed);
+    if i < THEMES.len() {
+        i
+    } else {
+        theme_index(DEFAULT_THEME).expect("bundled theme")
+    }
 }
 
 /// Names of the bundled syntaxes a user can pick (hidden ones left out), sorted.
@@ -139,13 +304,7 @@ pub static THEME: CurrentTheme = CurrentTheme;
 impl std::ops::Deref for CurrentTheme {
     type Target = Theme;
     fn deref(&self) -> &Theme {
-        let i = CURRENT.load(Ordering::Relaxed);
-        let i = if i < THEMES.len() {
-            i
-        } else {
-            theme_index(DEFAULT_THEME).expect("bundled theme")
-        };
-        &THEMES[i].1
+        &THEMES[current_index()].1
     }
 }
 
@@ -763,6 +922,65 @@ mod tests {
     }
 
     #[test]
+    fn test_user_themes_load_valid_files_and_skip_broken_ones() {
+        let d = std::env::temp_dir().join(format!("kiln-themes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let good = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>name</key><string>Whatever</string>
+<key>settings</key><array><dict><key>settings</key><dict>
+<key>background</key><string>#FFFFFF</string><key>foreground</key><string>#000000</string>
+</dict></dict></array></dict></plist>"#;
+        std::fs::write(d.join("Paper.tmTheme"), good).unwrap();
+        std::fs::write(d.join("Broken.tmTheme"), "<plist><dict>").unwrap();
+        std::fs::write(d.join("notes.txt"), "not a theme").unwrap();
+        let (themes, errors) = user_themes(&d);
+        let names: Vec<_> = themes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Paper"]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("Broken.tmTheme"), "{errors:?}");
+        assert_eq!(user_themes(&d.join("missing")).0.len(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_ui_text_is_readable_on_every_bundled_scheme() {
+        for (name, _, ui) in THEMES.iter() {
+            let pairs = [
+                ("fg/bg", ui.fg, ui.bg),
+                ("fg/chrome", ui.fg, ui.chrome),
+                ("fg/bar", ui.fg, ui.bar),
+                ("fg/hover", ui.fg, ui.hover),
+                ("fg/selection", ui.fg, ui.selection),
+                ("dim/chrome", ui.dim, ui.chrome),
+                ("dim/bar", ui.dim, ui.bar),
+                ("dim/hover", ui.dim, ui.hover),
+                ("accent/chrome", ui.accent, ui.chrome),
+                ("accent/selection", ui.accent, ui.selection),
+            ];
+            for (what, fg, bg) in pairs {
+                let c = contrast(fg, bg);
+                assert!(c >= 4.5, "{name} {what}: {c:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_light_schemes_get_a_light_ui_and_dark_ones_a_dark_ui() {
+        for name in ["InspiredGitHub", "Solarized (light)", "base16-ocean.light"] {
+            let ui = &THEMES[theme_index(name).unwrap()].2;
+            assert!(luminance(ui.chrome) > 0.5, "{name}");
+            assert!(luminance(ui.bar) > 0.4, "{name}");
+        }
+        for name in ["base16-ocean.dark", "Solarized (dark)", "base16-mocha.dark"] {
+            let ui = &THEMES[theme_index(name).unwrap()].2;
+            assert!(luminance(ui.chrome) < 0.1, "{name}");
+            // A shade off the editor, not the editor colour itself.
+            assert!(luminance(ui.chrome) < luminance(ui.bg), "{name}");
+        }
+    }
+
+    #[test]
     fn test_bundled_theme_names_resolve_any_case() {
         for name in [
             "base16-ocean.dark",
@@ -783,7 +1001,7 @@ mod tests {
 
     #[test]
     fn test_every_bundled_theme_has_all_editor_colours() {
-        for (name, t) in THEMES.iter() {
+        for (name, t, _) in THEMES.iter() {
             let s = &t.settings;
             let all = [
                 s.background,
