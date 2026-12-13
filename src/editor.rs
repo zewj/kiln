@@ -2744,7 +2744,8 @@ impl Render for Editor {
                 cx.listener(|this, _: &crate::commands2::ShowScopeName, _, cx| {
                     let at = this.buffer.sel.head;
                     let scope = this.highlighter.scope_at(&this.buffer, at);
-                    this.status = Some(scope.unwrap_or_else(|| "No scope".into()).into());
+                    let msg = scope.unwrap_or_else(|| "Scope: still parsing, try again".into());
+                    this.status = Some(msg.into());
                     cx.notify();
                 }),
             )

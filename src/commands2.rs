@@ -1044,8 +1044,9 @@ mod tests {
     fn swap_with_mark_exchanges_selections_and_mark() {
         let mut b = buf("abcdefgh", &[s(1, 3)]);
         b.swap_with_mark();
-        assert_eq!(b.selections(), vec![s(1, 3)], "no mark: no change");
-        b.set_mark();
+        // No mark yet: as Sublime, it is set and the selections stay.
+        assert_eq!(b.selections(), vec![s(1, 3)]);
+        assert_eq!(b.mark(), vec![s(1, 3)]);
         b.set_selection(s(6, 6));
         b.swap_with_mark();
         assert_eq!(b.selections(), vec![s(1, 3)]);
@@ -1075,6 +1076,19 @@ mod tests {
         b.set_selection(s(5, 5));
         b.type_text("z");
         assert_eq!(b.mark(), vec![s(2, 3)]);
+    }
+
+    #[test]
+    fn typing_around_a_mark_jump_is_two_undo_steps() {
+        let mut b = buf("abcdef", &[s(1, 1)]);
+        b.set_mark();
+        b.set_selection(s(4, 4));
+        b.type_text("x");
+        b.swap_with_mark();
+        b.type_text("y");
+        assert_eq!(b.text(), "aybcdxef");
+        b.undo();
+        assert_eq!(b.text(), "abcdxef");
     }
 
     #[test]

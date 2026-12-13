@@ -752,10 +752,12 @@ impl Highlighter {
     }
 
     /// Show Scope Name: the scopes of the char at `pos`, outermost first, space-separated.
-    /// Parses from the nearest known state; nothing is cached.
+    /// Parses from the nearest known state, nothing cached; None while that state is so far
+    /// back that the background parser will get there first. A line too long to highlight
+    /// gives the scopes at its start.
     pub fn scope_at(&self, buf: &Buffer, pos: usize) -> Option<String> {
         let line = buf.line_of(pos);
-        let (mut i, mut state) = self.nearest_start(line);
+        let (mut i, mut state) = self.start_for(line)?;
         while i < line {
             parse_rope_line(buf.rope(), i, &mut state, &self.styler);
             i += 1;
@@ -763,10 +765,12 @@ impl Highlighter {
         let (ps, hs) = &mut state;
         let mut stack = hs.path.clone();
         let text = buf.line_text(line);
-        let ops = ps.parse_line(&format!("{text}\n"), &SYNTAXES).ok()?;
-        let col = buf.rope().char_to_byte(pos) - buf.rope().char_to_byte(buf.line_start(line));
-        for (_, op) in ops.iter().take_while(|(at, _)| *at <= col) {
-            stack.apply(op).ok()?;
+        if text.len() <= MAX_LINE_BYTES {
+            let ops = ps.parse_line(&format!("{text}\n"), &SYNTAXES).ok()?;
+            let col = buf.rope().char_to_byte(pos) - buf.rope().char_to_byte(buf.line_start(line));
+            for (_, op) in ops.iter().take_while(|(at, _)| *at <= col) {
+                stack.apply(op).ok()?;
+            }
         }
         let names: Vec<String> = stack.as_slice().iter().map(|s| s.build_string()).collect();
         Some(names.join(" "))

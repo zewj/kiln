@@ -2751,7 +2751,11 @@ impl Buffer {
 
     /// Whether a mark point lies on `line`.
     pub fn marked_line(&self, line: usize) -> bool {
-        !self.mark.is_empty() && self.mark.iter().any(|m| self.line_of(m.head) == line)
+        if self.mark.is_empty() {
+            return false;
+        }
+        let r = self.line_start(line)..=self.line_end(line);
+        self.mark.iter().any(|m| r.contains(&m.head))
     }
 
     /// Ctrl+K Ctrl+A: extend the i-th selection over the i-th mark, as Sublime's `cover`;
@@ -2783,6 +2787,7 @@ impl Buffer {
             .collect();
         self.goals.clear();
         self.set_all(v, pi);
+        self.can_merge = false;
     }
 
     /// Ctrl+K Ctrl+W: delete from each selection to the mark.
@@ -2793,15 +2798,16 @@ impl Buffer {
         }
     }
 
-    /// Ctrl+K Ctrl+X: the selections become the mark, and the mark the selections.
+    /// Ctrl+K Ctrl+X: the selections become the mark, and the mark (if any) the selections.
     pub fn swap_with_mark(&mut self) {
-        if self.mark.is_empty() {
-            return;
-        }
         let cur = self.all();
         let old = std::mem::replace(&mut self.mark, cur);
+        if old.is_empty() {
+            return;
+        }
         self.goals.clear();
         self.set_all(old, 0);
+        self.can_merge = false;
     }
 
     /// Replace each non-empty selection's text with `f(text)`, as one undo step. If `f` fails
