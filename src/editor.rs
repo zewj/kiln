@@ -506,33 +506,76 @@ fn row_counts(
     tab: usize,
     cols: Option<usize>,
 ) -> Vec<u32> {
+    let shown = f.shown_in(lines.clone());
     let Some(cols) = cols else {
-        return lines.map(|l| u32::from(!f.is_hidden(l))).collect();
+        return shown.map(u32::from).collect();
     };
-    let n = lines.len();
-    b.rope()
-        .lines_at(lines.start)
-        .take(n)
-        .zip(lines)
-        .map(|(l, i)| {
-            if f.is_hidden(i) {
-                return 0;
-            }
-            let len = l.len_chars();
-            let l = match len > 0 && l.char(len - 1) == '\n' {
-                true => l.slice(..len - 1),
-                false => l,
-            };
-            if l.len_chars() * tab.max(1) <= cols {
-                return 1;
-            }
-            let w = match l.as_str() {
-                Some(s) => wrap_str(s, tab, cols),
-                None => wrap_str(&l.to_string(), tab, cols),
-            };
-            w.rows() as u32
-        })
+    let rope = b.rope();
+    let rows = |l: ropey::RopeSlice| {
+        let len = l.len_chars();
+        let l = match len > 0 && l.char(len - 1) == '\n' {
+            true => l.slice(..len - 1),
+            false => l,
+        };
+        if l.len_chars() * tab.max(1) <= cols {
+            return 1;
+        }
+        let w = match l.as_str() {
+            Some(s) => wrap_str(s, tab, cols),
+            None => wrap_str(&l.to_string(), tab, cols),
+        };
+        w.rows() as u32
+    };
+    // Bytes and tabs per line from one scan. A line is at most as wide as its bytes, with
+    // each tab counted `tab` wide; one no wider than a row is one row. Only wider ones need
+    // their chars.
+    let lens = line_bytes(rope, lines.clone());
+    if lens.len() == lines.len() {
+        return (lens.into_iter().zip(lines).zip(shown))
+            .map(|(((len, tabs), i), shown)| match shown {
+                false => 0,
+                true if len + tabs * tab.saturating_sub(1) <= cols => 1,
+                true => rows(rope.line(i)),
+            })
+            .collect();
+    }
+    // Other line breaks than '\n' (which ropey also counts) are in there: walk the lines.
+    (rope.lines_at(lines.start).take(lines.len()).zip(shown))
+        .map(|(l, shown)| if shown { rows(l) } else { 0 })
         .collect()
+}
+
+/// Byte length (without the '\n') and tabs of each line in `lines`, split at '\n' only: as
+/// many as `lines` holds unless other line breaks are in there.
+fn line_bytes(rope: &ropey::Rope, lines: Range<usize>) -> Vec<(usize, usize)> {
+    let last = lines.end >= rope.len_lines();
+    let end = match last {
+        true => rope.len_bytes(),
+        false => rope.line_to_byte(lines.end),
+    };
+    let mut lens = Vec::with_capacity(lines.len());
+    let mut cur = (0, 0);
+    for chunk in rope
+        .byte_slice(rope.line_to_byte(lines.start)..end)
+        .chunks()
+    {
+        let any = chunk.contains('\t');
+        let tabs = |s: &str| match any {
+            true => s.bytes().filter(|&b| b == b'\t').count(),
+            false => 0,
+        };
+        let mut rest = chunk;
+        while let Some(p) = rest.find('\n') {
+            lens.push((cur.0 + p, cur.1 + tabs(&rest[..p])));
+            cur = (0, 0);
+            rest = &rest[p + 1..];
+        }
+        cur = (cur.0 + rest.len(), cur.1 + tabs(rest));
+    }
+    if last {
+        lens.push(cur);
+    }
+    lens
 }
 
 impl WrapView {
@@ -3159,6 +3202,50 @@ impl FrameSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_counts_match_counting_each_line() {
+        // The per-line count `row_counts` used to do for every line.
+        let each =
+            |b: &Buffer, f: &FoldSet, lines: Range<usize>, tab: usize, cols: Option<usize>| {
+                (b.rope().lines_at(lines.start).take(lines.len()).zip(lines))
+                    .map(|(l, i)| {
+                        if f.is_hidden(i) {
+                            return 0;
+                        }
+                        let Some(cols) = cols else { return 1 };
+                        let len = l.len_chars();
+                        let l = match len > 0 && l.char(len - 1) == '\n' {
+                            true => l.slice(..len - 1),
+                            false => l,
+                        };
+                        wrap_str(&l.to_string(), tab, cols).rows() as u32
+                    })
+                    .collect::<Vec<u32>>()
+            };
+        let long = "word ".repeat(40);
+        let wide = "\u{e9}\u{1f600}".repeat(30);
+        for text in [
+            format!("a\n{long}\n\tx\t{long}\n{wide}\n\n{{\n  {long}\n}}\nend\n"),
+            format!("a\r\n{long}\u{2028}b\rc\n{long}"),
+            format!("{long}\n").repeat(3000),
+        ] {
+            let b = Buffer::from_str(&text);
+            let n = b.len_lines();
+            let mut f = folds(&b, &[(2, 4), (6, 7)]);
+            for fs in [FoldSet::default(), std::mem::take(&mut f)] {
+                for cols in [None, Some(10), Some(37), Some(500)] {
+                    for r in [0..n, 1..n.min(4), n - 1..n, 0..n.min(1024), n.min(1024)..n] {
+                        assert_eq!(
+                            row_counts(&b, &fs, r.clone(), 4, cols),
+                            each(&b, &fs, r.clone(), 4, cols),
+                            "{r:?} {cols:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn long_line_shortcuts_match_walking_the_line() {
