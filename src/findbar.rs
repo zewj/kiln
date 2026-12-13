@@ -1,12 +1,12 @@
 //! Sublime-style find/replace panel. Owns only its text fields and toggles; the owner
 //! listens for `FindEvent`s and runs `search.rs` against the active buffer.
 
-use crate::editor::{ACCENT, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG};
+use crate::editor::ui;
 use crate::search::Query;
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
     MouseButton, Pixels, Point, SharedString, UTF16Selection, Window, actions, canvas, div,
-    prelude::*, px, rgb,
+    prelude::*, px,
 };
 use std::ops::Range;
 
@@ -292,11 +292,11 @@ impl FindBar {
         .absolute()
         .size_full();
         let shown = if text.is_empty() && !focused {
-            div().text_color(rgb(GUTTER_FG)).child(placeholder)
+            div().text_color(ui(|u| u.dim)).child(placeholder)
         } else if selected {
             div()
                 .flex()
-                .child(div().bg(rgb(SELECTION)).child(text.to_string()))
+                .child(div().bg(ui(|u| u.selection)).child(text.to_string()))
         } else {
             // shortcut: caret is always at the end; add caret movement when the field needs editing.
             div().child(format!("{text}{}", if focused { "|" } else { "" }))
@@ -311,7 +311,11 @@ impl FindBar {
             .whitespace_nowrap()
             .px_2()
             .border_1()
-            .border_color(rgb(if focused { ACCENT } else { GUTTER_FG }))
+            .border_color(if focused {
+                ui(|u| u.accent)
+            } else {
+                ui(|u| u.border)
+            })
             .child(shown)
             .child(input)
     }
@@ -328,8 +332,8 @@ fn button(
         .id(id)
         .px_2()
         .border_1()
-        .border_color(rgb(GUTTER_FG))
-        .when(on, |d| d.bg(rgb(SELECTION)))
+        .border_color(ui(|u| u.border))
+        .when(on, |d| d.bg(ui(|u| u.selection)))
         // Keep focus in the field instead of a focus-tracking ancestor.
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
@@ -464,9 +468,9 @@ impl Render for FindBar {
                     .whitespace_nowrap()
                     .flex()
                     .gap_2()
-                    .text_color(rgb(GUTTER_FG))
+                    .text_color(ui(|u| u.dim))
                     .when(self.wrapped, |d| {
-                        d.child(div().text_color(rgb(ACCENT)).child("Wrapped"))
+                        d.child(div().text_color(ui(|u| u.accent)).child("Wrapped"))
                     })
                     .child(self.status.clone()),
             )
@@ -568,13 +572,13 @@ impl Render for FindBar {
             .flex_col()
             .gap_1()
             .p_1()
-            .bg(rgb(STATUS_BG))
+            .bg(ui(|u| u.chrome))
             .border_t_1()
-            .border_color(rgb(GUTTER_FG))
+            .border_color(ui(|u| u.border))
             .font_family("Consolas")
             .text_size(px(14.))
             // The bar keeps the fixed dark status colours, so its text can't follow a light theme.
-            .text_color(rgb(TEXT_FG))
+            .text_color(ui(|u| u.fg))
             .child(find_row)
             .children(replace_row)
     }

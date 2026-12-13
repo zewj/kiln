@@ -546,10 +546,10 @@ pub fn finished(elapsed: Duration, code: Option<i32>) -> String {
 
 // ---- the output panel ----
 
-use crate::editor::{ACCENT, BG, GUTTER_FG, SELECTION, TEXT_FG, themed};
+use crate::editor::{BG, TEXT_FG, themed, ui};
 use gpui::{
     Context, EventEmitter, IntoElement, MouseButton, ParentElement, Render, ScrollStrategy, Styled,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px, rgb, uniform_list,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 actions!(
@@ -723,7 +723,7 @@ impl Render for BuildPanel {
             .w_full()
             .py_1()
             .border_t_1()
-            .border_color(rgb(GUTTER_FG))
+            .border_color(ui(|u| u.border))
             .bg(themed(|s| s.background, BG))
             .text_color(themed(|s| s.foreground, TEXT_FG))
             .font_family(font)
@@ -744,11 +744,9 @@ impl Render for BuildPanel {
                                         .px_2()
                                         .whitespace_nowrap()
                                         .overflow_hidden()
-                                        .when(current == Some(i), |d| {
-                                            d.bg(themed(|s| s.selection, SELECTION))
-                                        })
+                                        .when(current == Some(i), |d| d.bg(ui(|u| u.selection)))
                                         .when(err, |d| {
-                                            d.text_color(rgb(ACCENT))
+                                            d.text_color(ui(|u| u.accent))
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,

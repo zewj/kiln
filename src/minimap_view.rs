@@ -4,7 +4,7 @@ use crate::minimap::{MINI_CHAR_W, MINI_LH};
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Style, Window,
-    fill, hsla, point, prelude::*, px, relative, size,
+    fill, point, prelude::*, px, relative, size,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -106,7 +106,7 @@ impl Element for MinimapView {
                 bounds.origin + point(px(0.), px(self.thumb.0)),
                 size(bounds.size.width, px(self.thumb.1)),
             ),
-            hsla(0., 0., 1., alpha),
+            crate::editor::ui(|u| u.fg).opacity(alpha),
         ));
         MinimapPrepaint { hitbox, quads }
     }

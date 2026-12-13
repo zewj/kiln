@@ -1,18 +1,11 @@
 //! Stateless tab strip: one row of tabs with close buttons and dirty dots.
 
+use crate::editor::ui;
 use gpui::{
     App, Context, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div,
-    prelude::*, px, rgb,
+    prelude::*, px,
 };
 use std::rc::Rc;
-
-const ACTIVE_BG: u32 = 0x1e1f22; // editor BG
-const INACTIVE_BG: u32 = 0x18191c; // STATUS_BG
-const HOVER_BG: u32 = 0x2a2c31;
-const BAR_BG: u32 = 0x141517;
-const ACTIVE_FG: u32 = 0xc8ccd4;
-const INACTIVE_FG: u32 = 0x6b6f76;
-const CLOSE_HOVER_BG: u32 = 0x3a3d43;
 
 pub struct TabInfo {
     pub title: SharedString,
@@ -34,10 +27,10 @@ impl Render for Tip {
         div()
             .px(px(6.))
             .py(px(2.))
-            .bg(rgb(INACTIVE_BG))
+            .bg(ui(|u| u.chrome))
             .border_1()
-            .border_color(rgb(CLOSE_HOVER_BG))
-            .text_color(rgb(ACTIVE_FG))
+            .border_color(ui(|u| u.border))
+            .text_color(ui(|u| u.fg))
             .text_sm()
             .child(self.0.clone())
     }
@@ -68,9 +61,9 @@ pub fn tab_bar(
         .flex_none()
         .w_full()
         .h(px(30.))
-        .bg(rgb(BAR_BG))
+        .bg(ui(|u| u.bar))
         .overflow_x_scroll()
-        .drag_over::<DraggedTab>(|s, _, _, _| s.bg(rgb(HOVER_BG)))
+        .drag_over::<DraggedTab>(|s, _, _, _| s.bg(ui(|u| u.hover)))
         .on_drop(move |d: &DraggedTab, w, cx| drop_end((d.pane, d.index), None, w, cx))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let is_active = active == Some(i);
@@ -93,7 +86,7 @@ pub fn tab_bar(
                     .flex_none()
                     .size(px(16.))
                     .rounded(px(3.))
-                    .hover(|s| s.bg(rgb(CLOSE_HOVER_BG)))
+                    .hover(|s| s.bg(ui(|u| u.border)))
                     // Keep the press from reaching the tab's select handler.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
@@ -134,10 +127,18 @@ pub fn tab_bar(
                 .pr(px(6.))
                 .whitespace_nowrap()
                 .border_r_1()
-                .border_color(rgb(BAR_BG))
-                .bg(rgb(if is_active { ACTIVE_BG } else { INACTIVE_BG }))
-                .text_color(rgb(if is_active { ACTIVE_FG } else { INACTIVE_FG }))
-                .when(!is_active, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+                .border_color(ui(|u| u.bar))
+                .bg(if is_active {
+                    ui(|u| u.bg)
+                } else {
+                    ui(|u| u.chrome)
+                })
+                .text_color(if is_active {
+                    ui(|u| u.fg)
+                } else {
+                    ui(|u| u.dim)
+                })
+                .when(!is_active, |d| d.hover(|s| s.bg(ui(|u| u.hover))))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_select(i, window, cx)
                 })
@@ -150,7 +151,7 @@ pub fn tab_bar(
                     on_menu(i, e.position, window, cx)
                 })
                 .on_drag(dragged, |d, _, _, cx| cx.new(|_| Tip(d.title.clone())))
-                .drag_over::<DraggedTab>(|s, _, _, _| s.bg(rgb(CLOSE_HOVER_BG)))
+                .drag_over::<DraggedTab>(|s, _, _, _| s.bg(ui(|u| u.border)))
                 .on_drop(move |d: &DraggedTab, w, cx| on_drop((d.pane, d.index), Some(i), w, cx))
                 .when_some(tab.tooltip.clone(), |d, tip| {
                     d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())

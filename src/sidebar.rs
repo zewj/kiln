@@ -1,15 +1,14 @@
 //! File tree side panel.
 
-use crate::highlight::THEME;
+use crate::editor::ui;
 use crate::project::{Excludes, Roots};
 use crate::tree::FileTree;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding, MouseButton,
-    MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
-    actions, div, prelude::*, px, rgb, uniform_list,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent,
+    Pixels, Point, ScrollStrategy, SharedString, UniformListScrollHandle, Window, actions, div,
+    prelude::*, px, uniform_list,
 };
 use std::path::{Path, PathBuf};
-use syntect::highlighting::{Color as SynColor, ThemeSettings};
 
 actions!(sidebar, [SelectNext, SelectPrev, Confirm, Expand, Collapse]);
 
@@ -49,22 +48,6 @@ pub struct Sidebar {
 pub const WIDTH: f32 = 240.;
 const ROW_H: f32 = 22.;
 const INDENT: f32 = 12.;
-
-/// A colour from the syntax theme, or `fallback` if the theme leaves it out (as in editor.rs).
-fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
-    pick(&THEME.settings).map_or_else(
-        || rgb(fallback).into(),
-        |c| {
-            gpui::Rgba {
-                r: c.r as f32 / 255.,
-                g: c.g as f32 / 255.,
-                b: c.b as f32 / 255.,
-                a: c.a as f32 / 255.,
-            }
-            .into()
-        },
-    )
-}
 
 /// The folder's name, or the whole path for a drive root.
 fn title(root: &Path) -> SharedString {
@@ -193,12 +176,11 @@ impl Focusable for Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bg = themed(|s| s.background, 0x1e1f22);
-        bg.l *= 0.8;
-        let fg = themed(|s| s.foreground, 0xd4d4d4);
-        let dim = themed(|s| s.gutter_foreground, 0x6b6f76);
-        let selection = themed(|s| s.selection, 0x264f78);
-        let hover = themed(|s| s.line_highlight, 0x26282d);
+        let bg = ui(|u| u.chrome);
+        let fg = ui(|u| u.fg);
+        let dim = ui(|u| u.dim);
+        let selection = ui(|u| u.selection);
+        let hover = ui(|u| u.hover);
 
         div()
             .key_context("Sidebar")

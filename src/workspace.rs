@@ -2,9 +2,7 @@
 
 use crate::buffer::{Buffer, SavedSelections, Selection};
 use crate::build::{BuildEvent, BuildPanel, BuildSystem};
-use crate::editor::{
-    ACCENT, BG, Editor, GUTTER_FG, SELECTION, STATUS_BG, TEXT_FG, ViewState, themed,
-};
+use crate::editor::{BG, Editor, TEXT_FG, ViewState, themed, ui};
 use crate::encoding::Encoding;
 use crate::files;
 use crate::findbar::{FindBar, FindEvent};
@@ -184,6 +182,8 @@ fn command_label(name: &str) -> String {
     match name {
         "workspace::CloseTabsToTheRight" => "Close Tabs to the Right".into(),
         "workspace::RevealInSideBar" => "Reveal in Side Bar".into(),
+        "settings::SelectColorScheme" => "UI: Select Color Scheme".into(),
+        "settings::SelectFont" => "UI: Select Font".into(),
         "workspace::SideBarCollapseAll" => "Side Bar: Collapse All".into(),
         "build::BuildWith" => "Build With...".into(),
         "workspace::GotoSymbolInProject" => "Goto Symbol in Project".into(),
@@ -380,6 +380,9 @@ enum PickerKind {
     Menu(Target, Point<Pixels>, Vec<MenuItem>),
     /// The name for a New File / New Folder / Rename of a sidebar row, typed at the bottom.
     Name(NameOp, Target),
+    /// UI: Select Color Scheme / Select Font: values of these settings keys, previewed live;
+    /// the value from before, put back on cancel.
+    Setting(&'static [&'static str], String),
 }
 
 struct Palette {
@@ -1534,7 +1537,7 @@ impl Workspace {
                     .top(gpui::relative(y))
                     .w(gpui::relative(w))
                     .h(gpui::relative(h))
-                    .bg(rgb(STATUS_BG))
+                    .bg(ui(|u| u.chrome))
                     .when(c0 > 0, |d| d.pl(half))
                     .when(c1 < last_col, |d| d.pr(half))
                     .when(r0 > 0, |d| d.pt(half))
@@ -1640,7 +1643,7 @@ impl Workspace {
         let rows = entries.map(|(label, action)| {
             div()
                 .px_2()
-                .hover(|s| s.bg(themed(|s| s.selection, SELECTION)))
+                .hover(|s| s.bg(ui(|u| u.selection)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -1655,12 +1658,12 @@ impl Workspace {
             .occlude()
             .min_w(px(200.))
             .py_1()
-            .bg(rgb(STATUS_BG))
+            .bg(ui(|u| u.chrome))
             .border_1()
-            .border_color(rgb(GUTTER_FG))
+            .border_color(ui(|u| u.border))
             .rounded_md()
             .shadow_lg()
-            .text_color(rgb(TEXT_FG))
+            .text_color(ui(|u| u.fg))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.tab_menu = None;
                 cx.notify();
@@ -2258,6 +2261,9 @@ impl Workspace {
 
     /// Cancel what the picker previewed: the editor's view, and a previewed file's tab.
     fn restore_origin(&mut self, cx: &mut Context<Self>) {
+        if let Some(PickerKind::Setting(keys, before)) = self.palette.as_ref().map(|p| &p.kind) {
+            crate::settings::preview(keys, before, cx);
+        }
         self.restore_view(cx);
         self.cancel_transient(cx);
     }
@@ -2272,6 +2278,9 @@ impl Workspace {
     /// show Goto Anything's highlighted file.
     fn preview(&mut self, cx: &mut Context<Self>) {
         let Some(p) = &self.palette else { return };
+        if let (PickerKind::Setting(keys, _), Some(i)) = (&p.kind, p.picker.confirm()) {
+            return crate::settings::preview(keys, p.picker.item(i), cx);
+        }
         if let PickerKind::Files(roots) = &p.kind {
             // Nothing typed or picked yet: keep showing the tab from before.
             if p.picker.query().is_empty() && p.picker.selected() == 0 {
@@ -2349,6 +2358,69 @@ impl Workspace {
             head: String::new(),
         };
         self.show_palette(palette, window, cx);
+    }
+
+    /// UI: Select Color Scheme / Select Font: pick a value of `keys` from `values`, starting on
+    /// the current one.
+    fn select_setting(
+        &mut self,
+        keys: &'static [&'static str],
+        values: Vec<String>,
+        current: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut picker = Picker::new(values);
+        let at = picker
+            .matches()
+            .iter()
+            .position(|(i, _)| picker.item(*i).eq_ignore_ascii_case(&current));
+        picker.select(at.unwrap_or(0));
+        let kind = PickerKind::Setting(keys, current);
+        let palette = Palette {
+            picker,
+            kind,
+            origin: None,
+            anything: false,
+            head: String::new(),
+        };
+        self.show_palette(palette, window, cx);
+    }
+
+    fn select_color_scheme(
+        &mut self,
+        _: &crate::settings::SelectColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names = crate::highlight::theme_names()
+            .into_iter()
+            .map(String::from);
+        let current = crate::highlight::theme_name().to_string();
+        let keys = crate::settings::THEME_KEYS;
+        self.select_setting(keys, names.collect(), current, window, cx);
+    }
+
+    /// The installed monospace fonts are listed off the UI thread; the picker opens after.
+    fn select_font(
+        &mut self,
+        _: &crate::settings::SelectFont,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ts = cx.text_system().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let fonts = cx
+                .background_spawn(async move { crate::settings::monospace_fonts(&ts) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let current = crate::settings::get(cx).font_family.clone();
+                let keys = crate::settings::FONT_KEYS;
+                this.select_setting(keys, fonts, current, window, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// File: Open Recent (Folder): a picker of the recorded files or folders that still exist.
@@ -2608,7 +2680,7 @@ impl Workspace {
         // Goto Line lists nothing: it jumps whenever the query names a line.
         let jumped = match &p.kind {
             PickerKind::Line(total) => parse_goto(p.picker.query(), *total).is_some(),
-            PickerKind::Commands(_) => false,
+            PickerKind::Commands(_) | PickerKind::Setting(..) => false,
             _ => p.picker.confirm().is_some(),
         };
         if jumped {
@@ -2625,7 +2697,12 @@ impl Workspace {
             };
             self.jumps.push(from);
         }
-        let Some(i) = p.picker.confirm() else { return };
+        let Some(i) = p.picker.confirm() else {
+            if let PickerKind::Setting(keys, before) = &p.kind {
+                crate::settings::preview(keys, before, cx);
+            }
+            return;
+        };
         match p.kind {
             PickerKind::Files(roots) => self.open_path(roots.resolve(p.picker.item(i)), window, cx),
             // Deferred, and sent to the editor that close_palette just focused.
@@ -2638,6 +2715,11 @@ impl Workspace {
             }
             PickerKind::ProjectSymbols(entries) => self.open_entry(&entries[i], window, cx),
             PickerKind::Menu(..) | PickerKind::Name(..) => {} // handled above
+            PickerKind::Setting(keys, _) => {
+                if let Err(e) = crate::settings::write_value(keys, p.picker.item(i), cx) {
+                    self.set_status(e, cx);
+                }
+            }
         }
     }
 
@@ -2650,7 +2732,7 @@ impl Workspace {
         let sel = p.picker.selected();
         let start = sel.saturating_sub(ROWS - 1);
         let hit = HighlightStyle {
-            color: Some(rgb(ACCENT).into()),
+            color: Some(ui(|u| u.accent)),
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
@@ -2682,7 +2764,7 @@ impl Workspace {
                     .flex()
                     .justify_between()
                     .px_2()
-                    .when(n == sel, |d| d.bg(themed(|s| s.selection, SELECTION)))
+                    .when(n == sel, |d| d.bg(ui(|u| u.selection)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -2693,7 +2775,7 @@ impl Workspace {
                         }),
                     )
                     .child(StyledText::new(text).with_highlights(marks))
-                    .child(div().text_color(rgb(GUTTER_FG)).child(key))
+                    .child(div().text_color(ui(|u| u.dim)).child(key))
             })
             .collect::<Vec<_>>();
         let query = format!("{}{}", p.prefix(), p.picker.query());
@@ -2712,6 +2794,8 @@ impl Workspace {
             PickerKind::Build(..) => "Build with",
             PickerKind::ProjectSymbols(_) => "Go to symbol in project",
             PickerKind::Menu(..) | PickerKind::Name(..) => "",
+            PickerKind::Setting(keys, _) if keys == crate::settings::THEME_KEYS => "Color scheme",
+            PickerKind::Setting(..) => "Font",
         };
         let capped = matches!(p.kind, PickerKind::FindInFiles(_, true));
         let empty = match &p.kind {
@@ -2741,11 +2825,11 @@ impl Workspace {
                                 .mb_1()
                                 .bg(themed(|s| s.background, BG))
                                 .flex()
-                                .when(query.is_empty(), |d| d.text_color(rgb(GUTTER_FG)))
+                                .when(query.is_empty(), |d| d.text_color(ui(|u| u.dim)))
                                 .child(if query.is_empty() {
                                     div().child(prompt.to_string())
                                 } else if p.picker.replace {
-                                    div().bg(rgb(SELECTION)).child(query.clone())
+                                    div().bg(ui(|u| u.selection)).child(query.clone())
                                 } else {
                                     div().child(format!("{query}\u{2502}"))
                                 })
@@ -2753,11 +2837,11 @@ impl Workspace {
                         )
                         .children(rows)
                         .when(p.picker.matches().is_empty(), |d| {
-                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child(empty))
+                            d.child(div().px_2().text_color(ui(|u| u.dim)).child(empty))
                         })
                         .when(capped, |d| {
                             let note = format!("{}+ matches", findinfiles::MAX_HITS);
-                            d.child(div().px_2().text_color(rgb(GUTTER_FG)).child(note))
+                            d.child(div().px_2().text_color(ui(|u| u.dim)).child(note))
                         }),
                 ),
         )
@@ -2806,9 +2890,9 @@ impl Workspace {
                 })
             }))
             .p_1()
-            .bg(rgb(STATUS_BG))
+            .bg(ui(|u| u.chrome))
             .border_1()
-            .border_color(rgb(GUTTER_FG))
+            .border_color(ui(|u| u.border))
             .rounded_md()
             .shadow_lg()
             .occlude()
@@ -2902,6 +2986,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::reveal_in_sidebar))
             .on_action(cx.listener(Self::set_syntax))
+            .on_action(cx.listener(Self::select_color_scheme))
+            .on_action(cx.listener(Self::select_font))
             .on_action(cx.listener(Self::file_format))
             .on_action(cx.listener(Self::build))
             .on_action(cx.listener(Self::build_with))
@@ -3865,7 +3951,7 @@ impl Workspace {
                 let rows = p.picker.matches().iter().enumerate().map(|(n, (i, _))| {
                     div()
                         .px_2()
-                        .when(n == sel, |d| d.bg(themed(|s| s.selection, SELECTION)))
+                        .when(n == sel, |d| d.bg(ui(|u| u.selection)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -3901,7 +3987,7 @@ impl Workspace {
                     .then(|| op.target(t, name).err())
                     .flatten();
                 let field = if p.picker.replace {
-                    div().bg(rgb(SELECTION)).child(name.to_string())
+                    div().bg(ui(|u| u.selection)).child(name.to_string())
                 } else {
                     div().child(format!("{name}\u{2502}"))
                 };
@@ -3911,7 +3997,7 @@ impl Workspace {
                     .rounded_none()
                     .flex()
                     .gap_2()
-                    .child(div().text_color(rgb(GUTTER_FG)).child(op.prompt()))
+                    .child(div().text_color(ui(|u| u.dim)).child(op.prompt()))
                     .child(
                         div()
                             .relative()

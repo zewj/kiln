@@ -259,7 +259,6 @@ pub(crate) const TEXT_FG: u32 = 0xd4d4d4;
 pub(crate) const SELECTION: u32 = 0x264f78;
 const CURRENT_LINE: u32 = 0x26282d;
 const CARET: u32 = 0xaeafad;
-pub(crate) const STATUS_BG: u32 = 0x18191c;
 pub(crate) const ACCENT: u32 = 0xe5c07b;
 /// Lines longer than this many chars shape only the columns in view.
 const WINDOW_FROM: usize = 1000;
@@ -297,6 +296,11 @@ fn to_hsla(c: SynColor) -> Hsla {
 /// A colour from the syntax theme, or `fallback` if the theme leaves it out.
 pub(crate) fn themed(pick: fn(&ThemeSettings) -> Option<SynColor>, fallback: u32) -> Hsla {
     pick(&THEME.settings).map_or_else(|| rgb(fallback).into(), to_hsla)
+}
+
+/// A window colour derived from the colour scheme: sidebar, tabs, status bar, panels, pickers.
+pub(crate) fn ui(pick: fn(&crate::highlight::Ui) -> SynColor) -> Hsla {
+    to_hsla(pick(crate::highlight::ui()))
 }
 
 /// Text runs for one line from its highlight spans; plain text if they don't add up.
@@ -2523,10 +2527,10 @@ impl Render for Editor {
                 .justify_between()
                 .px_3()
                 .h(px(24.))
-                .bg(rgb(STATUS_BG))
+                .bg(ui(|u| u.chrome))
                 .text_size(px(12.))
                 .line_height(px(24.))
-                .text_color(rgb(GUTTER_FG))
+                .text_color(ui(|u| u.dim))
                 .child(status_left)
                 .child(status_right),
         )
@@ -2786,9 +2790,9 @@ fn text_popup(
     out.popup.push(gpui::quad(
         Bounds::new(point(x, y), size(w, h)),
         px(3.),
-        rgb(STATUS_BG),
+        ui(|u| u.chrome),
         px(1.),
-        rgb(GUTTER_FG),
+        ui(|u| u.border),
         gpui::BorderStyle::Solid,
     ));
     if let Some(sel) = selected {
@@ -3003,6 +3007,7 @@ impl Element for TextArea {
 
         let ed = self.editor.read(cx);
         let block = crate::settings::get(cx).vintage && ed.vintage.block_caret();
+        let highlight_line = crate::settings::get(cx).highlight_line;
         let b = &ed.buffer;
         let total = b.len_lines();
         let first = rows.first().map_or(0, |r| r.0);
@@ -3136,7 +3141,7 @@ impl Element for TextArea {
                 None,
             );
 
-            if line == cur_line && single_caret {
+            if line == cur_line && single_caret && highlight_line {
                 out.bg.push(fill(
                     Bounds::new(point(bounds.left(), y), size(bounds.size.width, lh)),
                     themed(|s| s.line_highlight, CURRENT_LINE),

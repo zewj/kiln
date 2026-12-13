@@ -18,6 +18,8 @@ pub const KEYMAP_FILE: &str = "keymap.json";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Sublime's name for it, `font_face`, works too.
+    #[serde(alias = "font_face")]
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
@@ -26,6 +28,8 @@ pub struct Settings {
     /// Use a file's own tabs or space width when it has indented lines.
     pub detect_indentation: bool,
     pub theme: String,
+    /// Shade the caret's line.
+    pub highlight_line: bool,
     pub minimap: bool,
     pub sidebar: bool,
     pub word_wrap: bool,
@@ -114,6 +118,7 @@ impl Default for Settings {
             translate_tabs_to_spaces: true,
             detect_indentation: true,
             theme: crate::highlight::DEFAULT_THEME.into(),
+            highlight_line: true,
             minimap: true,
             sidebar: true,
             word_wrap: false,
@@ -224,7 +229,23 @@ pub fn save_edits(text: &str, trim: bool, final_newline: bool) -> Vec<(Range<usi
     edits
 }
 
-actions!(settings, [ZoomIn, ZoomOut, ZoomReset]);
+actions!(
+    settings,
+    [ZoomIn, ZoomOut, ZoomReset, SelectColorScheme, SelectFont]
+);
+
+/// The installed font families whose 'i' is as wide as their 'W', sorted.
+pub fn monospace_fonts(ts: &gpui::TextSystem) -> Vec<String> {
+    let mut names = ts.all_font_names();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names.retain(|n| {
+        let id = ts.resolve_font(&gpui::font(n.clone()));
+        let w = |c| ts.advance(id, gpui::px(16.), c).ok().map(|s| s.width);
+        w('i').is_some() && w('i') == w('W')
+    });
+    names
+}
 
 /// Zoom keys. Windows may report ctrl-+ as `ctrl-+`, `ctrl-=`, `ctrl-shift-=` or `ctrl-shift-+`.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -286,8 +307,11 @@ pub const DEFAULT_SETTINGS: &str = r#"// kiln settings. Saving this file applies
     // Whether the sidebar is shown when a window opens.
     "sidebar": true,
     // base16-ocean.dark, base16-eighties.dark, base16-mocha.dark, base16-ocean.light,
-    // InspiredGitHub, Solarized (dark) or Solarized (light).
+    // InspiredGitHub, Solarized (dark), Solarized (light), or the name of a .tmTheme file in
+    // the Themes folder next to this file. "UI: Select Color Scheme" previews them.
     "theme": "base16-ocean.dark",
+    // Shade the line the caret is on.
+    "highlight_line": true,
     // Tab width, and how many spaces the Tab key inserts.
     "tab_size": 4,
     // false: the Tab key inserts a tab character.
@@ -483,6 +507,157 @@ pub fn strip_jsonc(src: &str) -> String {
         }
     }
     out
+}
+
+/// The significant tokens of JSON-with-comments `text` as (start, end, first byte): each
+/// punctuation mark, string and bare literal. Comments and whitespace are skipped.
+fn json_tokens(text: &str) -> Vec<(usize, usize, u8)> {
+    let b = text.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = text[i..].find('\n').map_or(b.len(), |e| i + e);
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map_or(b.len(), |e| i + e + 4);
+                continue;
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => i += 1,
+            _ => {
+                i += 1;
+                while i < b.len() && !b" \t\r\n{}[]:,\"/".contains(&b[i]) {
+                    i += 1;
+                }
+            }
+        }
+        out.push((start, i, b[start]));
+    }
+    out
+}
+
+/// settings.json `text` with the top-level value of whichever of `keys` it has set to `value`,
+/// or `keys[0]` added before the closing brace. Comments, layout and line endings are kept.
+/// `text` should parse (blank is fine): anything else is replaced by a new object.
+pub fn set_key(text: &str, keys: &[&str], value: &serde_json::Value) -> String {
+    let t = json_tokens(text);
+    let v = value.to_string();
+    let mut depth = 0;
+    let mut close = None;
+    for (n, &(s, e, c)) in t.iter().enumerate() {
+        match c {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(n);
+                    break;
+                }
+            }
+            b'"' if depth == 1 && t.get(n + 1).is_some_and(|x| x.2 == b':') => {
+                let key: Option<String> = serde_json::from_str(&text[s..e]).ok();
+                if !key.is_some_and(|k| keys.contains(&k.as_str())) {
+                    continue;
+                }
+                let Some(&(vs, mut ve, vc)) = t.get(n + 2) else {
+                    break;
+                };
+                match vc {
+                    b'}' | b']' | b',' | b':' => ve = vs, // no value: insert one
+                    b'{' | b'[' => {
+                        let mut d = 0;
+                        for &(_, e, c) in &t[n + 2..] {
+                            match c {
+                                b'{' | b'[' => d += 1,
+                                b'}' | b']' => d -= 1,
+                                _ => {}
+                            }
+                            if d == 0 {
+                                ve = e;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return format!("{}{v}{}", &text[..vs], &text[ve..]);
+            }
+            _ => {}
+        }
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let member = format!("    {}: {v}", serde_json::Value::from(keys[0]));
+    match close.filter(|&c| c > 0 && t[0].2 == b'{') {
+        Some(c) => {
+            let (prev, end) = (t[c - 1], t[c].0);
+            let comma = if matches!(prev.2, b',' | b'{') {
+                ""
+            } else {
+                ","
+            };
+            let gap = text[prev.1..end].trim_end();
+            format!(
+                "{}{comma}{gap}{nl}{member}{nl}{}",
+                &text[..prev.1],
+                &text[end..]
+            )
+        }
+        None => format!("{{{nl}{member}{nl}}}{nl}"),
+    }
+}
+
+/// The setting a picker sets: the colour scheme, and the font under either of its names.
+pub const THEME_KEYS: &[&str] = &["theme"];
+pub const FONT_KEYS: &[&str] = &["font_family", "font_face"];
+
+/// Show `value` for `keys` (`THEME_KEYS` or `FONT_KEYS`) at once, in memory only: a picker's
+/// preview, or putting back what was there before it.
+pub fn preview(keys: &[&str], value: &str, cx: &mut App) {
+    if keys == THEME_KEYS {
+        crate::highlight::set_theme(value);
+    }
+    if cx.has_global::<Config>() {
+        let s = &mut cx.global_mut::<Config>().settings;
+        if keys == THEME_KEYS {
+            s.theme = value.into();
+        } else {
+            s.font_family = value.into();
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Write `value` for `keys` into settings.json, changing nothing else in it, and reload.
+/// Returns why not, or the problems the reload found.
+pub fn write_value(keys: &[&str], value: &str, cx: &mut App) -> Result<(), String> {
+    let dir = cx
+        .try_global::<Config>()
+        .and_then(|c| c.dir.clone())
+        .ok_or("no config folder")?;
+    let err = |e: std::io::Error| format!("{SETTINGS_FILE}: {e}");
+    let path = ensure_file(&dir, SETTINGS_FILE).map_err(err)?;
+    let text = std::fs::read_to_string(&path).map_err(err)?;
+    let stripped = strip_jsonc(&text);
+    if !stripped.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&stripped).is_err()
+    {
+        return Err(format!("{SETTINGS_FILE} has errors: fix it first"));
+    }
+    std::fs::write(&path, set_key(&text, keys, &value.into())).map_err(err)?;
+    reload(Some(dir), cx).map_or(Ok(()), Err)
 }
 
 /// One keymap entry, with keys already in gpui form.
@@ -1097,6 +1272,83 @@ mod tests {
         )
         .unwrap();
         assert!(s.trim_trailing_white_space_on_save && s.ensure_newline_at_eof_on_save);
+    }
+
+    #[test]
+    fn set_key_replaces_only_the_top_level_value() {
+        let text = "// kiln\n{\n    // \"theme\": \"commented\",\n    \"lsp\": { \"theme\": { \"enabled\": false } },\n    \"theme\": \"base16-ocean.dark\", // mine\n    \"font_size\": 15,\n}\n";
+        let v = serde_json::json!("Solarized (light)");
+        let out = set_key(text, &["theme"], &v);
+        assert_eq!(
+            out,
+            text.replace("\"base16-ocean.dark\"", "\"Solarized (light)\"")
+        );
+        assert_eq!(parse_settings(&out).unwrap().theme, "Solarized (light)");
+        // Values of any shape are replaced whole.
+        let t = "{\"theme\": {\"a\": [1, \"}\"]}, \"x\": 1}";
+        assert_eq!(
+            set_key(t, &["theme"], &v),
+            "{\"theme\": \"Solarized (light)\", \"x\": 1}"
+        );
+        let t = "{\"theme\":null}";
+        assert_eq!(
+            set_key(t, &["theme"], &v),
+            "{\"theme\":\"Solarized (light)\"}"
+        );
+    }
+
+    #[test]
+    fn set_key_inserts_a_missing_key_before_the_closing_brace() {
+        let v = serde_json::json!("Mono");
+        let k = &["font_family"][..];
+        assert_eq!(
+            set_key("{\n    \"a\": 1\n}\n", k, &v),
+            "{\n    \"a\": 1,\n    \"font_family\": \"Mono\"\n}\n"
+        );
+        assert_eq!(
+            set_key("{\n    \"a\": 1, // one\n}\n", k, &v),
+            "{\n    \"a\": 1, // one\n    \"font_family\": \"Mono\"\n}\n"
+        );
+        assert_eq!(
+            set_key("{\n    \"a\": 1 // one\n}", k, &v),
+            "{\n    \"a\": 1, // one\n    \"font_family\": \"Mono\"\n}"
+        );
+        assert_eq!(set_key("{}", k, &v), "{\n    \"font_family\": \"Mono\"\n}");
+        assert_eq!(set_key("", k, &v), "{\n    \"font_family\": \"Mono\"\n}\n");
+        assert_eq!(
+            set_key("  // c\n", k, &v),
+            "{\n    \"font_family\": \"Mono\"\n}\n"
+        );
+        // CRLF files stay CRLF.
+        assert_eq!(
+            set_key("{\r\n    \"a\": 1\r\n}\r\n", k, &v),
+            "{\r\n    \"a\": 1,\r\n    \"font_family\": \"Mono\"\r\n}\r\n"
+        );
+        for out in [set_key(DEFAULT_SETTINGS, k, &v), set_key("{}", k, &v)] {
+            assert_eq!(parse_settings(&out).unwrap().font_family, "Mono");
+        }
+    }
+
+    #[test]
+    fn set_key_rewrites_whichever_alias_the_file_uses() {
+        let v = serde_json::json!("Mono");
+        let keys = &["font_family", "font_face"][..];
+        let out = set_key("{\"font_face\": \"Consolas\"}", keys, &v);
+        assert_eq!(out, "{\"font_face\": \"Mono\"}");
+        assert_eq!(parse_settings(&out).unwrap().font_family, "Mono");
+    }
+
+    #[test]
+    fn font_face_is_font_family_and_survives_zoom() {
+        let s = parse_settings("{\"font_face\": \"Cascadia Mono\"}").unwrap();
+        assert_eq!(s.font_family, "Cascadia Mono");
+        assert_eq!(zoomed(&s, 2).font_family, "Cascadia Mono");
+        assert!(Settings::default().highlight_line);
+        assert!(
+            !parse_settings("{\"highlight_line\": false}")
+                .unwrap()
+                .highlight_line
+        );
     }
 
     #[test]
