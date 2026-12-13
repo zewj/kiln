@@ -33,6 +33,8 @@ actions!(
 
 /// Lines the log keeps.
 const KEEP: usize = 2_000;
+/// Bytes a logged line keeps.
+const LINE_BYTES: usize = 64 << 10;
 /// Panel height in lines, the input line included.
 const PANEL_LINES: f32 = 11.;
 
@@ -44,9 +46,22 @@ static LOGGED: AtomicU64 = AtomicU64::new(0);
 pub fn log(msg: impl AsRef<str>) {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     for line in msg.as_ref().lines() {
-        push(&mut log, line.to_string(), KEEP);
+        push(&mut log, capped(line), KEEP);
         LOGGED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `line`, cut to at most `LINE_BYTES` (on a char boundary, ending in "…"): the panel lays
+/// out each shown line whole.
+fn capped(line: &str) -> String {
+    if line.len() <= LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = LINE_BYTES - '…'.len_utf8();
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
 }
 
 fn push(log: &mut VecDeque<String>, line: String, keep: usize) {
@@ -338,6 +353,19 @@ impl EntityInputHandler for Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 7: a line is kept whole however long it is; the panel lays out each shown line
+    /// in full, so one huge value printed from the console (`("x"):rep(3e7)`) stalls the UI.
+    #[test]
+    fn review7_log_bounds_each_line() {
+        log(format!("review7-huge {}", "x".repeat(4 << 20)));
+        let long = lines()
+            .into_iter()
+            .filter(|l| l.starts_with("review7-huge"));
+        for l in long {
+            assert!(l.len() <= 64 << 10, "kept a {} byte line", l.len());
+        }
+    }
 
     #[test]
     fn log_ring_drops_the_oldest() {
