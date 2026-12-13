@@ -44,7 +44,7 @@ pub fn detect_indent(text: &str) -> Option<(bool, Option<usize>)> {
 
 impl Buffer {
     /// Open `path`, decoding it as `forced`, or as its bytes suggest for None.
-    pub(super) fn open_as(path: &Path, forced: Option<Encoding>) -> io::Result<Self> {
+    pub(crate) fn open_as(path: &Path, forced: Option<Encoding>) -> io::Result<Self> {
         // Stat before reading, so a write racing the read shows up as a change later.
         let disk_mtime = mtime(path);
         let bytes = fs::read(path)?;

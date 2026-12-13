@@ -2,6 +2,7 @@
 //! from a reference text. Myers O(ND) on line hashes, after trimming the common ends.
 
 use crate::buffer::Buffer;
+use crate::encoding::Encoding;
 use crate::highlight::MAX_FILE_CHARS;
 use crate::settings::MiniDiff;
 use ropey::Rope;
@@ -173,11 +174,11 @@ pub fn mark_for(hunks: &[Hunk], lines: Range<usize>) -> Option<Mark> {
     deleted.then_some(Mark::Deleted)
 }
 
-/// The hunk marked on `line`.
-pub fn hunk_at(hunks: &[Hunk], line: usize) -> Option<&Hunk> {
-    hunks[first_from(hunks, line)..]
-        .first()
-        .filter(|h| h.new.start <= line)
+/// The hunks `mark_for` marks on `lines`: one line, or a fold header and its folded lines.
+pub fn hunks_in(hunks: &[Hunk], lines: Range<usize>) -> &[Hunk] {
+    let from = first_from(hunks, lines.start);
+    let n = hunks[from..].partition_point(|h| h.new.start < lines.end);
+    &hunks[from..from + n]
 }
 
 /// The next hunk starting below `line` (or the previous one above it), wrapping around.
@@ -266,25 +267,34 @@ pub fn unified(name: &str, old: &str, new: &str) -> String {
 /// The reference text for the gutter marks and its line hashes; None when mini_diff is off.
 /// `current`: the buffer's text when it matches the file (clean), else the file is read again.
 /// Git mode reads `git show HEAD:./<name>` and falls back to that when git has no answer.
+/// `forced`: the buffer's chosen encoding, if any, for reading the file or the commit.
 pub fn load_base(
     mode: MiniDiff,
     path: Option<PathBuf>,
     current: Option<Rope>,
+    forced: Option<Encoding>,
 ) -> Option<(Rope, Vec<u64>)> {
     let git = match (mode, &path) {
         (MiniDiff::Off, _) => return None,
-        (MiniDiff::Git, Some(p)) => git_head(p),
+        (MiniDiff::Git, Some(p)) => git_head(p, forced),
         _ => None,
     };
-    let rope = git
-        .or(current)
-        .or_else(|| Some(Buffer::open(path.as_deref()?).ok()?.rope().clone()))?;
+    let rope = git.or(current).or_else(|| {
+        Some(
+            Buffer::open_as(path.as_deref()?, forced)
+                .ok()?
+                .rope()
+                .clone(),
+        )
+    })?;
     let hashes = line_hashes(&rope);
     Some((rope, hashes))
 }
 
-/// The committed text of `path`, or None if git is missing or doesn't track it.
-fn git_head(path: &Path) -> Option<Rope> {
+/// The committed text of `path`, or None if git is missing or doesn't track it. Decoded the
+/// way the buffer opens the file; None rather than a lossy text if the bytes aren't valid in
+/// `forced`, so Revert never writes replacement characters.
+fn git_head(path: &Path, forced: Option<Encoding>) -> Option<Rope> {
     let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
@@ -301,9 +311,12 @@ fn git_head(path: &Path) -> Option<Rope> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    Some(Rope::from_str(&text.replace("\r\n", "\n")))
+    let text = match forced {
+        Some(e) => crate::encoding::decode_as(&out.stdout, e).ok()?,
+        None => crate::encoding::decode(out.stdout).0,
+    };
+    // The buffer's own line-ending normalisation, so unchanged lines hash the same.
+    Some(Buffer::from_str(&text).rope().clone())
 }
 
 /// The buffer's hunks against a reference's line hashes; none for files too big to highlight.
@@ -392,9 +405,10 @@ mod tests {
     #[test]
     fn hunk_at_caret_line() {
         let hunks = vec![h(1..1, 1..3), h(8..9, 8..8)];
-        assert_eq!(hunk_at(&hunks, 2), Some(&hunks[0]));
-        assert_eq!(hunk_at(&hunks, 8), Some(&hunks[1]));
-        assert_eq!(hunk_at(&hunks, 3), None);
+        assert_eq!(hunks_in(&hunks, 2..3), &hunks[..1]);
+        assert_eq!(hunks_in(&hunks, 8..9), &hunks[1..]);
+        assert_eq!(hunks_in(&hunks, 3..4), &[]);
+        assert_eq!(hunks_in(&hunks, 0..10), &hunks[..]);
     }
 
     #[test]
@@ -467,12 +481,12 @@ mod tests {
     #[test]
     fn base_follows_mode() {
         let r = Rope::from_str("a\nb\n");
-        assert!(load_base(MiniDiff::Off, None, Some(r.clone())).is_none());
-        let (base, hashes) = load_base(MiniDiff::Saved, None, Some(r.clone())).unwrap();
+        assert!(load_base(MiniDiff::Off, None, Some(r.clone()), None).is_none());
+        let (base, hashes) = load_base(MiniDiff::Saved, None, Some(r.clone()), None).unwrap();
         assert_eq!((base.to_string(), hashes.len()), ("a\nb\n".into(), 3));
         // Git mode without a path (or git) falls back to the saved text.
-        assert!(load_base(MiniDiff::Git, None, Some(r)).is_some());
-        assert!(load_base(MiniDiff::Saved, None, None).is_none());
+        assert!(load_base(MiniDiff::Git, None, Some(r), None).is_some());
+        assert!(load_base(MiniDiff::Saved, None, None, None).is_none());
     }
 
     #[test]
@@ -520,5 +534,198 @@ mod tests {
         assert_eq!(hunks.len(), 4);
         eprintln!("200k-line diff: {ms} ms");
         assert!(ms < 50, "{ms} ms");
+    }
+}
+
+#[cfg(test)]
+mod review5 {
+    use super::*;
+    #[test]
+    fn rv_revert_every_hunk_restores_base() {
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        for _ in 0..3000 {
+            let pick = ["a", "b", "c", ""];
+            let mk = |rnd: &mut dyn FnMut(u64) -> usize| {
+                let n = rnd(6);
+                let mut s: Vec<&str> = (0..n).map(|_| pick[rnd(4)]).collect::<Vec<_>>();
+                let mut t = s.join("\n");
+                if rnd(2) == 0 {
+                    t.push('\n');
+                }
+                s.clear();
+                t
+            };
+            let old = mk(&mut rnd);
+            let new = mk(&mut rnd);
+            let (or, mut nr) = (Rope::from_str(&old), Rope::from_str(&new));
+            let hunks = diff(&line_hashes(&or), &line_hashes(&nr));
+            for h in hunks.iter().rev() {
+                let (r, t) = revert_edit(&or, &nr, h);
+                nr.remove(r.clone());
+                nr.insert(r.start, &t);
+            }
+            assert_eq!(nr.to_string(), old, "new {new:?}");
+        }
+    }
+    #[test]
+    fn revert_all_hunks_in_one_edit_restores_base() {
+        let mut x: u64 = 0x2545f4914f6cdd1d;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as usize
+        };
+        let pick = ["a", "b", "c", ""];
+        for _ in 0..3000 {
+            let mut mk = || {
+                let mut t = (0..rnd(6))
+                    .map(|_| pick[rnd(4)])
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if rnd(2) == 0 {
+                    t.push('\n');
+                }
+                t
+            };
+            let (old, new) = (mk(), mk());
+            let (or, nr) = (Rope::from_str(&old), Rope::from_str(&new));
+            let edits: Vec<_> = diff(&line_hashes(&or), &line_hashes(&nr))
+                .iter()
+                .map(|h| revert_edit(&or, &nr, h))
+                .collect();
+            let mut b = Buffer::from_str(&new);
+            b.replace_many(edits);
+            assert_eq!(b.text(), old, "new {new:?}");
+        }
+    }
+    #[test]
+    fn rv_fold_header_mark_vs_revert() {
+        let hunks = vec![Hunk {
+            old: 8..9,
+            new: 8..9,
+        }];
+        // Fold 7..=10 drawn on header 7: gutter shows a change, Revert at the caret finds none.
+        assert_eq!(mark_for(&hunks, 7..11), Some(Mark::Modified));
+        assert_eq!(
+            hunks_in(&hunks, 7..11),
+            &hunks[..],
+            "revert on the marked fold header"
+        );
+        assert_eq!(hunks_in(&hunks, 7..8), &[]);
+    }
+    #[test]
+    fn rv_git_head_non_utf8() {
+        let d = std::env::temp_dir().join(format!("kiln-rv5-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(&d)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"caf\xe9\nline two\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "x",
+        ]);
+        let disk = Buffer::open(&f).unwrap().rope().clone();
+        let head = git_head(&f, None).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(disk.to_string(), "caf\u{e9}\nline two\n");
+        assert_eq!(
+            buffer_hunks(&line_hashes(&head), &disk),
+            vec![],
+            "head {:?}",
+            head.to_string()
+        );
+    }
+}
+
+#[cfg(test)]
+mod review5_fuzz {
+    #[test]
+    fn rv_fuzz_no_panic() {
+        let alpha: Vec<char> = "a b\"'`\\\u{2019}\u{301}\u{1f600}\u{a0}${}:\n\r\t1_/X"
+            .chars()
+            .collect();
+        let mut x: u64 = 1234567;
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let code = crate::spell::Mode::Code {
+            comment: Some("//"),
+            quotes: "\"'`",
+        };
+        let code2 = crate::spell::Mode::Code {
+            comment: None,
+            quotes: "\"",
+        };
+        for _ in 0..200000 {
+            let n = rnd(13);
+            let s: String = (0..n).map(|_| alpha[rnd(alpha.len())]).collect();
+            let line = s.replace(['\n', '\r'], "");
+            for m in [crate::spell::Mode::Prose, code, code2] {
+                for (r, w) in crate::spell::line_words(&line, m) {
+                    let got: String = line.chars().skip(r.start).take(r.len()).collect();
+                    assert_eq!(got, w, "{line:?}");
+                }
+            }
+            let v = crate::snippets::Vars {
+                file_name: "f",
+                selection: "s$",
+                indent: " ",
+                unit: "\t",
+            };
+            let r = crate::snippets::render(&s, &v);
+            let len = r.text.chars().count();
+            assert!(
+                r.fields
+                    .iter()
+                    .all(|f| f.1.start <= f.1.end && f.1.end <= len),
+                "{s:?}"
+            );
+            let t: String = (0..rnd(13)).map(|_| alpha[rnd(alpha.len())]).collect();
+            crate::diff::unified("x", &s, &t);
+            crate::commands2::snake_case(&s);
+            crate::commands2::camel_case(&s);
+            crate::commands2::pascal_case(&s);
+            crate::commands2::kebab_case(&s);
+        }
+    }
+    #[test]
+    fn rv_spell_combining_split() {
+        let w: Vec<_> =
+            crate::spell::line_words("nai\u{308}ve cafe\u{301}", crate::spell::Mode::Prose)
+                .into_iter()
+                .map(|w| w.1)
+                .collect();
+        assert_eq!(w, ["nai\u{308}ve", "cafe\u{301}"]);
     }
 }

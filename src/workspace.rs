@@ -744,7 +744,7 @@ impl Workspace {
             return self.set_status("Not saved to a file yet".into(), cx);
         };
         let (name, new) = (ed.file_name(), ed.buffer().rope().to_string());
-        let old = match Buffer::open(&path) {
+        let old = match Buffer::open_as(&path, ed.buffer().forced_encoding) {
             Ok(b) => b.rope().to_string(),
             Err(e) => return self.set_status(format!("Can't read {name}: {e}"), cx),
         };

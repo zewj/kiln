@@ -871,9 +871,12 @@ impl Editor {
         let path = self.buffer.path.clone();
         // Untitled tabs have nothing to differ from.
         let current = (!self.buffer.dirty && path.is_some()).then(|| self.buffer.rope().clone());
+        let forced = self.buffer.forced_encoding;
         self.base_task = Some(cx.spawn(async move |this, cx| {
             let base = cx
-                .background_spawn(async move { crate::diff::load_base(mode, path, current) })
+                .background_spawn(
+                    async move { crate::diff::load_base(mode, path, current, forced) },
+                )
                 .await;
             this.update(cx, |ed, cx| {
                 ed.diff_base = base.map(|(r, h)| (r, Arc::new(h)));
@@ -920,6 +923,12 @@ impl Editor {
     /// Next/Prev Modification: caret to the start of the next (previous) change, wrapping.
     fn goto_modification(&mut self, forward: bool, cx: &mut Context<Self>) {
         let line = self.buffer.line_of(self.buffer.sel.head);
+        // A fold header stands for its folded lines, as its gutter mark does: Next skips them.
+        let line = if forward {
+            self.marked_lines(line).end - 1
+        } else {
+            line
+        };
         match crate::diff::step(&self.hunks_now(), line, forward) {
             Some(h) => {
                 let at = self
@@ -931,17 +940,27 @@ impl Editor {
         }
     }
 
-    /// Revert Modification: the change at the caret back to the reference text, one undo step.
+    /// The lines a gutter change mark on `line` covers: a fold header's include its fold.
+    fn marked_lines(&self, line: usize) -> Range<usize> {
+        line..self.folds.at(line).map_or(line + 1, |f| f.end + 1)
+    }
+
+    /// Revert Modification: the changes marked at the caret back to the reference text, one
+    /// undo step. On a fold header that is every change in the fold.
     fn revert_modification(&mut self, cx: &mut Context<Self>) {
         let line = self.buffer.line_of(self.buffer.sel.head);
         let hunks = self.hunks_now();
-        let edit = crate::diff::hunk_at(&hunks, line)
-            .zip(self.diff_base.as_ref())
-            .map(|(h, (base, _))| crate::diff::revert_edit(base, self.buffer.rope(), h));
-        match edit {
-            Some(e) => self.act(cx, |b| b.replace_many(vec![e])),
-            None => self.set_status("No modification at the caret".into(), cx),
+        let edits: Vec<_> = match &self.diff_base {
+            Some((base, _)) => crate::diff::hunks_in(&hunks, self.marked_lines(line))
+                .iter()
+                .map(|h| crate::diff::revert_edit(base, self.buffer.rope(), h))
+                .collect(),
+            None => vec![],
+        };
+        if edits.is_empty() {
+            return self.set_status("No modification at the caret".into(), cx);
         }
+        self.act(cx, |b| b.replace_many(edits));
     }
 
     /// Look up completions for the word fragment before a lone caret and open the popup
