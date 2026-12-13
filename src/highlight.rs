@@ -467,6 +467,18 @@ fn parse_in_background(shared: &Shared, generation: u64, rope: &Rope) {
         }
         c.fresh = i;
         if converged || i == lines {
+            // Converging off the grid leaves checkpoints close together (128, 129, ...); drop
+            // those whose neighbours are close enough anyway, so repeated edits don't pile up.
+            let mut j = from.saturating_sub(1).max(1);
+            while j + 1 < c.states.len() {
+                if c.states[j + 1].0 - c.states[j - 1].0 <= CHECKPOINT_LINES {
+                    c.states.remove(j);
+                } else if c.states[j].0 >= i {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
             c.fresh = lines;
             c.base = Some(rope.clone());
             return;
@@ -717,6 +729,26 @@ mod tests {
         assert_eq!(unchanged_from(&old, &Rope::from_str("a\nb\nb\nc\nd\n")), 2);
         assert_eq!(unchanged_from(&old, &Rope::from_str("xa\nb\nc\nd\n")), 1);
         assert_eq!(unchanged_from(&old, &old.clone()), 1);
+        // The common byte suffix may start inside a character.
+        let (e, i) = (
+            Rope::from_str("x\n\u{e9}\ny\n"),
+            Rope::from_str("x\n\u{129}\ny\n"),
+        );
+        assert_eq!(unchanged_from(&e, &i), 2);
+    }
+
+    #[test]
+    fn test_repeated_new_lines_at_top_do_not_pile_up_checkpoints() {
+        let (mut h, mut b) = parsed(&generated(3_000));
+        for _ in 0..300 {
+            edit_at(&mut h, &mut b, 0, "\n");
+            let n = reparse(&h, &b);
+            assert!(n <= 2 * CHECKPOINT_LINES, "{n} lines parsed");
+        }
+        let n = lock(&h.shared).states.len();
+        assert!(n <= 2 * all_checkpoints(&b), "{n} checkpoints");
+        assert_store_matches_sequential(&h, &b);
+        assert_matches_sequential(&mut h, &b);
     }
 
     /// Run with `cargo test --release span_memory -- --ignored --nocapture`: heap held by the
