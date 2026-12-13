@@ -2285,11 +2285,20 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &SingleCursor, _, cx| {
                 this.lsp.hover = None;
                 this.sync_snippet();
-                if this.completion.is_some() {
+                let closed = if this.completion.is_some() {
                     this.close_completion();
-                    cx.notify();
+                    true
                 } else if this.snippet.is_some() {
                     this.end_snippet();
+                    true
+                } else {
+                    false
+                };
+                if closed {
+                    // vi: one Esc closes the popup (or snippet fields) and leaves insert mode.
+                    if this.vintage.mode == crate::vintage::Mode::Insert {
+                        this.vintage_escape(cx);
+                    }
                     cx.notify();
                 } else if !this.vintage_escape(cx) {
                     this.act(cx, Buffer::collapse)

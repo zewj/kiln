@@ -20,7 +20,10 @@ build systems with an output panel, bookmarks, macros, themes, Lua plugins, snip
 marks for lines changed since the last save (or since the last git commit, with
 `"mini_diff": "auto"`), spell check using the Windows spell checker, file encodings (UTF-8,
 UTF-16, Windows-1252, BOM), sidebar New File / Rename / Delete (to the Recycle Bin),
-multiple windows, and hot exit:
+multiple windows, `.sublime-project` projects (several folders, Switch Project, exclude
+patterns), a language server client (diagnostics, hover, Goto Definition; rust-analyzer by
+default), Vintage mode (vi keys, `"vintage": true`), rulers, Open Recent, Permute Lines, and
+hot exit:
 closing with unsaved changes keeps them for the next launch, and the session is also saved
 every 10 seconds so a crash loses little (`"hot_exit": false` turns that off).
 
@@ -79,6 +82,7 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+. / Ctrl+, / Ctrl+K Ctrl+Z | Next / previous change, revert change |
 | F6 / Ctrl+F6 / Ctrl+Shift+F6 | Spell check / next misspelling / suggestions |
 | F11 / Shift+F11 | Full screen / distraction free |
+| F8 / Shift+F8 / Ctrl+K Ctrl+I | Next / previous diagnostic, hover (LSP) |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / Cut / Paste (whole line when nothing is selected) |
 | Home | First non-blank, then column 0 |
