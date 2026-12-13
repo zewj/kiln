@@ -7,11 +7,13 @@ kiln.command("Insert Date", function()
 end)
 
 -- Command palette: "Plugin: Uppercase Selection"
--- Offsets are 0-based chars; :sub is 1-based bytes, so this is exact for ASCII text.
+-- Offsets are 0-based chars; utf8.offset turns them into the 1-based bytes :sub wants.
+-- (string.upper itself only changes ASCII letters.)
 kiln.command("Uppercase Selection", function()
   local text = kiln.buffer.text()
   for _, s in ipairs(kiln.buffer.selections()) do
-    kiln.buffer.replace(s.from, s.to, text:sub(s.from + 1, s.to):upper())
+    local a, b = utf8.offset(text, s.from + 1), utf8.offset(text, s.to + 1)
+    kiln.buffer.replace(s.from, s.to, text:sub(a, b - 1):upper())
   end
 end)
 

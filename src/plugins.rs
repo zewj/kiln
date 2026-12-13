@@ -46,6 +46,7 @@ pub enum Event {
 
 const TICK: u32 = 10_000;
 const MAX_TICKS: u32 = 1_000; // 10M instructions
+const TOO_LONG: &str = "plugin ran too long (over 10M instructions)";
 
 pub struct Plugins {
     lua: Lua,
@@ -78,16 +79,14 @@ impl Plugins {
         lua.set_memory_limit(64 << 20).ok();
         let ticks = Rc::new(Cell::new(0));
         let t = ticks.clone();
-        // shortcut: a script that keeps catching the abort with pcall in a loop, or one long C
-        // call (string.rep, a pattern), can still outrun this; the memory limit bounds the former.
+        // shortcut: one long C call (a huge string.rep, a slow pattern) is not interrupted;
+        // only the 64 MB memory limit bounds it.
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(TICK),
             move |_, _| {
                 t.set(t.get() + 1);
                 if t.get() > MAX_TICKS {
-                    return Err(mlua::Error::runtime(
-                        "plugin ran too long (over 10M instructions)",
-                    ));
+                    return Err(mlua::Error::runtime(TOO_LONG));
                 }
                 Ok(VmState::Continue)
             },
@@ -101,15 +100,26 @@ impl Plugins {
 
     fn setup(&self) -> mlua::Result<()> {
         let lua = &self.lua;
+        let ticks = self.ticks.clone();
+        let exhausted = lua.create_function(move |_, ()| Ok(ticks.get() > MAX_TICKS))?;
         lua.load(
             r#"
+            local exhausted, too_long = ...
             os = { time = os.time, date = os.date, clock = os.clock }
             dofile, loadfile = nil, nil
             local raw_load = load
-            load = function(chunk, name, _, env) return raw_load(chunk, name, "t", env) end
+            load = function(chunk, name, _, ...) return raw_load(chunk, name, "t", ...) end
+            -- pcall must not swallow the instruction limit.
+            local function guard(...)
+                if exhausted() then error(too_long, 0) end
+                return ...
+            end
+            local raw_pcall, raw_xpcall = pcall, xpcall
+            pcall = function(...) return guard(raw_pcall(...)) end
+            xpcall = function(...) return guard(raw_xpcall(...)) end
             "#,
         )
-        .exec()?;
+        .call::<()>((exhausted, TOO_LONG))?;
         let kiln = lua.create_table()?;
         kiln.set(
             "command",
@@ -462,6 +472,13 @@ mod tests {
             .load_source("spin.lua", "while true do end")
             .unwrap_err();
         assert!(err.contains("too long"), "{err}");
+        let p = plugins(
+            r#"kiln.command("Sneaky", function()
+                while true do pcall(function() while true do end end) end
+            end)"#,
+        );
+        let err = p.run_command("Sneaky", &fake("", &[(0, 0)])).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
     }
 
     #[test]
@@ -470,7 +487,8 @@ mod tests {
             r#"assert(io == nil and require == nil and dofile == nil and loadfile == nil)
                assert(os.execute == nil and os.exit == nil and os.remove == nil)
                assert(os.date and string.upper)
-               assert(load("\27Lua") == nil)"#,
+               assert(load("\27Lua") == nil)
+               assert(load("return string.upper('a')")() == "A")"#,
         );
         assert!(p.command_names().is_empty());
         assert!(p.load_source("x.lua", "io.open('x')").is_err());
@@ -481,10 +499,10 @@ mod tests {
     fn shipped_example_works() {
         let p = plugins(include_str!("../plugins/example.lua"));
         assert_eq!(p.command_names(), ["Insert Date", "Uppercase Selection"]);
-        let out = p.run_command("Uppercase Selection", &fake("ab cd", &[(0, 1), (3, 5)]));
+        let out = p.run_command("Uppercase Selection", &fake("éb cd", &[(1, 2), (3, 5)]));
         assert_eq!(
             out.unwrap().edits,
-            [(0..1, "A".to_string()), (3..5, "CD".to_string())]
+            [(1..2, "B".to_string()), (3..5, "CD".to_string())]
         );
         let out = p.run_command("Insert Date", &fake("", &[(0, 0)])).unwrap();
         assert_eq!(out.edits[0].1.len(), 10);
