@@ -54,8 +54,28 @@ pub fn word_range(line: &str, col: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
-/// Whole-word, case-sensitive matches of `word`.
-pub fn word_regex(word: &str) -> Regex {
+/// Chars either side of the column `word_near` looks at; a longer word is cut there.
+const NEAR: usize = 256;
+
+/// The word at char `col` of `line` and its char range there, reading only `NEAR` chars either
+/// side, so hovering a long (minified) line doesn't copy it whole.
+pub fn word_near(line: ropey::RopeSlice, col: usize) -> Option<(Range<usize>, String)> {
+    let lo = col.saturating_sub(NEAR);
+    let hi = (col + NEAR).min(line.len_chars());
+    if lo >= hi {
+        return None;
+    }
+    let text = line.slice(lo..hi).to_string();
+    let r = word_range(&text, col - lo)?;
+    let word = text.chars().skip(r.start).take(r.len()).collect();
+    Some((r.start + lo..r.end + lo, word))
+}
+
+/// The longest word or selection Goto Reference looks for, in chars.
+pub const MAX_WORD: usize = 1000;
+
+/// Whole-word, case-sensitive matches of `word`; an error if it is too long to compile.
+pub fn word_regex(word: &str) -> Result<Regex, regex::Error> {
     // `\b` is Unicode-aware, as `word_range` is; '_' and digits are word chars. Only a word-char
     // edge gets one, so a selection like `foo()` still matches.
     let edge = |c: Option<char>| match c {
@@ -63,18 +83,18 @@ pub fn word_regex(word: &str) -> Regex {
         _ => "",
     };
     let (start, end) = (edge(word.chars().next()), edge(word.chars().last()));
-    Regex::new(&format!("{start}{}{end}", regex::escape(word))).expect("escaped literal")
+    Regex::new(&format!("{start}{}{end}", regex::escape(word)))
 }
 
-/// Whole-word references to `word` under `roots`, at most `MAX_REFS`, and whether more were cut;
-/// `None` once generation `n` is superseded.
+/// References (`word_regex` matches) under `roots`, at most `MAX_REFS`, and whether more were
+/// cut; `None` once generation `n` is superseded.
 pub fn references(
     roots: &Roots,
-    word: &str,
+    re: &Regex,
     generation: &Generation,
     n: u64,
 ) -> Option<(Vec<Hit>, bool)> {
-    findinfiles::search_limited(roots, &word_regex(word), generation, n, MAX_REFS)
+    findinfiles::search_limited(roots, re, generation, n, MAX_REFS)
 }
 
 /// The popup's definitions: sorted, without repeats, at most `MAX_DEFS`, and how many more.
@@ -340,23 +360,23 @@ mod tests {
 
     #[test]
     fn word_regex_matches_whole_words_only_case_sensitively() {
-        let re = word_regex("foo");
+        let re = word_regex("foo").unwrap();
         assert!(re.is_match("x = foo(1)"));
         assert!(re.is_match("foo"));
         for s in ["foobar", "_foo", "foo_", "foo1", "Foo", "FOO"] {
             assert!(!re.is_match(s), "{s}");
         }
         // Regex characters in the word are literal.
-        assert!(!word_regex("a.b").is_match("axb"));
+        assert!(!word_regex("a.b").unwrap().is_match("axb"));
     }
 
     #[test]
     fn word_regex_bounds_only_word_char_edges() {
         // A selection that starts or ends in punctuation still matches.
-        assert!(word_regex("foo()").is_match("x = foo();"));
-        assert!(!word_regex("foo()").is_match("x = xfoo();"));
-        assert!(word_regex("-x").is_match("a -x b"));
-        assert!(!word_regex("-x").is_match("a -xy"));
+        assert!(word_regex("foo()").unwrap().is_match("x = foo();"));
+        assert!(!word_regex("foo()").unwrap().is_match("x = xfoo();"));
+        assert!(word_regex("-x").unwrap().is_match("a -x b"));
+        assert!(!word_regex("-x").unwrap().is_match("a -xy"));
     }
 
     #[test]
@@ -396,9 +416,10 @@ mod tests {
         let n = g.next();
         let ex = crate::project::Excludes::from_settings(&Default::default());
         let roots = Roots::single(root.clone(), ex);
-        let got = references(&roots, "open", &g, n);
+        let re = word_regex("open").unwrap();
+        let got = references(&roots, &re, &g, n);
         g.next();
-        let stale = references(&roots, "open", &g, n);
+        let stale = references(&roots, &re, &g, n);
         fs::remove_dir_all(&root).unwrap();
         let (hits, capped) = got.unwrap();
         let at: Vec<_> = hits
@@ -411,5 +432,37 @@ mod tests {
         );
         assert!(!capped);
         assert!(stale.is_none());
+    }
+
+    #[test]
+    fn word_near_reads_a_window_of_a_long_line() {
+        let rope = ropey::Rope::from_str("x\u{e9} foo_1 bar\n");
+        let line = rope.line(0);
+        assert_eq!(word_near(line, 4), Some((3..8, "foo_1".into())));
+        assert_eq!(word_near(line, 2), None);
+        assert_eq!(word_near(line, 11), Some((9..12, "bar".into())));
+        assert_eq!(word_near(line, 12), None);
+        assert_eq!(word_near(line, 999), None);
+        // A long line: the word far in is found at its real columns.
+        let long = format!("{}needle {}", ". ".repeat(50_000), "y".repeat(1000));
+        let rope = ropey::Rope::from_str(&long);
+        assert_eq!(
+            word_near(rope.line(0), 100_003),
+            Some((100_000..100_006, "needle".into()))
+        );
+        // A word longer than the window is cut at it.
+        let (r, w) = word_near(rope.line(0), 100_500).unwrap();
+        assert_eq!((r, w.len()), (100_244..100_756, 512));
+    }
+
+    /// Review 8: Goto Reference takes any one-line selection as the word, and `word_regex`
+    /// `expect`s the compiled literal; a selection of about 320 KB or more (one minified line) is
+    /// over the regex size limit and panics, on the background task Shift+F12 starts.
+    #[test]
+    fn review8_word_regex_of_a_long_selection_does_not_panic() {
+        let long = "ab ".repeat(140_000);
+        let r = std::panic::catch_unwind(|| word_regex(long.trim()).map(|re| re.as_str().len()));
+        assert!(r.is_ok(), "word_regex panicked on a 420 KB selection");
+        assert!(r.unwrap().is_err());
     }
 }

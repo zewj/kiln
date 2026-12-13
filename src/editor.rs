@@ -1920,13 +1920,13 @@ impl Editor {
         }
         // None past the row's end, unlike a click's closest index.
         let byte = d.shaped.index_for_x(pos.x - d.x0)?;
-        let text = self.buffer.line_text(d.line);
-        let r = crate::hover::word_range(&text, d.dl.char_for_byte(byte))?;
+        let line = self.buffer.rope().line(d.line);
+        let (r, word) = crate::hover::word_near(line, d.dl.char_for_byte(byte))?;
         let x = |c| d.x0 + d.shaped.x_for_index(d.dl.byte_for_char(c));
         let top = l.text_origin.y + l.line_height * i as f32;
         let bounds =
             Bounds::from_corners(point(x(r.start), top), point(x(r.end), top + l.line_height));
-        Some((text.chars().skip(r.start).take(r.len()).collect(), bounds))
+        Some((word, bounds))
     }
 
     /// Display (line, column) under `pos`, counting columns past a line's end (monospace).

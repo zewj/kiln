@@ -1310,7 +1310,10 @@ impl Workspace {
 
     fn on_find_event(&mut self, ev: &FindEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            FindEvent::QueryChanged(q) if q.text.is_empty() && self.incremental.is_some() => {
+            FindEvent::QueryChanged(q) if q.text.is_empty() => {
+                // A search for the old query still running must not select its match now.
+                self.find_task = None;
+                self.find_count += 1;
                 if let Some((ed, view, _)) = &self.incremental {
                     ed.update(cx, |ed, cx| ed.restore_view(view, cx));
                 }
@@ -1458,6 +1461,11 @@ impl Workspace {
                         && b.sel.range() == asked_at;
                     if current {
                         this.show_match(&ed, found, step, re, cx);
+                        // Done (this is the latest search): incremental find's Enter keeps the
+                        // match without searching again.
+                        if let Some(t) = this.find_task.take() {
+                            t.detach();
+                        }
                     }
                 })
                 .ok();
@@ -2097,13 +2105,29 @@ impl Workspace {
 
     fn show_palette(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
         self.restore_origin(cx);
+        self.take_palette();
         self.palette = Some(palette);
         window.focus(&self.palette_focus, cx);
         cx.notify();
     }
 
+    /// Remove the picker; a Goto Reference scan still running for it stops.
+    fn take_palette(&mut self) -> Option<Palette> {
+        let p = self.palette.take();
+        if matches!(
+            &p,
+            Some(Palette {
+                kind: PickerKind::References(..),
+                ..
+            })
+        ) {
+            self.refs.next();
+        }
+        p
+    }
+
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
+        self.take_palette();
         window.focus(&self.active_editor().focus_handle(cx), cx);
         cx.notify();
     }
@@ -2429,7 +2453,7 @@ impl Workspace {
                 self.show_tab(&ed);
             }
         }
-        self.palette = None;
+        self.take_palette();
         cx.notify();
     }
 
@@ -2817,7 +2841,7 @@ impl Workspace {
         // Line/Symbols: land on the pick even if nothing previewed it yet; then keep it.
         self.preview(cx);
         let back = self.transient.as_ref().map(|t| t.back.clone());
-        let Some(p) = self.palette.take() else { return };
+        let Some(p) = self.take_palette() else { return };
         if p.anything {
             let q = format!("{}{}", p.head, p.picker.query());
             let file = split_anything(&q).0;
@@ -4013,7 +4037,7 @@ impl Workspace {
     }
 
     fn confirm_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.palette.take() else { return };
+        let Some(p) = self.take_palette() else { return };
         self.close_palette(window, cx);
         let (PickerKind::Menu(t, _, items), Some(i)) = (p.kind, p.picker.confirm()) else {
             return;
@@ -4578,8 +4602,9 @@ impl Workspace {
     /// The definition of the word at the caret, in this file first, then in the project.
     fn goto_symbol_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_index(cx);
-        let Some(word) = self.caret_word(cx) else {
-            return self.set_status("No word at the caret".into(), cx);
+        let word = match self.caret_word(cx) {
+            Ok(word) => word,
+            Err(e) => return self.set_status(format!("{e} for Goto Definition"), cx),
         };
         let mut local = self.buffer_symbols(cx);
         local.retain(|s| symbols::ident(&s.name) == Some(&*word));
@@ -4618,8 +4643,9 @@ impl Workspace {
         }
     }
 
-    /// A single-line selection, else the identifier at the caret.
-    fn caret_word(&self, cx: &Context<Self>) -> Option<String> {
+    /// A single-line selection, else the identifier at the caret; at most `hover::MAX_WORD`
+    /// chars. The error reads "No word at the caret" or "Selection too long".
+    fn caret_word(&self, cx: &Context<Self>) -> Result<String, &'static str> {
         let b = self.active_editor().read(cx).buffer();
         let sel = b.selected_text();
         let word = if sel.is_empty() || sel.contains('\n') {
@@ -4628,7 +4654,11 @@ impl Workspace {
         } else {
             Some(sel.trim().to_string())
         };
-        word.filter(|w| !w.is_empty())
+        match word.filter(|w| !w.is_empty()) {
+            None => Err("No word at the caret"),
+            Some(w) if w.chars().count() > crate::hover::MAX_WORD => Err("Selection too long"),
+            Some(w) => Ok(w),
+        }
     }
 
     /// Shift+F12: whole-word references to the caret's word across the project, in a picker.
@@ -4638,24 +4668,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(word) = self.caret_word(cx) else {
-            return self.set_status("No word at the caret".into(), cx);
+        // A long one-line selection (minified code) would be over the regex size limit.
+        let re = self.caret_word(cx).and_then(|w| {
+            let re = crate::hover::word_regex(&w).map_err(|_| "Selection too long")?;
+            Ok((w, re))
+        });
+        let (word, re) = match re {
+            Ok(found) => found,
+            Err(e) => return self.set_status(format!("{e} for Goto Reference"), cx),
         };
         let roots = self.roots(cx);
-        let n = self.refs.next();
         let palette = Palette {
             picker: Picker::new(vec![]),
-            kind: PickerKind::References(roots.clone(), word.clone(), vec![], None),
+            kind: PickerKind::References(roots.clone(), word, vec![], None),
             origin: None,
             anything: false,
             head: String::new(),
         };
+        // After `show_palette`, which stops the scan of a References picker it replaces.
         self.show_palette(palette, window, cx);
+        let n = self.refs.next();
         let generation = self.refs.clone();
-        let found =
-            cx.background_spawn(
-                async move { crate::hover::references(&roots, &word, &generation, n) },
-            );
+        let found = cx
+            .background_spawn(async move { crate::hover::references(&roots, &re, &generation, n) });
         cx.spawn(async move |this, cx| {
             let Some((hits, cut)) = found.await else {
                 return;

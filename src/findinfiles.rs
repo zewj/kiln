@@ -98,6 +98,10 @@ pub fn search_limited(
     max: usize,
 ) -> Option<(Vec<Hit>, bool)> {
     let mut hits = vec![];
+    // Listing a big tree takes a while; skip it once superseded.
+    if !generation.is_current(n) {
+        return None;
+    }
     for rel in roots.list(50_000, true) {
         if !generation.is_current(n) {
             return None;
