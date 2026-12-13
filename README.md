@@ -12,10 +12,12 @@ Windows needs the MSVC build tools and the Windows SDK.
 
 ## Features
 
-Tabs and split panes, a folder sidebar, a minimap, multiple cursors, Goto Anything,
-Find in Files, syntax highlighting on a background thread (smooth on 100k-line files),
-themes, horizontal scrolling, Lua plugins, and hot exit: closing with unsaved changes keeps
-them for the next launch (`"hot_exit": false` turns that off).
+Tabs and split panes, a folder sidebar, a minimap, multiple cursors and column selection,
+Goto Anything, Goto Definition and project-wide symbols, Find in Files, syntax highlighting
+on a background thread (smooth on 100k-line files), code folding, word wrap, word completion,
+build systems with an output panel, bookmarks, macros, themes, Lua plugins, and hot exit:
+closing with unsaved changes keeps them for the next launch, and the session is also saved
+every 10 seconds so a crash loses little (`"hot_exit": false` turns that off).
 
 Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.json`
 (Preferences: Settings / Key Bindings in the command palette); saving either applies it.
@@ -30,8 +32,13 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+P | Goto Anything (`:` line, `@` symbol) |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+G / Ctrl+R | Goto line / symbol |
+| Ctrl+Shift+R / F12 | Goto symbol in project / definition |
+| Alt+- / Alt+Shift+- | Jump back / forward |
 | Ctrl+F / Ctrl+H / F3 | Find / replace / next match |
 | Ctrl+Shift+F | Find in Files |
+| Alt+S / Alt+A (find bar) | In selection / preserve case |
+| Ctrl+B / Ctrl+Shift+B | Build / Build With... |
+| F4 / Shift+F4 | Next / previous build error |
 | Ctrl+K Ctrl+B | Toggle sidebar |
 | Alt+Shift+2 / Alt+Shift+1 | Split right / single column |
 | Ctrl+1..4 | Focus pane |
@@ -51,6 +58,16 @@ Settings and key bindings live in `%APPDATA%\kiln\settings.json` and `keymap.jso
 | Ctrl+M / Ctrl+Shift+M | Jump to / select inside brackets |
 | Ctrl+Shift+J | Select indented block |
 | Ctrl+U | Soft undo (selection changes) |
+| Ctrl+Shift+[ / Ctrl+Shift+] | Fold / unfold |
+| Ctrl+K Ctrl+1..9 / Ctrl+K Ctrl+J | Fold to level / unfold all |
+| Alt+Shift+W | Toggle word wrap |
+| Ctrl+Space | Show completions |
+| Ctrl+T | Transpose |
+| Ctrl+Shift+Space | Expand selection to scope |
+| Ctrl+K Ctrl+V | Paste from history |
+| Ctrl+F2 / F2 / Shift+F2 | Toggle / next / previous bookmark |
+| Ctrl+Q / Ctrl+Shift+Q | Record / play macro |
+| Alt+Q | Wrap paragraph at 80 columns |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in / out / reset |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / Cut / Paste (whole line when nothing is selected) |
